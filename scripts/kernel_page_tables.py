@@ -10,7 +10,7 @@ two markers on a kernel page and nothing else on the page:
 Sources of the text:
   - the kernel signatures in the page's kernel file: slot, name, type, access;
   - `tools/zigcheck/kernel_gpu_coverage.tsv`: the exported kernel names of the file;
-  - the `extern struct`s in `packages/groups/**/*_abi.zig`: parameter fields;
+  - the `extern struct`s in `packages/quickgroup-*/**/*_abi.zig`: parameter fields;
   - the `.unit` file beside the kernel file: backends, math modes, Metal version.
 
 The parser raises `TableError` for everything it does not know. It never leaves a
@@ -25,7 +25,7 @@ import re
 BEGIN = "<!-- generated: begin -->"
 END = "<!-- generated: end -->"
 COVERAGE_TSV = "tools/zigcheck/kernel_gpu_coverage.tsv"
-ABI_PREFIX = "packages/groups/"
+ABI_PREFIX = "packages/quickgroup-"
 
 SYSTEM_VALUES = frozenset({
     "thread_position_in_grid", "thread_position_in_threadgroup",
@@ -376,11 +376,11 @@ The template `k_impl` makes these kernels: `k_impl_4`.
 Unit `kg_a`. Backends: metal, cuda. Math modes: `precise`, `fast`. Metal 3.2.'''
 
 
-SELFTEST_SOURCE = "packages/groups/g/kernels/a.metal"
+SELFTEST_SOURCE = "packages/quickgroup-g/kernels/a.metal"
 SELFTEST_TREE = {
     SELFTEST_SOURCE: SELFTEST_KERNEL,
     f"{SELFTEST_SOURCE}.unit": SELFTEST_UNIT,
-    "packages/groups/g/g_abi.zig": SELFTEST_ABI,
+    "packages/quickgroup-g/g_abi.zig": SELFTEST_ABI,
     COVERAGE_TSV: SELFTEST_TSV,
 }
 
@@ -416,7 +416,7 @@ def selftest(root: pathlib.Path) -> None:
         (source, '"k_impl_4", k_impl', '"k_impl_4", k_other', "not a template"),
         (source, '"k_impl_4"', '"k_impl_8"', "does not list k_impl_8"),
         (COVERAGE_TSV, "k_impl_4\t", "k_impl_4\ta.metal\tx\tany\nk_gone\t", "no signature found for k_gone"),
-        ("packages/groups/g/g_abi.zig", "M: u32,", "M: u32", "cannot read the field"),
+        ("packages/quickgroup-g/g_abi.zig", "M: u32,", "M: u32", "cannot read the field"),
         (f"{source}.unit", "metal_std = metal3_2", "metal_std = new", "metal_std"),
         (f"{source}.unit", "backends = metal,cuda\n", "", "no 'backends'"),
     ]
@@ -432,7 +432,7 @@ def selftest(root: pathlib.Path) -> None:
         else:
             raise SystemExit(f"selftest: planted '{new}' in {path} was not reported")
         write({path: good[path]})
-    page = "packages/groups/g/kernels/a.md"
+    page = "packages/quickgroup-g/kernels/a.md"
     write({page: f"# a.metal\n\nText.\n\n{BEGIN}\nold\n{END}\n\nMore.\n"})
     if updated_page(root, page, source, files) != f"# a.metal\n\nText.\n\n{BEGIN}\n{SELFTEST_EXPECTED}\n{END}\n\nMore.\n":
         raise SystemExit("selftest: the text outside the markers changed")

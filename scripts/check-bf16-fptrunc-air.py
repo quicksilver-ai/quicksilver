@@ -28,7 +28,7 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_ALLOWLIST = REPO_ROOT / "zig-out" / "precompiled_metallibs" / "bf16-fptrunc-allowlist.tsv"
-GROUPS_DIR = REPO_ROOT / "packages" / "groups"
+PACKAGES_DIR = REPO_ROOT / "packages"
 GLOBAL_WILDCARD_ROWS = (
     {"unit": "*_metal.metal", "kernel": "qs_fus__*", "category": "native_only", "ref": "-"},
     {"unit": "qs_mlx_*.metal", "kernel": "*", "category": "stock_converts", "ref": "vv_Powerbfloat16"},
@@ -269,10 +269,10 @@ def check_all(
     return 0
 
 
-def load_allowlist_from_units(groups_dir: pathlib.Path = GROUPS_DIR) -> list[dict[str, str]]:
-    """Derive the sorted allowlist directly from `packages/groups/**/*.unit` for `--selftest`."""
+def load_allowlist_from_units(packages_dir: pathlib.Path = PACKAGES_DIR) -> list[dict[str, str]]:
+    """Derive the sorted allowlist directly from `packages/quickgroup-*/**/*.unit` for `--selftest`."""
     rows: list[dict[str, str]] = [dict(r) for r in GLOBAL_WILDCARD_ROWS]
-    for upath in sorted(groups_dir.rglob("*.unit")):
+    for upath in sorted(packages_dir.glob("quickgroup-*/**/*.unit")):
         unit_name = upath.name[: -len(".unit")]
         for raw in upath.read_text(encoding="utf-8").splitlines():
             line = raw.strip()

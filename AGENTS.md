@@ -8,8 +8,8 @@ This document is the authoritative development guide for contributors and coding
 
 | Path | Role |
 | --- | --- |
-| `src/` | Core Quicksilver runtime, the package `quicksilver-core` with its own `build.zig` (`quicksilver` module, backend implementations `src/backend/`, `MemPool`, core C ABI `src/c_abi.zig`) |
-| `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_backend.h`, `quicksilver_ext.h`) |
+| `packages/quicksilver-core/` | Core Quicksilver runtime, the package `quicksilver-core` with its own `build.zig` (`quicksilver` module, backend implementations `packages/quicksilver-core/backend/`, `MemPool`, core C ABI `packages/quicksilver-core/c_abi.zig`, backend plugin header `packages/quicksilver-core/include/quicksilver_backend.h`) |
+| `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_ext.h`) |
 | `packages/quickmlx/` | Partial `mlx-c` compatible layer (`quickmlx` module) and `libquicksilver` C ABI exports |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`), each with its own `quickpack.yaml` |
 | `packages/quickpack/` | `qpk` package manager (`src/`), paranoid supply-chain scanner, and canonical bundled agent skills (`skills/<name>/SKILL.md`) |
@@ -19,7 +19,8 @@ This document is the authoritative development guide for contributors and coding
 | `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, `KvPool`, weight decoders, `qquant` CLI, and `eval-kld` |
 | `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, streaming, tokenizer bridge) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, OOM fault injection, strict YAML 1.2, env allowlist, handles, memory planning, TTY helpers) |
-| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) |
+| `packages/quickgroup-*/` | Composable GPU kernel groups, one folder each. A group name has `_` where its folder has `-`: the group `nax_bf16` is in `packages/quickgroup-nax-bf16/` |
+| `packages/quickgroup-catalog/` | The list of all Metal kernel units, and the tools that generate and precompile them |
 | `packages/quickgroup-*-host/` | The Zig code that dispatches the kernels of a group (`quickgroup-ops-host/src/ops.zig`, `quickgroup-llm-host/src/llm.zig`) |
 | `packages/quickserve/recipes/` | Schema-2 serving recipes built into `qsrv` (`recipes/<backend>/<device>.yaml`) |
 | `adapters/` | External upstream repository adapter overlays (`qpk adapt`) |
@@ -53,7 +54,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also need
   zig build qpk-paths-check -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast
   zig build qpk-short-names-scan -Dprecompile-metal=false
   python3 scripts/check-skill-docs.py
-  ./zig-out/bin/qpk scan src/
+  ./zig-out/bin/qpk scan packages/quicksilver-core/
   ./zig-out/bin/qpk scan .agents/skills
   ```
 - **GPU & plugin hardware tests (run on matching target hardware)**:
@@ -79,7 +80,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also need
    - Every new error-returning helper in `packages/quickpack/` must include an `error-path:` test exercised under `qsgate.run` (`EP-1-quickpack`).
 4. **C ABI contracts & zero-`dlopen` inspection**:
    - Model engines export `qs_engine_plugin_init_v2` (and optional `qs_engine_options_schema_v1` via `quickengine.copyOutOptionsSchemaJson` over one `[]const quickengine.OptionSpec` table).
-   - GPU backend plugins export `qs_backend_plugin_init_v3` (`QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`) and must not require hard link-time dependencies on vendor GPU drivers in cross-platform CLIs.
+   - GPU backend plugins export `qs_backend_plugin_init_v3` (`QS_BACKEND_ABI_VERSION` in `packages/quicksilver-core/include/quicksilver_backend.h`) and must not require hard link-time dependencies on vendor GPU drivers in cross-platform CLIs.
    - Every fallible `qs_*` export clears its thread-local error on entry and sets a non-empty message on failure; `*_last_error()` never clears it.
    - Verify exported symbols and header docs without `dlopen` using `qpk inspect [target] [--format json|md] [--header <path>]`. JSON on stdout is pure data (schema `quickpack.inspect.v1`). For example, after `zig build lib`, `qpk inspect zig-out/lib/libquicksilver.dylib > quicksilver-abi.json`. A target name is an installed dependency of the project. `qpk inspect --header packages/quickengine/include/quickengine.h --format md` adds the declarations and doc comments of that header to the project in the current folder.
    - Packages with a strict last-error contract also have an audit: `zig build cabi-audit` for `libquicksilver` and `libquickengine`, `zig build quickdevice-test` for `libquickdevice`.

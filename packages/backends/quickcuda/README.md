@@ -52,7 +52,7 @@ Two operations already have a CUDA kernel: `rmsNorm` in [packages/quickgroup-ops
 
 | File | What it holds |
 | --- | --- |
-| [src/backend/cuda.zig](../../../src/backend/cuda.zig) | The backend. |
+| [packages/quicksilver-core/backend/cuda.zig](../../quicksilver-core/backend/cuda.zig) | The backend. |
 | [rmsnorm.cu](../../quickgroup-ops-host/src/rmsnorm.cu), [fused_gate_up.cu](../../quickgroup-llm-host/src/fused_gate_up.cu) | The two kernels. |
 | [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
 

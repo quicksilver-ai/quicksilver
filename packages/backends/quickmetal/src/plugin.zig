@@ -10,7 +10,7 @@ const version = @import("version.zig");
 
 /// Registers embedded AOT `.metallib` entries through the single `precompiled_catalog` owner
 /// (`#1644` B1) so hosts at older Quicksilver pins keep `rt_jit == 0` when loading this plugin,
-/// while `src/backend/metal.zig` imports zero catalog modules.
+/// while `packages/quicksilver-core/backend/metal.zig` imports zero catalog modules.
 fn pluginDeviceInitDefault(cfg: qs.backend.BackendConfig, out_info: *qs.backend.DeviceInfo) qs.Error!*anyopaque {
     const raw = try qs.backend.metal.vtable.deviceInitDefault(cfg, out_info);
     errdefer qs.backend.metal.vtable.deviceRelease(raw);

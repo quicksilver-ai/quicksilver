@@ -32,6 +32,6 @@ quickmlx has no `build.zig.zon`, so depend on the whole repository. The [package
 
 Run `zig build quickmlx-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dqs-filter="mlx_compat"` runs the functions on a Mac with Apple silicon.
 
-quickmlx needs [mlx_stock_metal](../mlx_stock_metal/README.md), [quickformats](../quickformats/README.md), [quickdevice](../quickdevice/README.md), [fsopen](../fsopen/README.md), the kernel group [elem](../groups/elem/README.md) and the Quicksilver runtime. `libquicksilver` contains it. No other package needs it.
+quickmlx needs [mlx_stock_metal](../mlx_stock_metal/README.md), [quickformats](../quickformats/README.md), [quickdevice](../quickdevice/README.md), [fsopen](../fsopen/README.md), the kernel group [elem](../quickgroup-elem/README.md) and the Quicksilver runtime. `libquicksilver` contains it. No other package needs it.
 
 Some files adapt code of MLX and PocketFFT. [NOTICE](NOTICE) has their licenses.

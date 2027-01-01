@@ -96,14 +96,14 @@ test "ZC1 test 2: computed @field and @errorFromInt fail closed; literal @field 
     // 2a: String concatenation inside @field triggers ZC-COMPUTED.
     {
         const s = "pub fn f(Error: type) anyerror!void {\n    return @field(Error, \"CommandBuffer\" ++ \"CommitFailed\");\n}\n";
-        var r = try zc.checkSource(a, "src/backend/cuda.zig", s, empty_rows, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/quicksilver-core/backend/cuda.zig", s, empty_rows, NO_ALLOW);
         defer r.deinit(a);
         try expectSingleFinding(&r, "ZC-COMPUTED", 2, 12, "f");
     }
     // 2b: Variable inside @field triggers ZC-COMPUTED.
     {
         const s = "pub fn f(Error: type, comptime name: []const u8) anyerror!void {\n    return @field(Error, name);\n}\n";
-        var r = try zc.checkSource(a, "src/backend/cuda.zig", s, empty_rows, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/quicksilver-core/backend/cuda.zig", s, empty_rows, NO_ALLOW);
         defer r.deinit(a);
         try expectSingleFinding(&r, "ZC-COMPUTED", 2, 12, "f");
     }
@@ -118,7 +118,7 @@ test "ZC1 test 2: computed @field and @errorFromInt fail closed; literal @field 
             \\}
             \\
         ;
-        var r = try zc.checkSource(a, "src/backend/cuda.zig", s, empty_rows, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/quicksilver-core/backend/cuda.zig", s, empty_rows, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -1724,43 +1724,43 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.createDirPath(io, "src");
-    try tmp.dir.createDirPath(io, "packages/groups/llm");
+    try tmp.dir.createDirPath(io, "packages/quicksilver-core");
+    try tmp.dir.createDirPath(io, "packages/quickgroup-llm");
     try tmp.dir.createDirPath(io, "packages/quickdraft/src");
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/root.zig", .data = "pub const types = @import(\"types.zig\");\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/types.zig", .data = "pub const DType = u8;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "packages/groups/llm/root.zig", .data = "pub const llm_id = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/root.zig", .data = "pub const types = @import(\"types.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/types.zig", .data = "pub const DType = u8;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quickgroup-llm/root.zig", .data = "pub const llm_id = 1;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "packages/quickdraft/src/root.zig", .data = "pub const qd = 1;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/rms_reference.zig", .data = "pub const ref = 1;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/gpu_tests.zig", .data = "const r = @import(\"rms_reference.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/rms_reference.zig", .data = "pub const ref = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/gpu_tests.zig", .data = "const r = @import(\"rms_reference.zig\");\n" });
     // Alias roots to catch:
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_root3.zig", .data = "const llm = @import(\"../packages/groups/llm/root.zig\");\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_direct.zig", .data = "const t = @import(\"types.zig\");\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/mid.zig", .data = "pub const t = @import(\"types.zig\");\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_trans.zig", .data = "const m = @import(\"mid.zig\");\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_test_only.zig", .data = "test \"sneaky\" { _ = @import(\"types.zig\"); }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/alias_root3.zig", .data = "const llm = @import(\"../quickgroup-llm/root.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/alias_direct.zig", .data = "const t = @import(\"types.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/mid.zig", .data = "pub const t = @import(\"types.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/alias_trans.zig", .data = "const m = @import(\"mid.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/alias_test_only.zig", .data = "test \"sneaky\" { _ = @import(\"types.zig\"); }\n" });
 
     const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root_abs);
 
-    const p_root = try std.fs.path.join(a, &.{ root_abs, "src/root.zig" });
+    const p_root = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/root.zig" });
     defer a.free(p_root);
-    const p_types = try std.fs.path.join(a, &.{ root_abs, "src/types.zig" });
+    const p_types = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/types.zig" });
     defer a.free(p_types);
-    const p_llm = try std.fs.path.join(a, &.{ root_abs, "packages/groups/llm/root.zig" });
+    const p_llm = try std.fs.path.join(a, &.{ root_abs, "packages/quickgroup-llm/root.zig" });
     defer a.free(p_llm);
     const p_qd = try std.fs.path.join(a, &.{ root_abs, "packages/quickdraft/src/root.zig" });
     defer a.free(p_qd);
-    const p_gpu = try std.fs.path.join(a, &.{ root_abs, "src/gpu_tests.zig" });
+    const p_gpu = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/gpu_tests.zig" });
     defer a.free(p_gpu);
-    const p_alias3 = try std.fs.path.join(a, &.{ root_abs, "src/alias_root3.zig" });
+    const p_alias3 = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/alias_root3.zig" });
     defer a.free(p_alias3);
-    const p_direct = try std.fs.path.join(a, &.{ root_abs, "src/alias_direct.zig" });
+    const p_direct = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/alias_direct.zig" });
     defer a.free(p_direct);
-    const p_trans = try std.fs.path.join(a, &.{ root_abs, "src/alias_trans.zig" });
+    const p_trans = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/alias_trans.zig" });
     defer a.free(p_trans);
-    const p_test_only = try std.fs.path.join(a, &.{ root_abs, "src/alias_test_only.zig" });
+    const p_test_only = try std.fs.path.join(a, &.{ root_abs, "packages/quicksilver-core/alias_test_only.zig" });
     defer a.free(p_test_only);
 
     // 1. Clean graph passes with 0 findings.
@@ -1776,7 +1776,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 
-    // 2. alias_root3 (`@import("../packages/groups/llm/root.zig")`) fails MG-1.
+    // 2. alias_root3 (`@import("../quickgroup-llm/root.zig")`) fails MG-1.
     {
         const m = try std.fmt.allocPrint(
             a,
@@ -1788,7 +1788,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("MG-1", r.findings.items[0].row_id);
-        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "packages/groups/llm/root.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "packages/quickgroup-llm/root.zig") != null);
     }
 
     // 3. Direct, transitive, test-block, and core-internal roots all fail MG-1.
@@ -1813,7 +1813,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         defer r_empty.deinit(a);
         try std.testing.expect(hasFindingId(&r_empty, "ZC-SCOPE"));
 
-        const m_missing = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/nonexistent.zig\n", .{root_abs});
+        const m_missing = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/packages/quicksilver-core/nonexistent.zig\n", .{root_abs});
         defer a.free(m_missing);
         var r_missing = try zc.resolved_graph.checkManifestBytes(a, io, "missing.tsv", m_missing);
         defer r_missing.deinit(a);
@@ -1827,8 +1827,8 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
     // 5. #754 (P): unparsable `.zig` file listed in manifest fails closed with ZC-PARSE
     //    (both as CORE_ROOT and as NON_CORE_ROOT).
     {
-        try tmp.dir.writeFile(io, .{ .sub_path = "src/broken_syntax.zig", .data = "pub const x = ;;;\n" });
-        const m_core_broken = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/broken_syntax.zig\n", .{root_abs});
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/broken_syntax.zig", .data = "pub const x = ;;;\n" });
+        const m_core_broken = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/packages/quicksilver-core/broken_syntax.zig\n", .{root_abs});
         defer a.free(m_core_broken);
         var r_cb = try zc.resolved_graph.checkManifestBytes(a, io, "core_broken.tsv", m_core_broken);
         defer r_cb.deinit(a);
@@ -1836,7 +1836,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
 
         const m_noncore_broken = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/src/broken_syntax.zig\n",
+            "CORE_ROOT\t{s}/packages/quicksilver-core/root.zig\nNON_CORE_ROOT\t{s}/packages/quicksilver-core/broken_syntax.zig\n",
             .{ root_abs, root_abs },
         );
         defer a.free(m_noncore_broken);
@@ -1848,7 +1848,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
     // 6. #754 (Q): relative `@import` through a symlink targeting a core file is canonicalized and caught (MG-1).
     {
         try tmp.dir.createDirPath(io, "consumer");
-        const target_types = try std.fmt.allocPrint(a, "{s}/src/types.zig", .{root_abs});
+        const target_types = try std.fmt.allocPrint(a, "{s}/packages/quicksilver-core/types.zig", .{root_abs});
         defer a.free(target_types);
         try tmp.dir.symLink(io, target_types, "consumer/sym_to_types.zig", .{});
         try tmp.dir.writeFile(io, .{
@@ -1857,7 +1857,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         });
         const m_sym = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/via_sym.zig\n",
+            "CORE_ROOT\t{s}/packages/quicksilver-core/root.zig\nNON_CORE_ROOT\t{s}/consumer/via_sym.zig\n",
             .{ root_abs, root_abs },
         );
         defer a.free(m_sym);
@@ -1871,18 +1871,18 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
     //    does NOT pull that helper into `core_closure`, while a `test {}` `@import` in a non-core root
     //    still flags when it reaches `core_closure`).
     {
-        try tmp.dir.writeFile(io, .{ .sub_path = "src/core_test_only_helper.zig", .data = "pub const h: u32 = 7;\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/quicksilver-core/core_test_only_helper.zig", .data = "pub const h: u32 = 7;\n" });
         try tmp.dir.writeFile(io, .{
-            .sub_path = "src/root_with_test.zig",
+            .sub_path = "packages/quicksilver-core/root_with_test.zig",
             .data = "pub const types = @import(\"types.zig\");\ntest \"core test\" { _ = @import(\"core_test_only_helper.zig\"); }\n",
         });
         try tmp.dir.writeFile(io, .{
             .sub_path = "consumer/uses_test_helper.zig",
-            .data = "pub const h = @import(\"../src/core_test_only_helper.zig\");\n",
+            .data = "pub const h = @import(\"../packages/quicksilver-core/core_test_only_helper.zig\");\n",
         });
         const m_nontest = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}/src/root_with_test.zig\nNON_CORE_ROOT\t{s}/consumer/uses_test_helper.zig\n",
+            "CORE_ROOT\t{s}/packages/quicksilver-core/root_with_test.zig\nNON_CORE_ROOT\t{s}/consumer/uses_test_helper.zig\n",
             .{ root_abs, root_abs },
         );
         defer a.free(m_nontest);
@@ -1893,11 +1893,11 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         // O: non-core candidate root importing a core file only inside `test {}` IS caught (uses `edges.all`).
         try tmp.dir.writeFile(io, .{
             .sub_path = "consumer/noncore_test_leaks_core.zig",
-            .data = "pub const x: u32 = 1;\ntest \"leak\" { _ = @import(\"../src/types.zig\"); }\n",
+            .data = "pub const x: u32 = 1;\ntest \"leak\" { _ = @import(\"../packages/quicksilver-core/types.zig\"); }\n",
         });
         const m_nc_test = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}/src/root_with_test.zig\nNON_CORE_ROOT\t{s}/consumer/noncore_test_leaks_core.zig\n",
+            "CORE_ROOT\t{s}/packages/quicksilver-core/root_with_test.zig\nNON_CORE_ROOT\t{s}/consumer/noncore_test_leaks_core.zig\n",
             .{ root_abs, root_abs },
         );
         defer a.free(m_nc_test);
@@ -1911,22 +1911,22 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
     //    NON_CORE_ROOT must fail closed with ZC-READ (never skipped silently).
     {
         // 8a. Core seed imports a non-seed directory (IsDir) and a missing file (FileNotFound).
-        try tmp.dir.createDirPath(io, "src/unreadable_core_sub.zig");
+        try tmp.dir.createDirPath(io, "packages/quicksilver-core/unreadable_core_sub.zig");
         try tmp.dir.writeFile(io, .{
-            .sub_path = "src/core_imports_dir.zig",
+            .sub_path = "packages/quicksilver-core/core_imports_dir.zig",
             .data = "pub const sub = @import(\"unreadable_core_sub.zig\");\n",
         });
-        const m_core_dir = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/core_imports_dir.zig\n", .{root_abs});
+        const m_core_dir = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/packages/quicksilver-core/core_imports_dir.zig\n", .{root_abs});
         defer a.free(m_core_dir);
         var r_cdir = try zc.resolved_graph.checkManifestBytes(a, io, "core_dir.tsv", m_core_dir);
         defer r_cdir.deinit(a);
         try std.testing.expect(hasFindingId(&r_cdir, "ZC-READ"));
 
         try tmp.dir.writeFile(io, .{
-            .sub_path = "src/core_imports_missing.zig",
+            .sub_path = "packages/quicksilver-core/core_imports_missing.zig",
             .data = "pub const sub = @import(\"no_such_core_sub.zig\");\n",
         });
-        const m_core_miss = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/core_imports_missing.zig\n", .{root_abs});
+        const m_core_miss = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/packages/quicksilver-core/core_imports_missing.zig\n", .{root_abs});
         defer a.free(m_core_miss);
         var r_cmiss = try zc.resolved_graph.checkManifestBytes(a, io, "core_miss.tsv", m_core_miss);
         defer r_cmiss.deinit(a);
@@ -1940,7 +1940,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         });
         const m_nc_dir = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_dir.zig\n",
+            "CORE_ROOT\t{s}/packages/quicksilver-core/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_dir.zig\n",
             .{ root_abs, root_abs },
         );
         defer a.free(m_nc_dir);
@@ -1954,7 +1954,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         });
         const m_nc_miss = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_missing.zig\n",
+            "CORE_ROOT\t{s}/packages/quicksilver-core/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_missing.zig\n",
             .{ root_abs, root_abs },
         );
         defer a.free(m_nc_miss);
@@ -2027,10 +2027,10 @@ pub fn runExternGateFixture(
     const Stub = struct { path: []const u8, src: []const u8 };
     const default_stubs = [_]Stub{
         .{ .path = "packages/fsopen/src/fsopen.zig", .src = "pub const CWD = 0;\n" },
-        .{ .path = "src/backend/cuda_api.zig", .src = "pub const X = 0;\n" },
-        .{ .path = "src/backend/registry.zig", .src = "pub const X = 0;\n" },
-        .{ .path = "src/backend/backend.zig", .src = "pub const X = 0;\n" },
-        .{ .path = "src/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
+        .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .src = "pub const X = 0;\n" },
+        .{ .path = "packages/quicksilver-core/backend/registry.zig", .src = "pub const X = 0;\n" },
+        .{ .path = "packages/quicksilver-core/backend/backend.zig", .src = "pub const X = 0;\n" },
+        .{ .path = "packages/quicksilver-core/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
         .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
         .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
         .{ .path = "packages/quickmlx/src/linalg.zig", .src = "const accel = struct { extern \"c\" fn @\"spotrf$NEWLAPACK\"() void; };\n" },
@@ -2350,7 +2350,7 @@ test "MO-1 finds the process default in a file that may use only the field" {
         if (std.mem.eql(u8, row.id, "MO-1")) break row;
     } else return error.MissingRow;
     const src = "const f = q.math_order;\nconst x = q.defaultOrder();\n";
-    var r = try zc.checkSource(a, "packages/groups/fusion/src/gen_table.zig", src, &.{live}, NO_ALLOW);
+    var r = try zc.checkSource(a, "packages/quickgroup-fusion/src/gen_table.zig", src, &.{live}, NO_ALLOW);
     defer r.deinit(a);
     var hits: usize = 0;
     for (r.findings.items) |f| {

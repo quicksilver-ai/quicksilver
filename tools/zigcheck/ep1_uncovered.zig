@@ -662,11 +662,11 @@ pub const quickserve = [_]root.Site{
 };
 
 pub const groups_codegen = [_]root.Site{
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "collectUniqueHeadersForHorizontal" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitHorizontalDeviceKernelBody" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitHorizontalHeaderBody" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitRootHeader" },
-    .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "CpuRefContext.record" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "collectUniqueHeadersForHorizontal" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "emitHorizontalDeviceKernelBody" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "emitHorizontalHeaderBody" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "emitRootHeader" },
+    .{ .path = "packages/quickgroup-fusion/src/tree.zig", .decl = "CpuRefContext.record" },
     .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "appendMetalUnitsOutput" },
     .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
     .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitByIdAndBackend" },

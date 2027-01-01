@@ -657,9 +657,9 @@ def three_levels(p: Project) -> Monorepo:
     repo = Monorepo(p)
     repo.package("packages/base")
     repo.package("packages/mid", repo.need("packages/base"))
-    repo.package("packages/groups/top", repo.need("packages/mid", MID_BUILD))
-    repo.release("packages/base", "packages/mid", "packages/groups/top")
-    repo.depend("packages/groups/top", TOP_BUILD)
+    repo.package("packages/nested/top", repo.need("packages/mid", MID_BUILD))
+    repo.release("packages/base", "packages/mid", "packages/nested/top")
+    repo.depend("packages/nested/top", TOP_BUILD)
     return repo
 
 
@@ -782,9 +782,9 @@ def build_with_another_repository(p: Project) -> None:
     """A package from another repository lies in .quickpack/ at the top of the build folder."""
     other = commit_on_github(p, p.package("other"), "other")
     repo = Monorepo(p)
-    repo.package("packages/groups/top", "  other:\n" + other)
-    repo.release("packages/groups/top")
-    repo.depend("packages/groups/top", "cat ../../../.quickpack/libs/other/data > marker")
+    repo.package("packages/nested/top", "  other:\n" + other)
+    repo.release("packages/nested/top")
+    repo.depend("packages/nested/top", "cat ../../../.quickpack/libs/other/data > marker")
     p.install_built("top")
     assert p.file("top", "marker").read_text() == "v1\n"
 

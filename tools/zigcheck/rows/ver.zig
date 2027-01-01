@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         .added_by = "ZC1b",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/version.zig" },
+            .{ .path = "packages/quicksilver-core/version.zig" },
             .{ .path = "packages/backends/quickcuda/src/version.zig" },
             .{ .path = "packages/backends/quickhip/src/version.zig" },
             .{ .path = "packages/backends/quickmetal/src/version.zig" },
@@ -23,32 +23,32 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
+                .site = .{ .path = "packages/quicksilver-core/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
                 .name = "QUICKSILVER_VERSION_STRING",
                 .count = 1,
                 .reason = "re-exports root version.VERSION as C ABI version string",
                 .remover = "none: public C ABI re-export",
             },
             .{
-                .site = .{ .path = "src/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
+                .site = .{ .path = "packages/quicksilver-core/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
                 .name = "VERSION",
                 .count = 1,
-                .reason = "reads root version.VERSION from single src/version.zig owner",
-                .remover = "none: consumer of src/version.zig (ZC-STALE guards against literal copy)",
+                .reason = "reads root version.VERSION from single packages/quicksilver-core/version.zig owner",
+                .remover = "none: consumer of packages/quicksilver-core/version.zig (ZC-STALE guards against literal copy)",
             },
             .{
-                .site = .{ .path = "src/c_abi.zig", .decl = "implVersionString" },
+                .site = .{ .path = "packages/quicksilver-core/c_abi.zig", .decl = "implVersionString" },
                 .name = "QUICKSILVER_VERSION_STRING",
                 .count = 1,
-                .reason = "returns C ABI version string derived from src/version.zig",
+                .reason = "returns C ABI version string derived from packages/quicksilver-core/version.zig",
                 .remover = "none: public C ABI getter",
             },
             .{
                 .site = .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "mlx_version" },
                 .name = "VERSION",
                 .count = 1,
-                .reason = "reads root version.VERSION from single src/version.zig owner",
-                .remover = "none: consumer of src/version.zig (ZC-STALE guards against literal copy)",
+                .reason = "reads root version.VERSION from single packages/quicksilver-core/version.zig owner",
+                .remover = "none: consumer of packages/quicksilver-core/version.zig (ZC-STALE guards against literal copy)",
             },
             .{
                 .site = .{ .path = "packages/backends/quickcuda/src/plugin.zig", .decl = "c_vtable" },
@@ -124,9 +124,9 @@ pub const rows = [_]Row{
                     .{ .exact = "ABI_VERSION" }, // packages/quickdevice/src/c_abi.zig
                     .{ .exact = "QB_ABI_VERSION" }, // packages/quickbatch/src/c_abi.zig
                     .{ .exact = "QD_ABI_VERSION" }, // packages/quickdraft/src/c_abi.zig
-                    .{ .exact = "QUICKSILVER_ABI_VERSION" }, // src/c_abi.zig
-                    .{ .exact = "QS_PLUGIN_ABI_VERSION" }, // src/ext/plugin_registry.zig
-                    .{ .exact = "QS_BACKEND_ABI_VERSION" }, // src/backend/registry.zig & packages/backends/*/src/plugin.zig
+                    .{ .exact = "QUICKSILVER_ABI_VERSION" }, // packages/quicksilver-core/c_abi.zig
+                    .{ .exact = "QS_PLUGIN_ABI_VERSION" }, // packages/quicksilver-core/ext/plugin_registry.zig
+                    .{ .exact = "QS_BACKEND_ABI_VERSION" }, // packages/quicksilver-core/backend/registry.zig & packages/backends/*/src/plugin.zig
                     .{ .exact = "LLM_CONTRACT_VERSION" }, // packages/quickllm/src/{llm_preflight,llm}.zig
                     .{ .exact = "CURRENT_SCHEMA_VERSION" }, // packages/quickdevice/src/{profile,probe,yaml,devmatch,c_abi,root}.zig
                     .{ .exact = "MANIFEST_SCHEMA_VERSION" }, // packages/quickpack/src/manifest.zig
@@ -179,13 +179,13 @@ test "live row VER-1: kill version constant bypasses" {
             try std.testing.expectEqualStrings("VER-1", report.findings.items[0].row_id);
         }
 
-        // Root `src/` is also in scope (#337 C7 #4): adding a second VERSION constant in `src/` fails VER-1.
+        // The core is also in scope (#337 C7 #4): a second VERSION constant there fails VER-1.
         {
             var state_src = try zc.rules.RunState.init(a, &ver_rows, NO_ALLOW);
             defer state_src.deinit(a);
             var report_src: zc.Report = .{};
             defer report_src.deinit(a);
-            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", "const VERSION = \"0.1.0\";\n", &ver_rows, NO_ALLOW, &state_src, &report_src);
+            try zc.rules.checkBytes(a, "packages/quicksilver-core/device.zig", "const VERSION = \"0.1.0\";\n", &ver_rows, NO_ALLOW, &state_src, &report_src);
             try std.testing.expectEqual(@as(usize, 1), report_src.findings.items.len);
             try std.testing.expectEqualStrings("VER-1", report_src.findings.items[0].row_id);
         }

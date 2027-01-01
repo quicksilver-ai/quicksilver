@@ -1,6 +1,6 @@
 # quickgroup-llm-host
 
-This package holds the Zig code that runs the kernels of the group [llm](../groups/llm/README.md): the most likely token, the results of several experts, the recurrent state and the pages of the cache.
+This package holds the Zig code that runs the kernels of the group [llm](../quickgroup-llm/README.md): the most likely token, the results of several experts, the recurrent state and the pages of the cache.
 
 The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels.
 

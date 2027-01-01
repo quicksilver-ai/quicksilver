@@ -91,7 +91,7 @@ fi
 lib_basename="$(basename "$lib_rel")"
 expected_id="@rpath/${lib_basename}"
 
-abi_header="include/quicksilver_backend.h"
+abi_header="packages/quicksilver-core/include/quicksilver_backend.h"
 [[ -f "$abi_header" ]] || { echo "package-quickmetal: missing $abi_header" >&2; exit 1; }
 backend_abi="$(awk '/^#define[[:space:]]+QS_BACKEND_ABI_VERSION[[:space:]]+/ { gsub(/u$/, "", $3); print $3; exit }' "$abi_header")"
 [[ "$backend_abi" =~ ^[0-9]+$ ]] || {

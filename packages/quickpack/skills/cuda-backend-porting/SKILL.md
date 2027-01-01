@@ -1,7 +1,7 @@
 ---
 name: cuda-backend-porting
 description: >-
-  Work on the NVIDIA CUDA backend of Quicksilver (`src/backend/cuda.zig`,
+  Work on the NVIDIA CUDA backend of Quicksilver (`packages/quicksilver-core/backend/cuda.zig`,
   `packages/backends/quickcuda`): run-time `dlopen` of `libcuda.so.1` and
   NVRTC, error reporting through `lastError`, kernel compilation and math
   modes, determinism and CPU-reference checks, and the build, driver-test and
@@ -10,7 +10,7 @@ description: >-
 
 # CUDA Backend Guide
 
-Use this skill when you change the CUDA backend (`src/backend/cuda.zig`, `src/backend/cuda_api.zig`), the plugin `packages/backends/quickcuda`, or a CUDA kernel of an operation.
+Use this skill when you change the CUDA backend (`packages/quicksilver-core/backend/cuda.zig`, `packages/quicksilver-core/backend/cuda_api.zig`), the plugin `packages/backends/quickcuda`, or a CUDA kernel of an operation.
 
 The backend runs on 64-bit Linux. Only two operations have a CUDA kernel: `rmsNorm` (`packages/quickgroup-ops-host/src/rmsnorm.cu`) and `fusedGateUp` (`packages/quickgroup-llm-host/src/fused_gate_up.cu`). All other operations return `UnsupportedOperation`. The backend cannot run a model yet. See `packages/backends/quickcuda/README.md`.
 
@@ -25,7 +25,7 @@ The backend runs on 64-bit Linux. Only two operations have a CUDA kernel: `rmsNo
    - If the library lacks one field, `bind` fails with `UnsupportedOperation` ("Missing CUDA symbol"). A new field therefore makes the whole table fail on a driver without that function.
 2. **Check every `CUresult`.**
    - Wrap each driver and NVRTC call in `check(status, "<name>", err)`. It returns `err` and stores `<name> failed (<status>)` in a thread-local message.
-   - `cuda_api.lastError` returns that message. Callers read it with `quicksilver.device.lastErrorFor(device.vt)` (`src/device.zig`).
+   - `cuda_api.lastError` returns that message. Callers read it with `quicksilver.device.lastErrorFor(device.vt)` (`packages/quicksilver-core/device.zig`).
    - A failed command buffer also reports the name from `cuGetErrorName`.
    - An NVRTC compile error returns `PipelineCompileFailed` with the NVRTC log in the message.
 
@@ -37,7 +37,7 @@ The backend runs on 64-bit Linux. Only two operations have a CUDA kernel: `rmsNo
    - `.cuda_c`: NVRTC compiles the source to PTX for `compute_<major><minor>` of the device, then the driver loads it.
    - `.ptx` and `.cubin`: prebuilt images. A cubin must be a 64-bit CUDA ELF file (`checkCubin`). Loaded cubins are shared by SHA-256 digest.
    - Any other language returns `UnsupportedOperation`.
-2. **Math modes** (`src/backend/math_mode.zig`, target `.nvrtc`):
+2. **Math modes** (`packages/quicksilver-core/backend/math_mode.zig`, target `.nvrtc`):
    - `.precise`: `--fmad=false --prec-div=true --prec-sqrt=true --ftz=false -DQS_REQUIRE_PRECISE=1`.
    - `.fast`: `--use_fast_math -DQS_FAST_MATH=1`.
    - `.mlx_safe` and `.mlx_stock` are Metal-only. CUDA refuses them with `UnsupportedOperation`.

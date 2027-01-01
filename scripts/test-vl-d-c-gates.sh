@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Regression gates for the host AOT Metal precompiler (`scripts/qs_aot.zig`) and
+# Regression gates for the host AOT Metal precompiler (`packages/quickgroup-catalog/src/qs_aot.zig`) and
 # pinned Metal toolchain verification (`scripts/ci/fetch-pinned.sh`).
 set -euo pipefail
 

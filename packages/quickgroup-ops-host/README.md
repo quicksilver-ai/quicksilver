@@ -1,6 +1,6 @@
 # quickgroup-ops-host
 
-This package holds the Zig code that runs the general GPU operations: matrix multiply, attention, norms, copies, sorting and more. The kernels themselves are in the groups [ops](../groups/ops/README.md) and [nax](../groups/nax/README.md).
+This package holds the Zig code that runs the general GPU operations: matrix multiply, attention, norms, copies, sorting and more. The kernels themselves are in the groups [ops](../quickgroup-ops/README.md) and [nax](../quickgroup-nax/README.md).
 
 The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels.
 

@@ -380,7 +380,7 @@ def main() -> int:
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true", help="Verify byte-for-byte identity against committed .s files")
-    mode.add_argument("--write", action="store_true", help="Write generated .s files into packages/groups/rdna_{matmul,moe}")
+    mode.add_argument("--write", action="store_true", help="Write generated .s files into packages/quickgroup-rdna-{matmul,moe}")
     args = ap.parse_args()
 
     head = subprocess.check_output(["git", "-C", str(args.plasm_dir), "rev-parse", "HEAD"], text=True).strip()
@@ -394,8 +394,8 @@ def main() -> int:
     import pfgen  # noqa: E402
 
     outputs: dict[Path, bytes] = {}
-    mm_dir = args.repo / "packages/groups/rdna_matmul"
-    moe_dir = args.repo / "packages/groups/rdna_moe"
+    mm_dir = args.repo / "packages/quickgroup-rdna-matmul"
+    moe_dir = args.repo / "packages/quickgroup-rdna-moe"
 
     with tempfile.TemporaryDirectory() as td11:
         pfgen.generate(td11, (2048,), arch="gfx1151")

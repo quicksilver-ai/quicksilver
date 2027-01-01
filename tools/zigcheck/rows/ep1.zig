@@ -145,7 +145,7 @@ pub const rows = [_]Row{
         .id = "EP-1-groups",
         .added_by = "#962",
         .scope = &.{
-            "packages/groups/fusion/src/",
+            "packages/quickgroup-fusion/src/",
             "packages/quickgroup-catalog/src/fusion_gen_main.zig",
             "tools/fusion_zero_overhead_check.zig",
         },
@@ -153,7 +153,7 @@ pub const rows = [_]Row{
             .error_path_coverage = .{
                 .package_name = "groups_codegen",
                 .test_roots = &.{
-                    "packages/groups/fusion/src/root.zig",
+                    "packages/quickgroup-fusion/src/root.zig",
                     "packages/quickgroup-catalog/src/fusion_gen_main.zig",
                     "tools/fusion_zero_overhead_check.zig",
                 },

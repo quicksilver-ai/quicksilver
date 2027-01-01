@@ -2,7 +2,7 @@
 
 Quicksilver runs large language models on GPUs. It is written in Zig. This folder holds its packages: command-line tools, and libraries that you can use in your own program. Each package has a README with a complete example.
 
-These words appear on many pages. A *kernel* is a function that runs on the GPU. A *backend* is the driver for one GPU interface, for example Metal. An *engine* is a shared library that runs a model. The *runtime* is the core library of Quicksilver, in `src/`.
+These words appear on many pages. A *kernel* is a function that runs on the GPU. A *backend* is the driver for one GPU interface, for example Metal. An *engine* is a shared library that runs a model. The *runtime* is the core library of Quicksilver, in `packages/quicksilver-core/`.
 
 ## Which package do I need?
 
@@ -27,7 +27,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
 | [quickweights](quickweights/README.md) | Opens Safetensors files and checks the axis order of weight tensors when you compile. | Zig |
 | [backends](backends/README.md) | Drivers for one GPU interface each: Metal, CUDA, HIP and HSA. `qpk` installs only Metal and CUDA. | `qpk` |
-| [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
+| [groups](quickgroup-common/GROUPS.md) | GPU kernels, grouped by what they compute. | Zig |
 | [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |
 | [quickgroup-catalog](quickgroup-catalog/README.md) | Lists the Metal kernels that the build precompiles, and gives them to the Metal backend. | Zig |
 | [quickgroup-ops-host](quickgroup-ops-host/README.md), [quickgroup-llm-host](quickgroup-llm-host/README.md), [quickgroup-nax-bf16-host](quickgroup-nax-bf16-host/README.md), [quickgroup-nax-int8-host](quickgroup-nax-int8-host/README.md) | Run the kernels of the group with the same name. | Zig |

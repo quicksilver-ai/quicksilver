@@ -2979,8 +2979,8 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
             saw_argmax = true;
             const hdrs_arr = uobj.get("headers").?.array.items;
             try std.testing.expectEqual(@as(usize, 2), hdrs_arr.len);
-            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
-            try std.testing.expectEqualStrings("packages/groups/llm/kernels/qs_llm_abi.h", hdrs_arr[1].object.get("path").?.string);
+            try std.testing.expectEqualStrings("packages/quickgroup-common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
+            try std.testing.expectEqualStrings("packages/quickgroup-llm/kernels/qs_llm_abi.h", hdrs_arr[1].object.get("path").?.string);
             const src_file = uobj.get("source_file").?.string;
             const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(dumped_msl);
@@ -3094,13 +3094,13 @@ test "qs_aot cache: key covers toolchain identity, shader, header, math mode, la
     const pr_b = "format=qs-aot-probe-v2\nmath_flag_kind=fmetal_math_mode\nmetal32_needs_min_os=1\n";
 
     const hdrs_a = [_]metal_units.HeaderInput{
-        .{ .path = "packages/groups/common/include/qs_kernel.h", .source = "#define QS_V 1\n" },
+        .{ .path = "packages/quickgroup-common/include/qs_kernel.h", .source = "#define QS_V 1\n" },
     };
     const hdrs_src_b = [_]metal_units.HeaderInput{
-        .{ .path = "packages/groups/common/include/qs_kernel.h", .source = "#define QS_V 2\n" },
+        .{ .path = "packages/quickgroup-common/include/qs_kernel.h", .source = "#define QS_V 2\n" },
     };
     const hdrs_path_b = [_]metal_units.HeaderInput{
-        .{ .path = "packages/groups/common/include/qs_other.h", .source = "#define QS_V 1\n" },
+        .{ .path = "packages/quickgroup-common/include/qs_other.h", .source = "#define QS_V 1\n" },
     };
 
     const flags_a = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };

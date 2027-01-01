@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Regression test for #1591: Zig 0.17.1 configure cache invalidation on
-# directory-listing changes under `packages/groups` and `recipes` (both root
+# directory-listing changes under `packages/quickgroup-*` and `recipes` (both root
 # `build.zig` and standalone `packages/quickserve/build.zig`).
 #
 # Runs on an isolated copy of the working tree with a single persistent
@@ -26,7 +26,7 @@ tar -C "$ROOT" \
   --exclude='zig-out' \
   --exclude='.git' \
   --exclude='.quickpack' \
-  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts tools src packages tests | tar -xf - -C "$WORK"
+  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts tools packages tests | tar -xf - -C "$WORK"
 
 # Create the quicktok adapter sentinel files and verified lock stamp so
 # `createMlxServeTextModule` does not call `b.graph.poisonCache()`; this exercises
@@ -73,14 +73,14 @@ if [ "$cfg0" != "$cfg0b" ]; then
 fi
 echo "PASS T0: configure cache is active and hits on unchanged tree ($cfg0)"
 
-# ── T1: Add new kernel + .unit under packages/groups with warm .zig-cache ────
-cat > "$WORK/packages/groups/elem/kernels/qs_probe_1591.metal" <<'METAL'
+# ── T1: Add new kernel + .unit in a kernel group with warm .zig-cache ────────
+cat > "$WORK/packages/quickgroup-elem/kernels/qs_probe_1591.metal" <<'METAL'
 #include <metal_stdlib>
 using namespace metal;
 kernel void probe_1591_fn(device float* a [[buffer(0)]]) { a[0] = 1.0f; }
 METAL
 printf 'id = probe_1591\nbackends = metal\nmodes = precise\nmetal_std = metal3_2\nsource = flatten\nbf16_allow = probe_1591_fn\tnative_only\t#1591\n' \
-  > "$WORK/packages/groups/elem/kernels/qs_probe_1591.metal.unit"
+  > "$WORK/packages/quickgroup-elem/kernels/qs_probe_1591.metal.unit"
 
 zig build precompile-metallibs -Dprecompile-metal=false
 allowlist="$WORK/zig-out/precompiled_metallibs/bf16-fptrunc-allowlist.tsv"
@@ -92,10 +92,10 @@ echo "PASS T1: added kernel + .unit invalidated configure cache and appeared in 
 
 # ── T2: Delete added kernel + .unit AND a nested existing kernel + .unit ─────
 rm -f \
-  "$WORK/packages/groups/elem/kernels/qs_probe_1591.metal" \
-  "$WORK/packages/groups/elem/kernels/qs_probe_1591.metal.unit" \
-  "$WORK/packages/groups/rdna_attn/kernels/gfx1201/qsa_score.s" \
-  "$WORK/packages/groups/rdna_attn/kernels/gfx1201/qsa_score.s.unit"
+  "$WORK/packages/quickgroup-elem/kernels/qs_probe_1591.metal" \
+  "$WORK/packages/quickgroup-elem/kernels/qs_probe_1591.metal.unit" \
+  "$WORK/packages/quickgroup-rdna-attn/kernels/gfx1201/qsa_score.s" \
+  "$WORK/packages/quickgroup-rdna-attn/kernels/gfx1201/qsa_score.s.unit"
 
 zig build precompile-metallibs -Dprecompile-metal=false
 if grep -Fq "probe_1591_fn" "$allowlist"; then
@@ -106,7 +106,7 @@ echo "PASS T2: deleted kernels + .unit files invalidated configure cache and reb
 
 # ── T3: In-place file edit keeps configure cache hit (not poisonCache) ───────
 cfg_before_edit="$(zig build --print-configuration-path -Dprecompile-metal=false)"
-printf '\n// #1591 in-place edit check\n' >> "$WORK/packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
+printf '\n// #1591 in-place edit check\n' >> "$WORK/packages/quickgroup-llm/kernels/qs_llm_argmax_partials.qk.hpp"
 cfg_after_edit="$(zig build --print-configuration-path -Dprecompile-metal=false)"
 if [ "$cfg_before_edit" != "$cfg_after_edit" ]; then
   echo "FAIL T3: in-place file edit unexpectedly invalidated configure cache ($cfg_before_edit vs $cfg_after_edit)" >&2

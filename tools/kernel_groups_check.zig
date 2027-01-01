@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Host-independent kernel-group invariant checker (`zig build kernel-groups-check`).
 //!
-//! Enforces five invariants across `packages/groups/`:
-//!   - R1: Composable headers (`packages/groups/**/*.qkh.hpp`) sit directly in `<g>/kernels/`
+//! A kernel group is a folder `packages/quickgroup-*` other than `quickgroup-catalog` and the host code (`*-host`). The name of
+//! a group has `_` where its folder has `-`: `nax_int8` is `packages/quickgroup-nax-int8`. `package_deps_check.zig` owns this
+//! rule (`groupOfFolder`, `groupDir`).
+//!
+//! Enforces these invariants across the kernel groups:
+//!   - R1: Composable headers (`<g>/**/*.qkh.hpp`) sit directly in `<g>/kernels/`
 //!         (or in a mirrored sub-lane `<g>/kernels/{shared,bf16,int8}/`), equal each group's
 //!         `units.zig` `KERNEL_UNITS` table entry, belong to a tabled group, and have globally
 //!         unique basenames across all groups.
@@ -19,7 +23,7 @@
 //!         / composable header references (resolved via `KERNEL_UNITS`), and C/C++/MSL `#include`
 //!         references, is acyclic, and has zero stale waivers or allowlist entries (#905).
 //!         An `@import` that only a test uses (a `test` block, or a test file) needs no entry.
-//!   - R5: Quicksilver-owned kernels under `packages/groups/` must not call hardware
+//!   - R5: Quicksilver-owned kernels of the kernel groups must not call hardware
 //!         `sin`/`cos`/`sincos`/`sinpi`/`cospi`/`exp2` directly; they must use `qs_rope_math.h`
 //!         (#1123). Checked over the C/C++ line-spliced, comment-stripped, `#define`-aware token
 //!         stream. Only explicit out-of-scope MLX-parity, Qwen4 fusion, attention-softmax `exp2`,
@@ -27,14 +31,14 @@
 //!         (`packages/mlx_stock_metal/jit/utils_preamble.metal` is pinned verbatim by SHA-256
 //!         by per-file `*.sha256` sidecars under `packages/mlx_stock_metal/` and verified by `scripts/check-mlx-stock-metal.py`.)
 
-//!   - R6: Kernel sources under `packages/groups/` and `packages/qs_nonfinite/` (excluding the single-owner
+//!   - R6: Kernel sources of the kernel groups and of `packages/qs_nonfinite/` (excluding the single-owner
 //!         `packages/qs_nonfinite/qs_nonfinite.h`) must not call raw non-finite-unsafe `max`/`min`/`fmax`/
 //!         `fmin`/`clamp`/`isnan`/`isfinite`/`simd_max`/`simd_min` outside an explicit,
 //!         monotonically shrinking allowlist (`NONFINITE_ALLOWLIST`), enforced via the shared
 //!         `qs_nonfinite_lint` scanner (`packages/qs_nonfinite/nonfinite_lint.zig`).
 //!   - R7: No build file, script, or Zig source may read or copy raw disk
-//!         `packages/groups/common/include/qs_kernel.h` outside the single-owner splice sites
-//!         (`packages/groups/common/header.zig`, `build.zig`) and read-only path-identity
+//!         `packages/quickgroup-common/include/qs_kernel.h` outside the single-owner splice sites
+//!         (`header.zig` and `build.zig` of `packages/quickgroup-common/`) and read-only path-identity
 //!         metadata/tests (`RAW_QS_KERNEL_H_ALLOWLIST`). Consumers must use the exported
 //!         flattened `qs_kernel_h` artifact (`qs_dep.namedLazyPath("qs_kernel_h")` or
 //!         `zig build qs-kernel-h`).
@@ -50,8 +54,9 @@ const repo_roots = @import("repo_roots");
 const manifest_schema = @import("manifest_schema");
 
 const btsv = kg_common_hdr.backends_tsv;
+const groupDir = pkg_deps.groupDir;
 
-/// Directories under `packages/groups/` that intentionally do not ship a `quickpack.yaml`.
+/// Names of kernel groups that intentionally do not ship a `quickpack.yaml`.
 pub const NON_PACKAGE_GROUP_DIRS = [_][]const u8{};
 
 /// Non-package Zig modules owned by a specific kernel-group package (not matching `quickgroup_<dir>`).
@@ -90,31 +95,31 @@ pub const HwTrigAllowlistEntry = struct {
 
 pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
-        .rel_path = "packages/groups/common/include/qs_kernel.h",
+        .rel_path = "packages/quickgroup-common/include/qs_kernel.h",
         .sincos_calls = 8,
         .exp2_calls = 7,
         .reason = "portable backend wrapper definitions (qs_sin/cos/exp2_f32) and the shared softmax rescale (#922)",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/ops_norm_reduce_core.qkh.hpp",
         .sincos_calls = 6,
         .exp2_calls = 3,
         .reason = "stock-MLX parity OpsRopeMlxHelpers::run_mlx only",
     },
     .{
-        .rel_path = "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-fusion/kernels/head_norm_rope_core.qkh.hpp",
         .sincos_calls = 8,
         .exp2_calls = 1,
         .reason = "shared fusion core imported by turbonax (out of scope per #1123)",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp",
         .sincos_calls = 0,
         .exp2_calls = 1,
         .reason = "attention softmax exp2 only",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_sdpa.metal",
         .sincos_calls = 0,
         .exp2_calls = 4,
         .reason = "stock-MLX NAX SDPA softmax exp2 only",
@@ -130,102 +135,102 @@ pub const NonfiniteAllowlistEntry = nonfinite_lint.AllowlistEntry;
 
 pub const NONFINITE_ALLOWLIST = [_]NonfiniteAllowlistEntry{
     .{
-        .rel_path = "packages/groups/common/include/qs_kernel.h",
+        .rel_path = "packages/quickgroup-common/include/qs_kernel.h",
         .max_calls = 32,
         .reason = "portable backend wrapper definitions (qs_fmax/max/min/clamp/simd_max/isfinite_f32) pending migration",
     },
     .{
-        .rel_path = "packages/groups/common/include/qs_smoke_kernel.qk.hpp",
+        .rel_path = "packages/quickgroup-common/include/qs_smoke_kernel.qk.hpp",
         .max_calls = 3,
         .reason = "existing smoke kernel qs_fmax / QS_SIMD_MAX calls pending qs_nonfinite.h migration",
     },
     .{
-        .rel_path = "packages/groups/fusion/kernels/fwht256_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-fusion/kernels/fwht256_core.qkh.hpp",
         .max_calls = 1,
         .reason = "existing qs_fwht::isfinite_f32 call pending qs_isfinite migration",
     },
     .{
-        .rel_path = "packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp",
+        .rel_path = "packages/quickgroup-fusion/kernels/x8_x17_extensions.qkh.hpp",
         .max_calls = 2,
         .reason = "existing qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{
-        .rel_path = "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-llm/kernels/llm_transcendental_core.qkh.hpp",
         .max_calls = 7,
         .reason = "existing qs_max_f32 / qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/nax_ops_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-nax/kernels/nax_ops_core.qkh.hpp",
         .max_calls = 6,
         .reason = "integer tile-extent min() bounds pending qs_min_i32 migration",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm.metal",
         .max_calls = 1,
         .reason = "stock-MLX NAX GEMM baseline",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_fused.metal",
         .max_calls = 2,
         .reason = "stock-MLX NAX fused GEMM baseline",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm_splitk.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_splitk.metal",
         .max_calls = 4,
         .reason = "stock-MLX NAX split-K GEMM baseline",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_gemm_thin.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_thin.metal",
         .max_calls = 1,
         .reason = "stock-MLX NAX thin GEMM baseline",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_qmm.metal",
         .max_calls = 23,
         .reason = "stock-MLX NAX QMM baseline",
     },
     .{
-        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal",
+        .rel_path = "packages/quickgroup-nax/kernels/qs_mlx_nax_sdpa.metal",
         .max_calls = 9,
         .reason = "stock-MLX NAX SDPA baseline",
     },
     .{
-        .rel_path = "packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp",
+        .rel_path = "packages/quickgroup-nax-int8/kernels/nax_int8_epilogues.qkh.hpp",
         .max_calls = 2,
         .reason = "integer column-clamp metal::min() bounds pending migration",
     },
     .{
-        .rel_path = "packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
+        .rel_path = "packages/quickgroup-nax-int8/kernels/nax_int8_hint_loaders.qkh.hpp",
         .max_calls = 3,
         .reason = "integer tile-clamp metal::min() bounds pending migration",
     },
     .{
-        .rel_path = "packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
+        .rel_path = "packages/quickgroup-nax-int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
         .max_calls = 8,
         .reason = "integer tile-clamp metal::min() bounds pending migration",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/ops_matmul_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/ops_matmul_core.qkh.hpp",
         .max_calls = 12,
         .reason = "integer tile-extent min() bounds pending migration",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/ops_norm_reduce_core.qkh.hpp",
         .max_calls = 50,
         .reason = "existing reduction/softmax max/min/fmax/fmin/simd_max sites pending qs_nonfinite.h migration",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/qs_ops_copy.qk.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/qs_ops_copy.qk.hpp",
         .max_calls = 4,
         .reason = "integer copy-tile min() bounds pending migration",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/qs_ops_matmul_mlx.qk.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/qs_ops_matmul_mlx.qk.hpp",
         .max_calls = 9,
         .reason = "stock-MLX matmul integer bounds pending migration",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
+        .rel_path = "packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp",
         .max_calls = 13,
         .reason = "existing SDPA max/min/simd_max sites pending qs_nonfinite.h migration",
     },
@@ -349,6 +354,7 @@ pub const StandaloneUnit = struct {
 };
 
 pub const PackageInfo = struct {
+    /// The name of the group, as `nax_int8`. `groupDir` gives its folder.
     dir_name: []const u8,
     pkg_name: []const u8,
     endpoints: btsv.BackendMask = .{},
@@ -448,6 +454,7 @@ pub const CheckError = error{
     InvalidGeneratedManifest,
     EndpointMismatch,
     // R4
+    InvalidGroupFolder,
     InvalidManifest,
     MissingGroupManifest,
     InvalidZigSource,
@@ -475,15 +482,15 @@ pub const RawQsKernelHAllowEntry = struct {
 
 /// Single-owner splice sites + read-only path-identity metadata/test files permitted to
 /// mention `include/qs_kernel.h`. No other script, tool, build file, or Zig source may
-/// read or copy raw `packages/groups/common/include/qs_kernel.h`.
+/// read or copy raw `packages/quickgroup-common/include/qs_kernel.h`.
 pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
     .{
-        .rel_path = "packages/groups/common/build.zig",
+        .rel_path = "packages/quickgroup-common/build.zig",
         .max_refs = 1,
         .reason = "`QS_KERNEL_H`, the flattened header that the named LazyPath `qs_kernel_h` and the step `qs-kernel-h` hand out",
     },
     .{
-        .rel_path = "packages/groups/common/header.zig",
+        .rel_path = "packages/quickgroup-common/header.zig",
         .max_refs = 3,
         .reason = "single-owner comptime splice `QS_KERNEL_HEADER`, `QS_KERNEL_HEADER_PATH`, and negative #error guard assertion",
     },
@@ -493,12 +500,12 @@ pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
         .reason = "R5/R6/R7 allowlist path constants and unit tests (never reads raw header as C/Metal)",
     },
     .{
-        .rel_path = "packages/groups/elem/test/conformance_tests.zig",
+        .rel_path = "packages/quickgroup-elem/test/conformance_tests.zig",
         .max_refs = null,
         .reason = "header identity path string assertion only",
     },
     .{
-        .rel_path = "packages/groups/llm/test/conformance_tests.zig",
+        .rel_path = "packages/quickgroup-llm/test/conformance_tests.zig",
         .max_refs = null,
         .reason = "header identity path string assertion only",
     },
@@ -748,10 +755,9 @@ pub fn resolveZigImportPackage(
             switch (resolved) {
                 .options, .external => return .ignore,
                 .single_dir => |owner_dir| {
-                    if (std.mem.eql(u8, owner_dir, ".")) return .ignore;
-                    if (std.mem.startsWith(u8, owner_dir, "packages/groups/")) {
-                        const gdir = owner_dir["packages/groups/".len..];
-                        if (findPackageByDir(packages, gdir)) |pname| return .{ .package = pname };
+                    if (std.mem.eql(u8, owner_dir, ".") or std.mem.eql(u8, owner_dir, pkg_deps.CORE)) return .ignore;
+                    if (pkg_deps.groupOfDir(owner_dir)) |group| {
+                        if (findPackageByDir(packages, group.name())) |pname| return .{ .package = pname };
                     }
                     if (repo_roots.packageRootOf(owner_dir)) |r| {
                         const pdir = owner_dir[r.len + 1 ..];
@@ -913,16 +919,20 @@ pub fn scanZigSource(
             defer a.free(lit);
             if (!isKernelHeaderLiteral(lit)) continue;
             const PrefixRel = struct { prefix: []const u8, unit_rel: []const u8 };
+            // A path from the repository root names the folder of the group; each other literal names the group itself.
+            const folder_end: usize = if (std.mem.startsWith(u8, lit, "packages/"))
+                std.mem.indexOfScalarPos(u8, lit, "packages/".len, '/') orelse 0
+            else
+                0;
+            const lit_group = pkg_deps.groupOfDir(lit[0..folder_end]);
             const prefix_and_rel: PrefixRel = blk: {
-                if (std.mem.startsWith(u8, lit, "packages/groups/")) {
-                    const rest = lit["packages/groups/".len..];
-                    const next_slash = std.mem.indexOfScalar(u8, rest, '/') orelse continue;
-                    const after_pkg = rest[next_slash + 1 ..];
+                if (lit_group) |*group| {
+                    const after_pkg = lit[folder_end + 1 ..];
                     const unit_rel = if (std.mem.startsWith(u8, after_pkg, "kernels/"))
                         after_pkg["kernels/".len..]
                     else
                         pathBasename(lit);
-                    break :blk .{ .prefix = rest[0..next_slash], .unit_rel = unit_rel };
+                    break :blk .{ .prefix = group.name(), .unit_rel = unit_rel };
                 }
                 const slash = std.mem.indexOfScalar(u8, lit, '/') orelse continue;
                 break :blk .{ .prefix = lit[0..slash], .unit_rel = lit[slash + 1 ..] };
@@ -1044,22 +1054,13 @@ fn resolveRelativeInclude(
         }
     }
 
-    var group_dir: ?[]const u8 = null;
-    if (segs.items.len >= 3 and
-        std.mem.eql(u8, segs.items[0], "packages") and
-        std.mem.eql(u8, segs.items[1], "groups"))
-    {
-        group_dir = segs.items[2];
-    } else if (segs.items.len >= 2 and
-        !std.mem.eql(u8, segs.items[0], "packages") and
-        resolveHeaderPrefixPackage(packages, segs.items[0]) != null)
-    {
-        group_dir = segs.items[0];
+    if (segs.items.len < 2) return null;
+    if (std.mem.eql(u8, segs.items[0], "packages")) {
+        const group = pkg_deps.groupOfFolder(segs.items[1]) orelse return null;
+        if (std.mem.eql(u8, group.name(), pkg.dir_name)) return pkg.pkg_name;
+        return resolveHeaderPrefixPackage(packages, group.name());
     }
-
-    const gd = group_dir orelse return null;
-    if (std.mem.eql(u8, gd, pkg.dir_name)) return pkg.pkg_name;
-    return resolveHeaderPrefixPackage(packages, gd);
+    return resolveHeaderPrefixPackage(packages, segs.items[0]);
 }
 
 /// Scan C/C++/MSL source files for `#include "..."` and `#include <...>` outside comments.
@@ -1882,7 +1883,7 @@ const DiskComposable = struct {
     }
 };
 
-/// Single recursive file walker for `packages/groups/*` trees (skips `.zig-cache`, `zig-out`, `.git`).
+/// Single recursive file walker for the kernel-group trees (skips `.zig-cache`, `zig-out`, `.git`).
 fn walkGroupTree(
     a: std.mem.Allocator,
     dir_fd: fsopen.Fd,
@@ -2046,7 +2047,7 @@ fn checkRawQsKernelHeaderFile(rel_path: []const u8, bytes: []const u8, quiet: bo
             return error.ForbiddenRawQsKernelHeaderRead;
         }
         const is_raw_ref = std.mem.indexOf(u8, effective, "common/include/qs_kernel.h") != null or
-            (std.mem.startsWith(u8, rel_path, "packages/groups/common/") and
+            (std.mem.startsWith(u8, rel_path, "packages/quickgroup-common/") and
             std.mem.indexOf(u8, effective, "include/qs_kernel.h") != null);
         if (is_raw_ref) {
             if (first_line == 0) first_line = line_no;
@@ -2298,13 +2299,13 @@ pub fn checkTree(
         }
         for (kg.units, 0..) |unit, ui| {
             if (!isValidComposableUnitRel(unit)) {
-                logFail(q, "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: invalid unit name '{s}'\n", .{ kg.group, unit });
+                logFail(q, "[kernel-groups-check] R1 FAIL {f}/units.zig: invalid unit name '{s}'\n", .{ groupDir(kg.group), unit });
                 recordErr(&first_err, error.InvalidGroupTable);
             }
             const unit_base = pathBasename(unit);
             for (kg.units[0..ui]) |prev_u| {
                 if (std.mem.eql(u8, prev_u, unit) or std.mem.eql(u8, pathBasename(prev_u), unit_base)) {
-                    logFail(q, "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: duplicate unit '{s}'\n", .{ kg.group, unit });
+                    logFail(q, "[kernel-groups-check] R1 FAIL {f}/units.zig: duplicate unit '{s}'\n", .{ groupDir(kg.group), unit });
                     recordErr(&first_err, error.InvalidGroupTable);
                 }
             }
@@ -2325,8 +2326,6 @@ pub fn checkTree(
 
     var pkgs_dir = try fsopen.openDirBeneath(a, repo_root_fd, "packages");
     defer pkgs_dir.close();
-    var groups_dir = try fsopen.openDirBeneath(a, pkgs_dir.fd, "groups");
-    defer groups_dir.close();
 
     var top_pkg_manifests: std.StringHashMapUnmanaged(void) = .empty;
     defer {
@@ -2381,11 +2380,18 @@ pub fn checkTree(
 
     // ── Pass 1: discover groups, manifests, composable headers, standalone units, and backends.tsv ──
     {
-        var it = try fsopen.iterate(a, groups_dir.fd);
+        var it = try fsopen.iterate(a, pkgs_dir.fd);
         defer it.deinit();
         while (try it.next()) |ent| {
             if (ent.kind != .directory) continue;
-            var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, ent.name);
+            const group = pkg_deps.groupOfFolder(ent.name) orelse continue;
+            if (std.mem.indexOfScalar(u8, ent.name, '_') != null) {
+                // `groupDir` cannot give this folder back, so the later passes would not read it.
+                logFail(q, "[kernel-groups-check] R1 FAIL packages/{s}: the folder of a kernel group has '-', not '_'\n", .{ent.name});
+                recordErr(&first_err, error.InvalidGroupFolder);
+                continue;
+            }
+            var gdir = try fsopen.openDirBeneath(a, pkgs_dir.fd, ent.name);
             defer gdir.close();
 
             var standalone_rels: std.ArrayListUnmanaged([]u8) = .empty;
@@ -2406,7 +2412,7 @@ pub fn checkTree(
             if (yaml_opt == null) {
                 var allowed = false;
                 for (allowlist.non_package_dirs, 0..) |d, idx| {
-                    if (std.mem.eql(u8, d, ent.name)) {
+                    if (std.mem.eql(u8, d, group.name())) {
                         hits.non_package_dirs[idx] += 1;
                         allowed = true;
                         break;
@@ -2415,7 +2421,7 @@ pub fn checkTree(
                 if (!allowed) {
                     logFail(
                         q,
-                        "[kernel-groups-check] R4 FAIL packages/groups/{s}: missing quickpack.yaml (not in NON_PACKAGE_GROUP_DIRS)\n",
+                        "[kernel-groups-check] R4 FAIL packages/{s}: missing quickpack.yaml (not in NON_PACKAGE_GROUP_DIRS)\n",
                         .{ent.name},
                     );
                     recordErr(&first_err, error.MissingGroupManifest);
@@ -2425,7 +2431,7 @@ pub fn checkTree(
                 }
                 // Still walk for misplaced/unlisted `.qkh.hpp` headers and stray `.s`/`.S` files in non-package dirs.
                 const disc_v: DiscoveryVisitor = .{
-                    .group_name = ent.name,
+                    .group_name = group.name(),
                     .pkg_opt = null,
                     .composables = &disk_composables,
                     .standalone_rels = &standalone_rels,
@@ -2435,7 +2441,7 @@ pub fn checkTree(
                     if (isAssemblyExt(sr)) {
                         logFail(
                             q,
-                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/{s}: assembly file forbidden in non-package directory\n",
+                            "[kernel-groups-check] R2 FAIL packages/{s}/{s}: assembly file forbidden in non-package directory\n",
                             .{ ent.name, sr },
                         );
                         recordErr(&first_err, error.InvalidAssemblyUnitPath);
@@ -2444,14 +2450,14 @@ pub fn checkTree(
                 continue;
             }
 
-            var pkg = parseManifestSummary(a, ent.name, yaml_opt.?) catch |err| {
-                logFail(q, "[kernel-groups-check] R4 FAIL packages/groups/{s}/quickpack.yaml: {s}\n", .{ ent.name, @errorName(err) });
+            var pkg = parseManifestSummary(a, group.name(), yaml_opt.?) catch |err| {
+                logFail(q, "[kernel-groups-check] R4 FAIL packages/{s}/quickpack.yaml: {s}\n", .{ ent.name, @errorName(err) });
                 return err;
             };
             errdefer pkg.deinit(a);
 
             const disc_v: DiscoveryVisitor = .{
-                .group_name = ent.name,
+                .group_name = group.name(),
                 .pkg_opt = &pkg,
                 .composables = &disk_composables,
                 .standalone_rels = &standalone_rels,
@@ -2459,7 +2465,7 @@ pub fn checkTree(
             try walkGroupTree(a, gdir.fd, "", &disc_v);
 
             // Collect `common/include/*.qk.hpp` for R2b (`qs_smoke_kernel.qk.hpp`).
-            if (std.mem.eql(u8, ent.name, "common")) {
+            if (std.mem.eql(u8, group.name(), "common")) {
                 if (fsopen.openDirBeneath(a, gdir.fd, "include")) |inc_dir_val| {
                     var inc_dir = inc_dir_val;
                     defer inc_dir.close();
@@ -2482,7 +2488,7 @@ pub fn checkTree(
                     a.free(stale_b);
                     logFail(
                         q,
-                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: checked-in backends.tsv is forbidden; use per-unit *.unit sidecars (#1424)\n",
+                        "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: checked-in backends.tsv is forbidden; use per-unit *.unit sidecars (#1424)\n",
                         .{ent.name},
                     );
                     recordErr(&first_err, error.ExtraBackendsTsvRow);
@@ -2492,7 +2498,7 @@ pub fn checkTree(
                 }
             }
             const btsv_opt: ?[]u8 = if (allowlist.backends_dir_fd) |bdfd| blk_b: {
-                const tsv_name = try std.fmt.allocPrint(a, "{s}.tsv", .{ent.name});
+                const tsv_name = try std.fmt.allocPrint(a, "{s}.tsv", .{group.name()});
                 defer a.free(tsv_name);
                 break :blk_b fsopen.readAlloc(a, bdfd, tsv_name, .{
                     .source = .project,
@@ -2515,7 +2521,7 @@ pub fn checkTree(
                 const rows = btsv.parseAllAlloc(a, btsv_bytes) catch |err| {
                     logFail(
                         q,
-                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: parse error {s}\n",
+                        "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: parse error {s}\n",
                         .{ ent.name, @errorName(err) },
                     );
                     recordErr(&first_err, err);
@@ -2528,7 +2534,7 @@ pub fn checkTree(
                     if (std.mem.endsWith(u8, row.rel_path, ".qkh.hpp")) {
                         logFail(
                             q,
-                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: composable header '{s}' must not appear in backends.tsv\n",
+                            "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: composable header '{s}' must not appear in backends.tsv\n",
                             .{ ent.name, row.rel_path },
                         );
                         recordErr(&first_err, error.ComposableHeaderInBackendsTsv);
@@ -2544,7 +2550,7 @@ pub fn checkTree(
                     if (!on_disk) {
                         logFail(
                             q,
-                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: row '{s}' has no matching standalone unit under kernels/\n",
+                            "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: row '{s}' has no matching standalone unit under kernels/\n",
                             .{ ent.name, row.rel_path },
                         );
                         recordErr(&first_err, error.ExtraBackendsTsvRow);
@@ -2554,7 +2560,7 @@ pub fn checkTree(
                         if (!isValidAssemblyUnitRelPath(row.rel_path)) {
                             logFail(
                                 q,
-                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: assembly unit '{s}' must live at kernels/<admitted-chip>/<name>.s\n",
+                                "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: assembly unit '{s}' must live at kernels/<admitted-chip>/<name>.s\n",
                                 .{ ent.name, row.rel_path },
                             );
                             recordErr(&first_err, error.InvalidAssemblyUnitPath);
@@ -2567,7 +2573,7 @@ pub fn checkTree(
                         const asm_chip = parseAdmittedAssemblyChip(asm_chip_str) orelse {
                             logFail(
                                 q,
-                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: unadmitted assembly chip '{s}' in '{s}'\n",
+                                "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: unadmitted assembly chip '{s}' in '{s}'\n",
                                 .{ ent.name, asm_chip_str, row.rel_path },
                             );
                             recordErr(&first_err, error.InvalidAssemblyUnitPath);
@@ -2579,7 +2585,7 @@ pub fn checkTree(
                                 if (!row.backends.hip or row.backends.metal or row.backends.cuda or row.backends.rdna4_hsa) {
                                     logFail(
                                         q,
-                                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: {s} assembly unit '{s}' must declare backend 'hip' only\n",
+                                        "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: {s} assembly unit '{s}' must declare backend 'hip' only\n",
                                         .{ ent.name, asm_chip_str, row.rel_path },
                                     );
                                     recordErr(&first_err, error.InvalidAssemblyBackend);
@@ -2591,7 +2597,7 @@ pub fn checkTree(
                                 if (!row.backends.rdna4_hsa or row.backends.metal or row.backends.cuda or row.backends.hip) {
                                     logFail(
                                         q,
-                                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: gfx1201 assembly unit '{s}' must declare backend 'rdna4_hsa' only\n",
+                                        "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: gfx1201 assembly unit '{s}' must declare backend 'rdna4_hsa' only\n",
                                         .{ ent.name, row.rel_path },
                                     );
                                     recordErr(&first_err, error.InvalidAssemblyBackend);
@@ -2612,7 +2618,7 @@ pub fn checkTree(
                     if (isAssemblyExt(sr) and !isValidAssemblyUnitRelPath(sr)) {
                         logFail(
                             q,
-                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/{s}: assembly file must sit at kernels/<chip>/<name>.s\n",
+                            "[kernel-groups-check] R2 FAIL packages/{s}/{s}: assembly file must sit at kernels/<chip>/<name>.s\n",
                             .{ ent.name, sr },
                         );
                         recordErr(&first_err, error.InvalidAssemblyUnitPath);
@@ -2628,7 +2634,7 @@ pub fn checkTree(
                     if (!listed) {
                         logFail(
                             q,
-                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: standalone unit '{s}' missing row\n",
+                            "[kernel-groups-check] R2 FAIL packages/{s}/backends.tsv: standalone unit '{s}' missing row\n",
                             .{ ent.name, sr },
                         );
                         recordErr(&first_err, error.MissingBackendsTsvRow);
@@ -2642,14 +2648,14 @@ pub fn checkTree(
                         if (!isValidAssemblyUnitRelPath(sr)) {
                             logFail(
                                 q,
-                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/{s}: assembly file must sit at kernels/<chip>/<name>.s\n",
+                                "[kernel-groups-check] R2 FAIL packages/{s}/{s}: assembly file must sit at kernels/<chip>/<name>.s\n",
                                 .{ ent.name, sr },
                             );
                             recordErr(&first_err, error.InvalidAssemblyUnitPath);
                         } else {
                             logFail(
                                 q,
-                                "[kernel-groups-check] R2 FAIL packages/groups/{s}: assembly unit '{s}' requires an explicit backends.tsv row\n",
+                                "[kernel-groups-check] R2 FAIL packages/{s}: assembly unit '{s}' requires an explicit backends.tsv row\n",
                                 .{ ent.name, sr },
                             );
                             recordErr(&first_err, error.MissingBackendsTsvRow);
@@ -2676,16 +2682,16 @@ pub fn checkTree(
         if (!valid_loc) {
             logFail(
                 q,
-                "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: composable header must sit directly in packages/groups/{s}/kernels/ or kernels/{{shared,bf16,int8}}/\n",
-                .{ dc.group, dc.rel_in_group, dc.group },
+                "[kernel-groups-check] R1 FAIL {f}/{s}: composable header must sit directly in {f}/kernels/ or kernels/{{shared,bf16,int8}}/\n",
+                .{ groupDir(dc.group), dc.rel_in_group, groupDir(dc.group) },
             );
             recordErr(&first_err, error.MisplacedComposableHeader);
         }
         if (!isTabledComposableGroup(kernel_groups, dc.group)) {
             logFail(
                 q,
-                "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: group '{s}' has composable headers but no KERNEL_GROUPS entry\n",
-                .{ dc.group, dc.rel_in_group, dc.group },
+                "[kernel-groups-check] R1 FAIL {f}/{s}: group '{s}' has composable headers but no KERNEL_GROUPS entry\n",
+                .{ groupDir(dc.group), dc.rel_in_group, dc.group },
             );
             recordErr(&first_err, error.UntabledComposableGroup);
         }
@@ -2708,8 +2714,8 @@ pub fn checkTree(
             if (!listed) {
                 logFail(
                     q,
-                    "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: file on disk is not listed in packages/groups/{s}/units.zig\n",
-                    .{ kg.group, dc.rel_in_group, kg.group },
+                    "[kernel-groups-check] R1 FAIL {f}/{s}: file on disk is not listed in {f}/units.zig\n",
+                    .{ groupDir(kg.group), dc.rel_in_group, groupDir(kg.group) },
                 );
                 recordErr(&first_err, error.UnlistedComposableHeader);
             }
@@ -2728,8 +2734,8 @@ pub fn checkTree(
             if (!exists) {
                 logFail(
                     q,
-                    "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: listed unit '{s}' missing on disk\n",
-                    .{ kg.group, u },
+                    "[kernel-groups-check] R1 FAIL {f}/units.zig: listed unit '{s}' missing on disk\n",
+                    .{ groupDir(kg.group), u },
                 );
                 recordErr(&first_err, error.MissingComposableHeader);
             }
@@ -2874,8 +2880,8 @@ pub fn checkTree(
             if (!found_pkg) {
                 logFail(
                     q,
-                    "[kernel-groups-check] R3 FAIL packages/groups/{s}: KERNEL_GROUPS entry has no quickpack.yaml package\n",
-                    .{gm.group},
+                    "[kernel-groups-check] R3 FAIL {f}: KERNEL_GROUPS entry has no quickpack.yaml package\n",
+                    .{groupDir(gm.group)},
                 );
                 recordErr(&first_err, error.MissingGroupManifest);
             }
@@ -2900,9 +2906,9 @@ pub fn checkTree(
                 var got_buf: [64]u8 = undefined;
                 logFail(
                     q,
-                    "[kernel-groups-check] R3 FAIL packages/groups/{s}/quickpack.yaml: endpoints=[{s}] != unit backend union [{s}]\n",
+                    "[kernel-groups-check] R3 FAIL {f}/quickpack.yaml: endpoints=[{s}] != unit backend union [{s}]\n",
                     .{
-                        pkg.dir_name,
+                        groupDir(pkg.dir_name),
                         formatBackendMask(pkg.endpoints, &got_buf),
                         formatBackendMask(expected, &exp_buf),
                     },
@@ -2914,10 +2920,10 @@ pub fn checkTree(
 
     // ── R4: Pass 2 — scan package sources, validate deps/cycles/waivers/allowlists ──
     for (packages.items) |*pkg| {
-        var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, pkg.dir_name);
-        defer gdir.close();
-        const rel = try std.fmt.allocPrint(a, "packages/groups/{s}", .{pkg.dir_name});
+        const rel = try std.fmt.allocPrint(a, "{f}", .{groupDir(pkg.dir_name)});
         defer a.free(rel);
+        var gdir = try fsopen.openDirBeneath(a, repo_root_fd, rel);
+        defer gdir.close();
         const pkg_v: PackageScanVisitor = .{
             .packages = packages.items,
             .kernel_groups = kernel_groups,
@@ -2946,7 +2952,7 @@ pub fn checkTree(
     if (hits.hw_trig_err) |err| recordErr(&first_err, err);
     if (hits.nonfinite_err) |err| recordErr(&first_err, err);
 
-    // ── R7: enforce nobody reads or copies raw disk `packages/groups/common/include/qs_kernel.h` ──
+    // ── R7: enforce nobody reads or copies raw disk `packages/quickgroup-common/include/qs_kernel.h` ──
     try checkNoRawQsKernelHeaderReads(a, repo_root_fd, q, &first_err);
 
     validatePackages(a, packages.items, exceptions, q) catch |err| {
@@ -2960,7 +2966,7 @@ pub fn checkTree(
     if (first_err) |e| return e;
 }
 
-/// Collect non-Zig R4 references (`cpp_include` and `cpp_header`) from `packages/groups/*`
+/// Collect non-Zig R4 references (`cpp_include` and `cpp_header`) from the kernel groups
 /// so repo-wide A1 unused checks recognize kernel-group dependencies used via C++/MSL headers.
 fn collectGroupNonZigRefs(
     a: std.mem.Allocator,
@@ -2970,8 +2976,8 @@ fn collectGroupNonZigRefs(
     out_refs: *std.ArrayListUnmanaged(pkg_deps.GroupExtraRef),
     owned_strings: *std.ArrayListUnmanaged([]u8),
 ) !void {
-    var groups_dir = fsopen.openDirBeneath(a, repo_fd, "packages/groups") catch return;
-    defer groups_dir.close();
+    var pkgs_dir = fsopen.openDirBeneath(a, repo_fd, "packages") catch return;
+    defer pkgs_dir.close();
 
     var packages: std.ArrayListUnmanaged(PackageInfo) = .empty;
     defer {
@@ -2981,15 +2987,16 @@ fn collectGroupNonZigRefs(
     var hits = try AllowlistHits.init(a, allowlist);
     defer hits.deinit(a);
 
-    var it = try fsopen.iterate(a, groups_dir.fd);
+    var it = try fsopen.iterate(a, pkgs_dir.fd);
     defer it.deinit();
     while (try it.next()) |ent| {
         if (ent.kind != .directory) continue;
-        var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, ent.name);
+        const group = pkg_deps.groupOfFolder(ent.name) orelse continue;
+        var gdir = try fsopen.openDirBeneath(a, pkgs_dir.fd, ent.name);
         defer gdir.close();
         const yaml_bytes = fsopen.readAlloc(a, gdir.fd, "quickpack.yaml", .{ .source = .project, .max_bytes = 1024 * 1024 }) catch continue;
         defer a.free(yaml_bytes);
-        var pkg = parseManifestSummary(a, ent.name, yaml_bytes) catch continue;
+        var pkg = parseManifestSummary(a, group.name(), yaml_bytes) catch continue;
         errdefer pkg.deinit(a);
         var disk_composables: std.ArrayListUnmanaged(DiskComposable) = .empty;
         defer {
@@ -3002,7 +3009,7 @@ fn collectGroupNonZigRefs(
             standalone_rels.deinit(a);
         }
         const disc_v: DiscoveryVisitor = .{
-            .group_name = ent.name,
+            .group_name = group.name(),
             .pkg_opt = &pkg,
             .composables = &disk_composables,
             .standalone_rels = &standalone_rels,
@@ -3014,10 +3021,10 @@ fn collectGroupNonZigRefs(
     var silent_allow = allowlist;
     silent_allow.quiet = true;
     for (packages.items) |*pkg| {
-        var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, pkg.dir_name);
-        defer gdir.close();
-        const rel = try std.fmt.allocPrint(a, "packages/groups/{s}", .{pkg.dir_name});
+        const rel = try std.fmt.allocPrint(a, "{f}", .{groupDir(pkg.dir_name)});
         defer a.free(rel);
+        var gdir = try fsopen.openDirBeneath(a, repo_fd, rel);
+        defer gdir.close();
         const pkg_v: PackageScanVisitor = .{
             .packages = packages.items,
             .kernel_groups = kernel_groups,
@@ -3244,7 +3251,7 @@ fn writeTmpFile(a: std.mem.Allocator, root_fd: fsopen.Fd, sub_path: []const u8, 
 
 fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
     // Unitless group `common` (skipped by R3) with `include/qs_smoke_kernel.qk.hpp`.
-    try writeTmpFile(a, root_fd, "repo/packages/groups/common/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-common/quickpack.yaml",
         \\package:
         \\  name: quickgroup-common
         \\endpoints:
@@ -3254,10 +3261,10 @@ fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(a, root_fd, "repo/packages/groups/common/include/qs_smoke_kernel.qk.hpp", "// smoke\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-common/include/qs_smoke_kernel.qk.hpp", "// smoke\n");
 
     // Composable group `fusion`.
-    try writeTmpFile(a, root_fd, "repo/packages/groups/fusion/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-fusion/quickpack.yaml",
         \\package:
         \\  name: quickgroup-fusion
         \\endpoints:
@@ -3267,20 +3274,20 @@ fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(a, root_fd, "repo/packages/groups/fusion/kernels/map_core.qkh.hpp", "// map\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-fusion/kernels/map_core.qkh.hpp", "// map\n");
 
     // Composable group `nax_int8` (metal-only).
-    try writeTmpFile(a, root_fd, "repo/packages/groups/nax_int8/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-nax-int8/quickpack.yaml",
         \\package:
         \\  name: quickgroup-nax-int8
         \\endpoints:
         \\  - metal
         \\
     );
-    try writeTmpFile(a, root_fd, "repo/packages/groups/nax_int8/kernels/nax_int8_core.qkh.hpp", "// nax_int8\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-nax-int8/kernels/nax_int8_core.qkh.hpp", "// nax_int8\n");
 
     // Standalone group `llm` with backends.tsv (metal,cuda,hip,rdna4_hsa precise + metal mlx_safe) and a `.h` include file.
-    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-llm/quickpack.yaml",
         \\package:
         \\  name: quickgroup-llm
         \\endpoints:
@@ -3293,16 +3300,16 @@ fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
     try writeTmpFile(
         a,
         root_fd,
-        "repo/packages/groups/llm/backends.tsv",
+        "repo/packages/quickgroup-llm/backends.tsv",
         "kernels/qs_llm_core.qk.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n" ++
             "kernels/qs_llm_trans.qk.hpp\tmetal\tmlx_safe\n",
     );
-    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", "// core\n");
-    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/qs_llm_trans.qk.hpp", "// trans\n");
-    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/helper.h", "// helper include (not a standalone unit)\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp", "// core\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-llm/kernels/qs_llm_trans.qk.hpp", "// trans\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-llm/kernels/helper.h", "// helper include (not a standalone unit)\n");
 
     // Standalone group `formats` with NO backends.tsv (defaults to all 4 backends + precise).
-    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-formats/quickpack.yaml",
         \\package:
         \\  name: quickgroup-formats
         \\endpoints:
@@ -3312,10 +3319,10 @@ fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/kernels/qs_formats_quant.qk.hpp", "// fmt\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-formats/kernels/qs_formats_quant.qk.hpp", "// fmt\n");
 
     // Non-package group `qwen4` (skipped by R3 and R4).
-    try writeTmpFile(a, root_fd, "repo/packages/groups/qwen4/harness.zig", "const x = 1;\n");
+    try writeTmpFile(a, root_fd, "repo/packages/quickgroup-qwen4/harness.zig", "const x = 1;\n");
 
     // Generated manifest.tsv.
     try writeTmpFile(
@@ -3371,6 +3378,53 @@ test "kernel-groups-check: baseline synthetic tree passes all rules (R1, R2, R2b
     try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 }
 
+test "kernel-groups-check: each quickgroup-* folder is a kernel group, except the catalog and the host code" {
+    const a = std.testing.allocator;
+    for ([_]struct { path: []const u8, want: ?anyerror }{
+        .{ .path = "quickgroup-catalog/src/root.zig", .want = null },
+        .{ .path = "quickgroup-fusion-host/src/root.zig", .want = null },
+        .{ .path = "quickllm/src/root.zig", .want = null },
+        .{ .path = "quickgroup-new/src/root.zig", .want = error.MissingGroupManifest },
+        .{ .path = "quickgroup-nax_int8/src/root.zig", .want = error.InvalidGroupFolder },
+    }) |c| {
+        errdefer std.debug.print("case '{s}'\n", .{c.path});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const path = try std.fmt.allocPrint(a, "repo/packages/{s}", .{c.path});
+        defer a.free(path);
+        try writeTmpFile(a, tmp.dir.handle, path, "const x = 1;\n");
+        const got = runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+        if (c.want) |e| try std.testing.expectError(e, got) else try got;
+    }
+}
+
+test "kernel-groups-check: R4 finds the group of a full kernel header path and of a relative include" {
+    const a = std.testing.allocator;
+    const cfg = AllowlistConfig{ .check_stale = false, .quiet = true };
+    const header_path = "const p = \"packages/quickgroup-nax-int8/kernels/nax_int8_core.qkh.hpp\";\n";
+    const include = "#include \"../../quickgroup-nax-int8/kernels/nax_int8_core.qkh.hpp\"\n";
+    for ([_]bool{ true, false }) |zig| {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        if (zig)
+            try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "packages/quickgroup-fusion/src/a.zig", header_path, cfg, null)
+        else
+            try scanCppIncludes(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "packages/quickgroup-fusion/kernels/a.qkh.hpp", include, cfg, null);
+        try std.testing.expectEqual(@as(usize, 1), pkgs[1].refs.items.len);
+        try std.testing.expectEqualStrings("quickgroup-nax-int8", pkgs[1].refs.items[0].target_pkg);
+    }
+    var fusion = [_]PackageInfo{
+        try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+    };
+    defer for (&fusion) |*p| p.deinit(a);
+    try std.testing.expectError(error.UnknownCppHeaderPrefix, scanZigSource(a, &fusion, &FIXTURE_GROUPS, &fusion[0], "packages/quickgroup-fusion/src/a.zig", "const p = \"packages/quickgroup-catalog/kernels/x.qk.hpp\";\n", cfg, null));
+    try std.testing.expectError(error.UnknownCppInclude, scanCppIncludes(a, &fusion, &FIXTURE_GROUPS, &fusion[0], "packages/quickgroup-fusion/kernels/a.qkh.hpp", "#include \"../../quickgroup-catalog/src/x.h\"\n", cfg, null));
+}
+
 test "kernel-groups-check: R1 rejects unlisted header, missing listed header, subfolder header, duplicate basename, and untabled group" {
     const a = std.testing.allocator;
 
@@ -3379,7 +3433,7 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/fusion/kernels/stray.qkh.hpp", "// stray\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-fusion/kernels/stray.qkh.hpp", "// stray\n");
         try std.testing.expectError(
             error.UnlistedComposableHeader,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3406,7 +3460,7 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/fusion/kernels/sub/nested.qkh.hpp", "// nested\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-fusion/kernels/sub/nested.qkh.hpp", "// nested\n");
         try std.testing.expectError(
             error.MisplacedComposableHeader,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3418,7 +3472,7 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/nax_int8/kernels/map_core.qkh.hpp", "// dup\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-nax-int8/kernels/map_core.qkh.hpp", "// dup\n");
         const dup_groups = [_]GroupUnitList{
             .{ .group = "fusion", .units = &.{"map_core.qkh.hpp"} },
             .{ .group = "nax_int8", .units = &.{ "nax_int8_core.qkh.hpp", "map_core.qkh.hpp" } },
@@ -3434,7 +3488,7 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/rogue.qkh.hpp", "// rogue\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/rogue.qkh.hpp", "// rogue\n");
         try std.testing.expectError(
             error.UntabledComposableGroup,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3446,14 +3500,14 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/attn/quickpack.yaml",
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-attn/quickpack.yaml",
             \\package:
             \\  name: quickgroup-attn
             \\endpoints:
             \\  - metal
             \\
         );
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/attn/kernels/shared/attn_core.qkh.hpp", "// attn\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-attn/kernels/shared/attn_core.qkh.hpp", "// attn\n");
         try writeTmpFile(
             a,
             tmp.dir.handle,
@@ -3472,7 +3526,7 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         try runFixtureCheck(a, tmp.dir.handle, &attn_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
         // Unlisted file inside valid sub-lane fails closed with UnlistedComposableHeader.
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/attn/kernels/shared/stray.qkh.hpp", "// stray\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-attn/kernels/shared/stray.qkh.hpp", "// stray\n");
         try std.testing.expectError(
             error.UnlistedComposableHeader,
             runFixtureCheck(a, tmp.dir.handle, &attn_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3491,7 +3545,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/nax_int8/backends.tsv",
+            "repo/packages/quickgroup-nax-int8/backends.tsv",
             "kernels/nax_int8_core.qkh.hpp\tmetal\tprecise\n",
         );
         try std.testing.expectError(
@@ -3505,7 +3559,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/unlisted.metal", "// unlisted\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/unlisted.metal", "// unlisted\n");
         try std.testing.expectError(
             error.MissingBackendsTsvRow,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3520,7 +3574,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/llm/backends.tsv",
+            "repo/packages/quickgroup-llm/backends.tsv",
             "kernels/qs_llm_core.qk.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n" ++
                 "kernels/qs_llm_trans.qk.hpp\tmetal\tmlx_safe\n" ++
                 "kernels/ghost.qk.hpp\tmetal\tprecise\n",
@@ -3536,7 +3590,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/unlisted.s", "// unlisted\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/gfx1151/unlisted.s", "// unlisted\n");
         try std.testing.expectError(
             error.MissingBackendsTsvRow,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3546,7 +3600,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/formats/kernels/gfx1151/no_btsv.s", "// no btsv\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-formats/kernels/gfx1151/no_btsv.s", "// no btsv\n");
         try std.testing.expectError(
             error.MissingBackendsTsvRow,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3558,7 +3612,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/flat.s", "// flat\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/flat.s", "// flat\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3568,7 +3622,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/upper.S", "// upper\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/gfx1151/upper.S", "// upper\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3578,7 +3632,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/odd name.s", "// space\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/gfx1151/odd name.s", "// space\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3588,7 +3642,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/-leading-dash.s", "// dash\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/gfx1151/-leading-dash.s", "// dash\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3598,7 +3652,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1250/unadmitted.s", "// gfx1250\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/gfx1250/unadmitted.s", "// gfx1250\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3608,7 +3662,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/qwen4/kernels/gfx1151/rogue.s", "// rogue\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-qwen4/kernels/gfx1151/rogue.s", "// rogue\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3621,7 +3675,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/quickpack.yaml",
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-sampling/quickpack.yaml",
             \\package:
             \\  name: quickgroup-rdna-sampling
             \\endpoints:
@@ -3631,10 +3685,10 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/rdna_sampling/backends.tsv",
+            "repo/packages/quickgroup-rdna-sampling/backends.tsv",
             "kernels/gfx1151/qsa_samp_topk.s\thip\tprecise\n",
         );
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/kernels/gfx1151/qsa_samp_topk.s", "// asm\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-sampling/kernels/gfx1151/qsa_samp_topk.s", "// asm\n");
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
         // Mutate backend to metal,hip, cuda,hip, rdna4_hsa, and rdna4_hsa,hip -> all must fail InvalidAssemblyBackend.
@@ -3644,7 +3698,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
             "kernels/gfx1151/qsa_samp_topk.s\trdna4_hsa\tprecise\n",
             "kernels/gfx1151/qsa_samp_topk.s\trdna4_hsa,hip\tprecise\n",
         }) |bad_btsv| {
-            try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/backends.tsv", bad_btsv);
+            try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-sampling/backends.tsv", bad_btsv);
             try std.testing.expectError(
                 error.InvalidAssemblyBackend,
                 runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3658,7 +3712,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/quickpack.yaml",
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-attn/quickpack.yaml",
             \\package:
             \\  name: quickgroup-rdna-attn
             \\endpoints:
@@ -3668,10 +3722,10 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/rdna_attn/backends.tsv",
+            "repo/packages/quickgroup-rdna-attn/backends.tsv",
             "kernels/gfx1201/qsa_topk.s\trdna4_hsa\tprecise\n",
         );
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/kernels/gfx1201/qsa_topk.s", "// asm\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-attn/kernels/gfx1201/qsa_topk.s", "// asm\n");
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
         for ([_][]const u8{
@@ -3680,7 +3734,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
             "kernels/gfx1201/qsa_topk.s\tmetal\tprecise\n",
             "kernels/gfx1201/qsa_topk.s\tcuda\tprecise\n",
         }) |bad_btsv| {
-            try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/backends.tsv", bad_btsv);
+            try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-attn/backends.tsv", bad_btsv);
             try std.testing.expectError(
                 error.InvalidAssemblyBackend,
                 runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3694,7 +3748,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/quickpack.yaml",
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-sampling/quickpack.yaml",
             \\package:
             \\  name: quickgroup-rdna-sampling
             \\endpoints:
@@ -3704,10 +3758,10 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/rdna_sampling/backends.tsv",
+            "repo/packages/quickgroup-rdna-sampling/backends.tsv",
             "kernels/gfx942/cdna_noop.s\thip\tprecise\n",
         );
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/kernels/gfx942/cdna_noop.s", "// asm\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-sampling/kernels/gfx942/cdna_noop.s", "// asm\n");
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
         for ([_][]const u8{
@@ -3716,7 +3770,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
             "kernels/gfx942/cdna_noop.s\tmetal\tprecise\n",
             "kernels/gfx942/cdna_noop.s\tcuda\tprecise\n",
         }) |bad_btsv| {
-            try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/backends.tsv", bad_btsv);
+            try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-rdna-sampling/backends.tsv", bad_btsv);
             try std.testing.expectError(
                 error.InvalidAssemblyBackend,
                 runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3874,7 +3928,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/qwen4/kernels/qwen4_core.qkh.hpp", "// qwen4\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-qwen4/kernels/qwen4_core.qkh.hpp", "// qwen4\n");
         try writeTmpFile(
             a,
             tmp.dir.handle,
@@ -3961,12 +4015,12 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         );
         // The same holds for every import of a file under `test/`.
         const at_top = "const fg = @import(\"qs_fusion_generated\");\n";
-        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/groups/formats/test/gpu/formats.zig", at_top, cfg, null);
+        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/quickgroup-formats/test/gpu/formats.zig", at_top, cfg, null);
         try validatePackages(a, &pkgs_t, &.{}, true);
-        try std.testing.expectError(error.UnknownZigImport, scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/groups/formats/test/gpu/formats.zig",
+        try std.testing.expectError(error.UnknownZigImport, scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/quickgroup-formats/test/gpu/formats.zig",
             \\const u = @import("unknown_test_mod");
         , cfg, null));
-        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/groups/formats/src/root.zig", at_top, cfg, null);
+        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "packages/quickgroup-formats/src/root.zig", at_top, cfg, null);
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs_t, &.{}, true));
     }
 
@@ -4035,7 +4089,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
         };
         defer for (&pkgs) |*p| p.deinit(a);
-        try scanCppIncludes(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "packages/groups/fusion/test/gen_verify.cpp",
+        try scanCppIncludes(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "packages/quickgroup-fusion/test/gen_verify.cpp",
             \\#include "fusion_all_units.h"
             \\#include "nax_int8_all_units.h"
         , cfg, null);
@@ -4193,7 +4247,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp", bad_src);
         try std.testing.expectError(
             error.ForbiddenHardwareTrigCall,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -4205,7 +4259,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
             \\// comment mentioning metal::sin(x), metal::sincos(x, c), exp2(x)
             \\/* block comment metal::cospi(x) */
             \\#define TEMP_TRIG metal::sin
@@ -4229,7 +4283,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+            "repo/packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
             "kernel void k() { float y = metal::sin(1.0f) + metal::cos(1.0f); }\n",
         );
         const cap_one = AllowlistConfig{
@@ -4238,7 +4292,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
             .build_option_modules = &.{},
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{.{
-                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .rel_path = "packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
                 .sincos_calls = 1,
                 .exp2_calls = 0,
                 .reason = "test cap",
@@ -4258,7 +4312,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
             .build_option_modules = &.{},
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{.{
-                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .rel_path = "packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
                 .sincos_calls = 3,
                 .exp2_calls = 0,
                 .reason = "test stale",
@@ -4277,7 +4331,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
 test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrinking allowlist" {
     const a = std.testing.allocator;
 
-    // 1. Every banned primitive fails closed in packages/groups/ and packages/qs_nonfinite/ when unallowlisted.
+    // 1. Every banned primitive fails closed in the kernel groups and packages/qs_nonfinite/ when unallowlisted.
     for ([_][]const u8{
         "kernel void k() { float y = metal::max(a, b); }\n",
         "kernel void k() { float y = metal::min(a, b); }\n",
@@ -4307,7 +4361,7 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp", bad_src);
         try std.testing.expectError(
             error.ForbiddenNonfiniteUnsafeCall,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -4337,7 +4391,7 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+            "repo/packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
             "kernel void k() { float y = metal::max(a, b) + metal::min(a, b); }\n",
         );
 
@@ -4348,7 +4402,7 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{},
             .nonfinite_allowlist = &.{.{
-                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .rel_path = "packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
                 .max_calls = 2,
                 .reason = "test exact",
             }},
@@ -4364,7 +4418,7 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{},
             .nonfinite_allowlist = &.{.{
-                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .rel_path = "packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
                 .max_calls = 1,
                 .reason = "test cap",
             }},
@@ -4383,7 +4437,7 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
             .generated_local_headers = &.{},
             .hw_trig_allowlist = &.{},
             .nonfinite_allowlist = &.{.{
-                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .rel_path = "packages/quickgroup-llm/kernels/qs_llm_core.qk.hpp",
                 .max_calls = 3,
                 .reason = "test stale",
             }},
@@ -4420,13 +4474,13 @@ test "kernel-groups-check (#1424): generated backends_dir passes and checked-in 
     try seedValidFixtureTree(a, tmp.dir.handle);
 
     // Move checked-in llm/backends.tsv into a separate generated backends dir.
-    const llm_tsv = try fsopen.readAlloc(a, tmp.dir.handle, "repo/packages/groups/llm/backends.tsv", .{
+    const llm_tsv = try fsopen.readAlloc(a, tmp.dir.handle, "repo/packages/quickgroup-llm/backends.tsv", .{
         .source = .project,
         .max_bytes = 65536,
     });
     defer a.free(llm_tsv);
     try writeTmpFile(a, tmp.dir.handle, "gen_backends/llm.tsv", llm_tsv);
-    try tmp.dir.deleteFile(std.testing.io, "repo/packages/groups/llm/backends.tsv");
+    try tmp.dir.deleteFile(std.testing.io, "repo/packages/quickgroup-llm/backends.tsv");
 
     var bd = try fsopen.openDir(a, tmp.dir.handle, "gen_backends", .{ .source = .project, .max_bytes = 0 });
     defer bd.close();
@@ -4436,7 +4490,7 @@ test "kernel-groups-check (#1424): generated backends_dir passes and checked-in 
     try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cfg);
 
     // Re-introducing a checked-in backends.tsv must fail closed when backends_dir_fd is active.
-    try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/backends.tsv", llm_tsv);
+    try writeTmpFile(a, tmp.dir.handle, "repo/packages/quickgroup-llm/backends.tsv", llm_tsv);
     try std.testing.expectError(
         error.ExtraBackendsTsvRow,
         runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cfg),
@@ -4471,15 +4525,15 @@ test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without
     try std.testing.expect(resolveZigImportPackage(&.{}, &.{}, "common", "qs_nonfinit", cfg, null) == .unknown);
 }
 
-test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs_kernel.h reads" {
+test "kernel-groups-check: R7 refuses raw disk packages/quickgroup-common/include/qs_kernel.h reads" {
     const a = std.testing.allocator;
 
-    // 1. Rogue script reading raw `packages/groups/common/include/qs_kernel.h` fails closed.
+    // 1. Rogue script reading raw `packages/quickgroup-common/include/qs_kernel.h` fails closed.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_aot.sh", "cat packages/groups/common/include/qs_kernel.h\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_aot.sh", "cat packages/quickgroup-common/include/qs_kernel.h\n");
         try std.testing.expectError(
             error.ForbiddenRawQsKernelHeaderRead,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -4491,7 +4545,7 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_cp.sh", "cp -R \"$ROOT/packages/groups/common/include\" \"$DST\"\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/scripts/rogue_cp.sh", "cp -R \"$ROOT/packages/quickgroup-common/include\" \"$DST\"\n");
         try std.testing.expectError(
             error.ForbiddenRawQsKernelHeaderRead,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -4507,7 +4561,7 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/common/build.zig",
+            "repo/packages/quickgroup-common/build.zig",
             \\// comment mentioning include/qs_kernel.h
             \\const raw = @embedFile("include/qs_kernel.h");
             \\
@@ -4517,7 +4571,7 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/packages/groups/common/build.zig",
+            "repo/packages/quickgroup-common/build.zig",
             \\const raw = @embedFile("include/qs_kernel.h");
             \\const extra = b.path("include/qs_kernel.h");
             \\
@@ -4528,10 +4582,10 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         );
     }
 
-    // 4. The root build.zig and a rogue Zig file under `src/` or in a package that no list names must not read it either.
+    // 4. The root build.zig and a rogue Zig file of the core or in a package that no list names must not read it either.
     for ([_][]const u8{
         "repo/build.zig",
-        "repo/src/rogue_reader.zig",
+        "repo/packages/quicksilver-core/rogue_reader.zig",
         "repo/packages/unlisted/src/rogue_reader.zig",
     }) |rogue_path| {
         var tmp = std.testing.tmpDir(.{});
@@ -4541,7 +4595,7 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
             a,
             tmp.dir.handle,
             rogue_path,
-            "const bad = @embedFile(\"../packages/groups/common/include/qs_kernel.h\");\n",
+            "const bad = @embedFile(\"../packages/quickgroup-common/include/qs_kernel.h\");\n",
         );
         try std.testing.expectError(
             error.ForbiddenRawQsKernelHeaderRead,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single route & encoder owner for Stock MLX v0.33.0 reduction Metal kernels
-//! (`packages/groups/elem/kernels/qs_mlx_reduce_{sum_prod,minmax,bool}.metal`, #1362 / #1369).
+//! (`packages/quickgroup-elem/kernels/qs_mlx_reduce_{sum_prod,minmax,bool}.metal`, #1362 / #1369).
 //!
 //! Structure follows the two-stage Stock MLX routing contract:
 //! 1. Stock MLX v0.33.0 decision functions ported 1-to-1 with original names, inputs, order, and

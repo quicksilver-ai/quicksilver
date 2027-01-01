@@ -10,6 +10,5 @@ docs	other
 include	source
 packages	package
 scripts	source
-src	source
 tests	source
 tools	source

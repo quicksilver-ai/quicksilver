@@ -143,7 +143,7 @@ pub fn addBuiltinRecipesModule(
 }
 
 /// Single authoritative Objective-C compile flags shared across `.m` translation units
-/// outside `qd_observe.m` (notably root `src/c/qs_metal.m`). Forces inclusion of
+/// outside `qd_observe.m` (notably root `packages/quicksilver-core/c/qs_metal.m`). Forces inclusion of
 /// `qs_no_env.h` (no direct env reads) and `qs_no_observe.h` (no direct capability observation).
 pub const OBJC_BASE_FLAGS = [_][]const u8{
     "-O2",

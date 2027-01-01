@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic generator for hand-written gfx1151 (RDNA 3.5 / Strix Halo) ASM kernels:
-  - 12 Dense HINT4-8 INT8 WMMA wave-tile kernels (`packages/groups/rdna_matmul/kernels/gfx1151/`):
+  - 12 Dense HINT4-8 INT8 WMMA wave-tile kernels (`packages/quickgroup-rdna-matmul/kernels/gfx1151/`):
        qs_rdna_hint_gemm_wmma_b{4,5,6,8}_i8_w256.s
        qs_rdna_hint_gemm_wmma_b{4,5,6,8}_i8_n256.s
        qs_rdna_hint_hc_up_mix_rn_b{4,5,6,8}_i8_w256.s
        pf_gemm_bf16_ba_c2048.s
-  - 12 MoE HINT2-8 INT8 WMMA wave-tile kernels (`packages/groups/rdna_moe/kernels/gfx1151/`):
+  - 12 MoE HINT2-8 INT8 WMMA wave-tile kernels (`packages/quickgroup-rdna-moe/kernels/gfx1151/`):
        qs_rdna_hint_moe_gu_wmma_b{2,3,4,5,6,8}_i8_w256.s
        qs_rdna_hint_moe_dn_wmma_b{2,3,4,5,6,8}_y16_w256.s
-  - 1  Fused GDN conv4+SiLU+scan+norm+gate kernel (`packages/groups/rdna_recurrent/kernels/gfx1151/`):
+  - 1  Fused GDN conv4+SiLU+scan+norm+gate kernel (`packages/quickgroup-rdna-recurrent/kernels/gfx1151/`):
        pf_gdn_scan_h_hf_f32.s (verbatim HF-order f32-I/O port of pf_gdn_scan_h.s)
 
 Design (Dense & MoE w256):
@@ -1354,7 +1354,7 @@ def gen_moe_w256(bits, kind):
 
 
 def gen_pf_gdn_scan_h_hf_f32(root_dir):
-    src_path = os.path.join(root_dir, "packages/groups/rdna_recurrent/kernels/gfx1151/pf_gdn_scan_h.s")
+    src_path = os.path.join(root_dir, "packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_gdn_scan_h.s")
     lines = open(src_path, "r").read().splitlines()
     out = []
     i = 0
@@ -2450,7 +2450,7 @@ def gen_hc_up_mix_rn_w256(bits):
 def gen_pf_gemm_bf16_ba_c2048(root_dir):
     """Verbatim N=64 lift of `pf_gemm_bf16_router_c2048.s` for GDN `in_proj_ba` ([M, 64, 2048] f32 x bf16 -> f32).
     Launch: grid = ceil(M / 32), block = 128, LDS = 34,816 B, 155 VGPRs, 0 spills."""
-    src_path = os.path.join(root_dir, "packages/groups/rdna_matmul/kernels/gfx1151/pf_gemm_bf16_router_c2048.s")
+    src_path = os.path.join(root_dir, "packages/quickgroup-rdna-matmul/kernels/gfx1151/pf_gemm_bf16_router_c2048.s")
     lines = open(src_path, "r").read().splitlines()
     out = []
     i = 0
@@ -2508,7 +2508,7 @@ def main():
     for bits in (4, 5, 6, 8):
         name, asm = gen_dense_w256(bits)
         rel = f"kernels/gfx1151/{name}.s"
-        p = os.path.join(args.root, "packages/groups/rdna_matmul", rel)
+        p = os.path.join(args.root, "packages/quickgroup-rdna-matmul", rel)
         r1, sha = write_or_check(p, asm, args.check)
         r2, _ = write_or_check(p + ".unit", UNIT_CONTENT, args.check)
         ok = ok and r1 and r2
@@ -2518,7 +2518,7 @@ def main():
         for gen_fn in (gen_dense_n256, gen_hc_up_mix_rn_w256):
             name, asm = gen_fn(bits)
             rel = f"kernels/gfx1151/{name}.s"
-            p = os.path.join(args.root, "packages/groups/rdna_matmul", rel)
+            p = os.path.join(args.root, "packages/quickgroup-rdna-matmul", rel)
             r1, sha = write_or_check(p, asm, args.check)
             r2, _ = write_or_check(p + ".unit", UNIT_CONTENT, args.check)
             ok = ok and r1 and r2
@@ -2526,7 +2526,7 @@ def main():
 
     name, asm = gen_pf_gemm_bf16_ba_c2048(args.root)
     rel = f"kernels/gfx1151/{name}.s"
-    p = os.path.join(args.root, "packages/groups/rdna_matmul", rel)
+    p = os.path.join(args.root, "packages/quickgroup-rdna-matmul", rel)
     r1, sha = write_or_check(p, asm, args.check)
     r2, _ = write_or_check(p + ".unit", UNIT_CONTENT, args.check)
     ok = ok and r1 and r2
@@ -2536,7 +2536,7 @@ def main():
         for kind in ("gu", "dn_y16"):
             name, asm = gen_moe_w256(bits, kind)
             rel = f"kernels/gfx1151/{name}.s"
-            p = os.path.join(args.root, "packages/groups/rdna_moe", rel)
+            p = os.path.join(args.root, "packages/quickgroup-rdna-moe", rel)
             r1, sha = write_or_check(p, asm, args.check)
             r2, _ = write_or_check(p + ".unit", UNIT_CONTENT, args.check)
             ok = ok and r1 and r2
@@ -2544,7 +2544,7 @@ def main():
 
     name, asm = gen_pf_gdn_scan_h_hf_f32(args.root)
     rel = f"kernels/gfx1151/{name}.s"
-    p = os.path.join(args.root, "packages/groups/rdna_recurrent", rel)
+    p = os.path.join(args.root, "packages/quickgroup-rdna-recurrent", rel)
     r1, sha = write_or_check(p, asm, args.check)
     r2, _ = write_or_check(p + ".unit", UNIT_CONTENT, args.check)
     ok = ok and r1 and r2

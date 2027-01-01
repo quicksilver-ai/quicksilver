@@ -23,7 +23,7 @@ const op_contract = b.dependency("op_contract", .{ .target = target, .optimize =
 exe.root_module.addImport("op_contract", op_contract.module("op_contract"));
 ```
 
-For a complete contract, read `packages/quickgroup-ops-host/src/ops.zig`. The tests in `src/op_contract_tests.zig` show what a contract refuses.
+For a complete contract, read `packages/quickgroup-ops-host/src/ops.zig`. The tests in `packages/quicksilver-core/op_contract_tests.zig` show what a contract refuses.
 
 ## Main types
 

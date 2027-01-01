@@ -14,7 +14,7 @@ const op_args_scope = [_][]const u8{
     "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig",
     "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig",
     "packages/quickmlx/src/custom_kernel.zig",
-    "src/ext/plugin_registry.zig",
+    "packages/quicksilver-core/ext/plugin_registry.zig",
 };
 
 pub const rows = [_]Row{
@@ -169,7 +169,7 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "QsTensorView.toTensor" },
+                .site = .{ .path = "packages/quicksilver-core/ext/plugin_registry.zig", .decl = "QsTensorView.toTensor" },
                 .name = "byte_offset",
                 .count = 1,
                 .reason = "copies Tensor.byte_offset into/from QsTensorView",
@@ -195,7 +195,7 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "QsTensorView.fromTensor" },
+                .site = .{ .path = "packages/quicksilver-core/ext/plugin_registry.zig", .decl = "QsTensorView.fromTensor" },
                 .name = "byteOffset",
                 .count = 1,
                 .reason = "copies Tensor.byteOffset() into QsTensorView",
@@ -222,11 +222,11 @@ pub const rows = [_]Row{
         .added_by = "op-args-t0",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/encoder.zig" },
+            .{ .path = "packages/quicksilver-core/encoder.zig" },
             .{ .path = "packages/quickmlx/src/mlx.zig" },
             .{ .path = "packages/op_contract/root.zig" },
             .{ .path = "packages/op_contract/public.zig" },
-            .{ .path = "src/replay.zig" },
+            .{ .path = "packages/quicksilver-core/replay.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -260,7 +260,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/op_contract/root.zig" },
-            .{ .path = "src/replay.zig" },
+            .{ .path = "packages/quicksilver-core/replay.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -316,19 +316,19 @@ pub const rows = [_]Row{
         .added_by = "op-args-t2a",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/encoder.zig" },
-            .{ .path = "src/replay.zig", .decl = "ReplayGraph.bakeReplayBatch" },
-            .{ .path = "src/replay.zig", .decl = "ReplayGraph.replayWithModeForKvPool" },
+            .{ .path = "packages/quicksilver-core/encoder.zig" },
+            .{ .path = "packages/quicksilver-core/replay.zig", .decl = "ReplayGraph.bakeReplayBatch" },
+            .{ .path = "packages/quicksilver-core/replay.zig", .decl = "ReplayGraph.replayWithModeForKvPool" },
             // Holds back and reorders commands that `Encoder` has already validated (#579).
             .{ .path = "packages/quickmlx/src/order_window.zig" },
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/raw_encoder_vtable.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/cuda.zig" },
-            .{ .path = "src/backend/hip.zig" },
-            .{ .path = "src/backend/rdna4_hsa.zig" },
-            .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/backend/plugin_export.zig" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/raw_encoder_vtable.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig" },
+            .{ .path = "packages/quicksilver-core/backend/hip.zig" },
+            .{ .path = "packages/quicksilver-core/backend/rdna4_hsa.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/backend/plugin_export.zig" },
         },
         .allow = &.{
             .{
@@ -695,7 +695,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_t: zc.Report = .{};
             defer r_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "packages/op_contract/root.zig", "packages/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "packages/quicksilver-core/encoder.zig", "packages/quickmlx/src/mlx.zig", "packages/op_contract/root.zig", "packages/op_contract/public.zig", "packages/quicksilver-core/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, dt_src, &single_t, NO_ALLOW, &st_t, &r_t);
             }
             try st_t.finalize(a, &single_t, NO_ALLOW, &r_t);
@@ -706,7 +706,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_bad_t: zc.Report = .{};
             defer r_bad_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "packages/op_contract/root.zig", "packages/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "packages/quicksilver-core/encoder.zig", "packages/quickmlx/src/mlx.zig", "packages/op_contract/root.zig", "packages/op_contract/public.zig", "packages/quicksilver-core/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_t, NO_ALLOW, &st_t, &r_bad_t);
             }
             try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
@@ -734,7 +734,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer r_tm_bad.deinit(a);
             try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
-            try zc.rules.checkBytes(a, "src/replay.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
+            try zc.rules.checkBytes(a, "packages/quicksilver-core/replay.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm_bad);
             try expectSingleFinding(&r_tm_bad, "OA-V1-TM", 1, 26, "f");
         }
@@ -748,7 +748,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             var r_tr: zc.Report = .{};
             defer r_tr.deinit(a);
             try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr);
-            try zc.rules.checkBytes(a, "src/replay.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr);
+            try zc.rules.checkBytes(a, "packages/quicksilver-core/replay.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr);
             try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr);
             try std.testing.expectEqual(@as(usize, 0), r_tr.findings.items.len);
         }
@@ -758,7 +758,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             var r_tr_bad: zc.Report = .{};
             defer r_tr_bad.deinit(a);
             try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
-            try zc.rules.checkBytes(a, "src/replay.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
+            try zc.rules.checkBytes(a, "packages/quicksilver-core/replay.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr_bad);
             try expectSingleFinding(&r_tr_bad, "OA-V1-TR", 1, 26, "f");
@@ -766,7 +766,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
     }
 
     // 3. Live OA-V1-Z2 confines backend dispatch symbols below Encoder to
-    //    src/encoder.zig + src/backend/*.zig (#566 T2b deleted unticketed Encoder methods and OA-V1-OLD).
+    //    packages/quicksilver-core/encoder.zig + packages/quicksilver-core/backend/*.zig (#566 T2b deleted unticketed Encoder methods and OA-V1-OLD).
     {
         var oa_z2: ?zc.Row = null;
         for (zc.table.rows) |row| {
@@ -777,16 +777,16 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         row_z2.allow = &.{};
         const single_z2 = [_]zc.Row{row_z2};
         const z2_owners = [_][]const u8{
-            "src/encoder.zig",
-            "src/backend/backend.zig",
-            "src/backend/raw_encoder_vtable.zig",
-            "src/backend/metal.zig",
-            "src/backend/cuda.zig",
-            "src/backend/hip.zig",
-            "src/backend/rdna4_hsa.zig",
+            "packages/quicksilver-core/encoder.zig",
+            "packages/quicksilver-core/backend/backend.zig",
+            "packages/quicksilver-core/backend/raw_encoder_vtable.zig",
+            "packages/quicksilver-core/backend/metal.zig",
+            "packages/quicksilver-core/backend/cuda.zig",
+            "packages/quicksilver-core/backend/hip.zig",
+            "packages/quicksilver-core/backend/rdna4_hsa.zig",
             "packages/quickmlx/src/order_window.zig",
-            "src/backend/registry.zig",
-            "src/backend/plugin_export.zig",
+            "packages/quicksilver-core/backend/registry.zig",
+            "packages/quicksilver-core/backend/plugin_export.zig",
         };
         const bad_z2_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn bad(vt: anytype, r: anytype, p: anytype) void { vt.encSetKernel(r, p); }\n", .col = 59 },
@@ -812,7 +812,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             }
             try zc.rules.checkBytes(
                 a,
-                "src/replay.zig",
+                "packages/quicksilver-core/replay.zig",
                 "pub const ReplayGraph = struct { pub fn bakeReplayBatch() void {} pub fn replayWithModeForKvPool() void {} };\n",
                 &single_z2,
                 NO_ALLOW,

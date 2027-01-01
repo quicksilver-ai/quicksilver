@@ -183,7 +183,7 @@ jobs:
           export PATH="$zig_dir/zig-x86_64-linux-${ZIG_VER}:$PATH"
           zig version
           scripts/ci/run-test scripts/check-license.sh
-          if grep -rn "@cImport(" src/ packages/ build.zig; then
+          if grep -rn "@cImport(" packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
@@ -498,7 +498,13 @@ jobs:
           zig build qs-fusion-gen qs-kg-validate
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
           rm -rf "${FUSION_OUT}"
-          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
+          group_args=()
+          for header in packages/quickgroup-*/kernels/*.qkh.hpp; do
+            folder="${header%/kernels/*}"
+            name="${folder#packages/quickgroup-}"
+            group_args+=(--group "${name//-/_}" "$folder" "$header")
+          done
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" "${group_args[@]}"
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
@@ -557,7 +563,7 @@ jobs:
         run: |
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
-            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --allowlist packages/quicksilver-core/gpu_tests_skip_allowlist.txt \
             --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
             --summary-out "$RUNNER_TEMP/gpu-test-hidden-nax-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test-hidden-nax.log"
@@ -662,7 +668,7 @@ jobs:
           skill_out=$(./zig-out/bin/qpk skill print)
           test -n "$skill_out"
           printf '%s\n' "$skill_out" | sed -n '1,5p'
-          ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quicksilver-core/
           ./zig-out/bin/qpk scan packages/quickformats
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
@@ -762,7 +768,7 @@ jobs:
         run: |
           test "$(zig version)" = 0.17.1
           scripts/ci/run-test scripts/check-license.sh
-          if grep -rn "@cImport(" src/ packages/ build.zig; then
+          if grep -rn "@cImport(" packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi

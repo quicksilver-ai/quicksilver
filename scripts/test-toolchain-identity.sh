@@ -406,7 +406,7 @@ printf '6\n' > "$state/patch_ver"
 # ---------------------------------------------------------------------------
 # K4 (B2): Probe crash (SIGKILL) and unknown diagnostic ONLY on -fmetal-math-mode
 # must fail closed and NEVER fall back to -fmath-mode or legacy_fast_math.
-# Kills mutant: `if (!isKnownReject(...))` -> `if (false)` in scripts/qs_aot.zig.
+# Kills mutant: `if (!isKnownReject(...))` -> `if (false)` in packages/quickgroup-catalog/src/qs_aot.zig.
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP/k4"
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" \

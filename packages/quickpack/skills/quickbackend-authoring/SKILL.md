@@ -10,7 +10,7 @@ description: >-
 
 # Quicksilver GPU Backend Plugin Authoring Guide
 
-Use this skill when working on `packages/backends/*`, `src/backend/*`, or `packages/quickdevice` to implement, maintain, or qualify a GPU backend (`metal`, `cuda`, `hip`, `rdna4_hsa`).
+Use this skill when working on `packages/backends/*`, `packages/quicksilver-core/backend/*`, or `packages/quickdevice` to implement, maintain, or qualify a GPU backend (`metal`, `cuda`, `hip`, `rdna4_hsa`).
 
 ---
 
@@ -19,9 +19,9 @@ Use this skill when working on `packages/backends/*`, `src/backend/*`, or `packa
 | Component | Single Owner | Role |
 | --- | --- | --- |
 | Backend catalog | `packages/quickdevice/src/backend_catalog.zig` | Authoritative list of backends, `qpk` shorthand acceptance (`qpk_shorthand_supported`), and plugin names read by build, runtime, and `qpk` |
-| Backend C ABI | `include/quicksilver_backend.h` | Versioned plugin ABI (`qs_backend_plugin_init_v3`, `QS_BACKEND_ABI_VERSION`), discovery (`qs_backend_discover`, `qs_backend_load`) |
+| Backend C ABI | `packages/quicksilver-core/include/quicksilver_backend.h` | Versioned plugin ABI (`qs_backend_plugin_init_v3`, `QS_BACKEND_ABI_VERSION`), discovery (`qs_backend_discover`, `qs_backend_load`) |
 | Device probing | `packages/quickdevice/src/probe.zig` | Detects GPU backend, VRAM, compute capability / family, and capabilities without hard link dependencies on vendor SDKs |
-| Core backend impl | `src/backend/{metal,cuda,hip,rdna4_hsa}.zig` | Implements `backend.VTable` (device init, memory allocation, command submission, pipeline compilation) |
+| Core backend impl | `packages/quicksilver-core/backend/{metal,cuda,hip,rdna4_hsa}.zig` | Implements `backend.VTable` (device init, memory allocation, command submission, pipeline compilation) |
 | Plugin wrapper | `packages/backends/<name>/src/plugin.zig` | Exports `qs_backend_plugin_init_v3` as a standalone shared library (`libquick<name>{ext}`) |
 
 ---
@@ -47,7 +47,7 @@ Use this skill when working on `packages/backends/*`, `src/backend/*`, or `packa
 ## 3. Packaging & Verification
 
 In `packages/backends/<name>/quickpack.yaml`:
-- Set `package.kind: backend`. Do not set `package.header`: it is a path inside the package, and the backend header is `include/quicksilver_backend.h` at the repository root. Pass it to `qpk inspect` with `--header`.
+- Set `package.kind: backend`. Do not set `package.header`: it is a path inside the package, and the backend header is `packages/quicksilver-core/include/quicksilver_backend.h` at the repository root. Pass it to `qpk inspect` with `--header`.
 - Declare `entrypoints:` using `{ext}` and `symbol: qs_backend_plugin_init_v3`.
 - Update `packages/quickpack/qpk-paths.tsv` via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever adding files to a backend's build closure.
 
@@ -55,7 +55,7 @@ In `packages/backends/<name>/quickpack.yaml`:
 # Cross-platform compile & ABI checks
 zig build backends -Doptimize=ReleaseFast -Dprecompile-metal=false
 zig build quickdevice-test cabi-audit -Dprecompile-metal=false
-qpk inspect zig-out/lib/libquickcuda.so --header include/quicksilver_backend.h
+qpk inspect zig-out/lib/libquickcuda.so --header packages/quicksilver-core/include/quicksilver_backend.h
 
 # Backend-specific live hardware checks (on target host)
 zig build cuda-driver-test -Dprecompile-metal=false   # Linux + NVIDIA GPU + CUDA Toolkit

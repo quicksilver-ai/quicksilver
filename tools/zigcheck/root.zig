@@ -566,7 +566,7 @@ test "error-path: checkRoots" {
         fn f(a: std.mem.Allocator) !void {
             var rep: Report = .{};
             defer rep.deinit(a);
-            try checkRoots(a, &.{ "zz unlisted", "src" }, "src", &rep);
+            try checkRoots(a, &.{ "zz unlisted", "tools" }, "tools", &rep);
         }
     }.f, .{});
     try std.testing.expect(runs >= 2);
