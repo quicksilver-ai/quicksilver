@@ -3390,6 +3390,10 @@ fn acceptedNativeFilesAlloc(
 
 fn refuseProgram(err: binary_inspect.Error, rel: []const u8, package: []const u8) FetchError {
     if (err == error.OutOfMemory) return FetchError.OutOfMemory;
+    if (err == error.IoFailed) {
+        std.debug.print("qpk: cannot read the program '{s}' of '{s}'\n", .{ rel, package });
+        return FetchError.IoFailed;
+    }
     std.debug.print("qpk: the program '{s}' of '{s}' is not an executable for this target ({s})\n", .{ rel, package, @errorName(err) });
     return FetchError.SecurityScanFailed;
 }
@@ -6759,12 +6763,13 @@ fn runPackageBuild(
         defer allocator.free(real_install);
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         // A `build:` of the dependency replaces the package's own one, and need not make its programs.
-        const own_build = manifest.resolveBuildCommand(.{
+        const own_command = manifest.resolveBuildCommand(.{
             .mode = .install,
-            .dep = dep,
+            .pkg = build.pkg,
             .endpoint = active_endpoint,
             .target_os = options.target_triple.os,
-        }) == null;
+        });
+        const own_build = if (own_command) |own| own.eql(build.command) else false;
         if (build.pkg) |pkg| if (own_build and pkg.bin.count() > 0) {
             var dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
             defer dir.close();
