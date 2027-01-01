@@ -2680,6 +2680,87 @@ fn setEngineResolveDiag(
     }
 }
 
+fn setRootNotBuiltDiag(diag: ?*Diagnostic, backend: []const u8, scope: qpl.Scope) void {
+    setDiag(diag, "root model package library is missing for backend '{s}'; run {f} (or pass --engine builtin)", .{ backend, builtText(scope) });
+}
+
+/// The installed model engines for `backend`, built or not. Null if nothing is installed here.
+fn listModelEngines(
+    allocator: Allocator,
+    io: std.Io,
+    project: *const EffectiveProjectDir,
+    backend: []const u8,
+    diag: ?*Diagnostic,
+) qpl.LookupError!?[][]u8 {
+    return qpl.listEntrypointPackages(allocator, io, project.path, .model, backend) catch |err| switch (err) {
+        error.StoreMissing => null,
+        else => {
+            setDiag(diag, "failed to scan .quickpack/models/ ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, project.scope) });
+            return err;
+        },
+    };
+}
+
+/// The message for an engine that the command line names and that has no library here: it is not
+/// built, or it is not installed.
+fn setEngineMissingDiag(
+    allocator: Allocator,
+    io: std.Io,
+    project: *const EffectiveProjectDir,
+    name: []const u8,
+    backend: []const u8,
+    diag: ?*Diagnostic,
+) qpl.LookupError!void {
+    var root = qpl.resolveRootEntrypoint(allocator, io, project.path, null, name, backend) catch |err| switch (err) {
+        error.NotInstalled => return setRootNotBuiltDiag(diag, backend, project.scope),
+        error.StoreMissing => null,
+        else => return err,
+    };
+    if (root) |*ep| ep.deinit(allocator);
+
+    const installed_opt = try listModelEngines(allocator, io, project, backend, diag);
+    defer if (installed_opt) |list| qpl.freeStringSlice(allocator, list);
+    const installed: []const []u8 = if (installed_opt) |list| list else &.{};
+    for (installed) |engine| {
+        if (std.mem.eql(u8, engine, name)) return setEngineResolveDiag(diag, true, name, backend, error.NotInstalled, project.scope);
+    }
+    var list_buf: [256]u8 = undefined;
+    setDiag(diag, "engine '{s}' is not installed (installed here for backend '{s}': {s}); run {f}", .{
+        name,
+        backend,
+        if (installed.len == 0) "no engine" else formatPackageList(&list_buf, installed),
+        qpl.commandText(project.scope, &.{.{ .id = .install, .args = &.{name} }}),
+    });
+}
+
+test "error-path: listModelEngines, setEngineMissingDiag" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".quickpack/models/alpha");
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: own\n  version: 0.1.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/models/alpha/quickpack.yaml",
+        .data = "package:\n  name: alpha\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda: libalpha.so\n",
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const project: EffectiveProjectDir = .{ .path = dir, .scope = .project };
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, here: *const EffectiveProjectDir) !void {
+            const engines = (try listModelEngines(a, std.testing.io, here, "cuda", null)).?;
+            defer qpl.freeStringSlice(a, engines);
+            try std.testing.expectEqual(@as(usize, 1), engines.len);
+            var diag: Diagnostic = .{};
+            try setEngineMissingDiag(a, std.testing.io, here, "beta", "cuda", &diag);
+            try std.testing.expectEqualStrings("engine 'beta' is not installed (installed here for backend 'cuda': alpha); run `qpk install beta`", diag.message());
+        }
+    }.body, .{&project});
+    try std.testing.expect(runs >= 2);
+}
+
 const ResolvedEnginePackage = struct {
     name: []u8,
     pkg_dir: []u8,
@@ -2717,7 +2798,10 @@ fn resolveInstalledEnginePackage(
                 return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = null };
             } else |_| {}
         }
-        setEngineResolveDiag(diag, is_models_store, name, backend, err, project.scope);
+        if (!is_models_store and (err == error.NotInstalled or err == error.StoreMissing))
+            try setEngineMissingDiag(allocator, io, project, name, backend, diag)
+        else
+            setEngineResolveDiag(diag, is_models_store, name, backend, err, project.scope);
         return err;
     }
 }
@@ -3067,7 +3151,7 @@ pub fn resolveProjectBackend(
                     unbuilt_root_model = true;
                     break :blk_root_missing null;
                 }
-                setDiag(opts.diag, "root model package library is missing for backend '{s}'; run {f} (or pass --engine builtin)", .{ res.backend, builtText(eff_proj.scope) });
+                setRootNotBuiltDiag(opts.diag, res.backend, eff_proj.scope);
                 return err;
             },
             else => {
@@ -3085,14 +3169,7 @@ pub fn resolveProjectBackend(
             is_builtin_engine = false;
             pkg_dir = try allocator.dupe(u8, active_project_dir);
         } else {
-            const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, active_project_dir, .model, res.backend) catch |err| switch (err) {
-                error.StoreMissing => null,
-                else => {
-                    setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.scope) });
-                    return err;
-                },
-            };
-            if (candidates_opt) |candidates| {
+            if (try listModelEngines(allocator, io, &eff_proj, res.backend, opts.diag)) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
                 const store_label: []const u8 = if (eff_proj.scope == .user) "user-global store" else ".quickpack/models/";
                 const chosen_opt: ?[]const u8 = if (candidates.len == 1)

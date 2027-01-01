@@ -5108,3 +5108,137 @@ test "conc-ux: --max-concurrent 0 beats recipe, recipe show says 0 = auto, memor
     try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "0 = auto") != null);
     try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "fit memory") != null);
 }
+
+test "qsrv <engine>: the word chooses the engine and its pack is offered; a missing engine is named with the command that helps" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    try tmp.dir.createDirPath(io, "empty_cwd");
+    try tmp.dir.createDirPath(io, "empty_home");
+    try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/models/qwen4/zig-out/lib");
+    try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/models/alpha/zig-out/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "qpk_home/global/quickpack.yaml", .data = "schema: 1\npackage:\n  name: global\n  version: 0.1.0\n  kind: project\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qpk_home/global/.quickpack/models/qwen4/quickpack.yaml",
+        .data =
+        \\schema: 1
+        \\package:
+        \\  name: qwen4
+        \\  version: 0.1.2
+        \\  kind: model
+        \\entrypoints:
+        \\  cuda: zig-out/lib/libqwen4.so
+        \\weights:
+        \\  Qwen4-35B-A3B-HINT8-E4-P4:
+        \\    hf: OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4
+        \\    optional: true
+        \\    size: 36758151414
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "qpk_home/global/.quickpack/models/qwen4/zig-out/lib/libqwen4.so", .data = "stub" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qpk_home/global/.quickpack/models/alpha/quickpack.yaml",
+        .data =
+        \\schema: 1
+        \\package:
+        \\  name: alpha
+        \\  version: 0.1.0
+        \\  kind: model
+        \\entrypoints:
+        \\  cuda: zig-out/lib/libalpha.so
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "qpk_home/global/.quickpack/models/alpha/zig-out/lib/libalpha.so", .data = "stub" });
+
+    const empty_cwd = try std.fs.path.join(gpa, &.{ root_abs, "empty_cwd" });
+    defer gpa.free(empty_cwd);
+    const empty_home = try std.fs.path.join(gpa, &.{ root_abs, "empty_home" });
+    defer gpa.free(empty_home);
+    const qpk_home = try std.fs.path.join(gpa, &.{ root_abs, "qpk_home" });
+    defer gpa.free(qpk_home);
+
+    var gpu = try makeCudaSm90Profile(gpa);
+    defer gpu.deinit(gpa);
+    var gpus = [_]qd.ProbedGpu{.{ .id = "0000:01:00.0", .profile = gpu, .endpoints = &.{"cuda"} }};
+    const host: qd.HostProbe = .{ .host_profile = gpu, .gpus = &gpus };
+
+    // 1. Two engines installed: bare `qsrv` without TTY needs a choice, while `qsrv qwen4` picks qwen4 directly.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.EngineChoiceNeeded, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+    }
+    {
+        const cmd = try qs.cli.parseCommand(&.{"qwen4"});
+        try std.testing.expect(cmd == .serve);
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .engine_arg = cmd.serve.engine,
+            .engine_explicit = cmd.serve.engine_set,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.scope == .user);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
+
+        // And offering its recipe weight candidate uses the existing #2381 resolveProjectModel path.
+        const cands = [_][]const u8{"Qwen4-35B-A3B-HINT8-E4-P4"};
+        var mdiag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = res.scope,
+            .project_dir = res.effective_project_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = @as(u64, 56) << 30,
+            .engine_package_dir = res.engine_package_dir,
+            .endpoint = res.resolution.backend,
+            .picker = null,
+            .install_weight_fn = null,
+        }, &mdiag));
+        try std.testing.expect(std.mem.indexOf(u8, mdiag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4") != null);
+    }
+
+    // 2. An engine without a library: not installed (the message names those that are), or not built.
+    try tmp.dir.deleteFile(io, "qpk_home/global/.quickpack/models/alpha/zig-out/lib/libalpha.so");
+    try tmp.dir.createDirPath(io, "checkout");
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkout/quickpack.yaml", .data = "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda: zig-out/lib/libqwen4.so\n" });
+    const checkout = try std.fs.path.join(gpa, &.{ root_abs, "checkout" });
+    defer gpa.free(checkout);
+    for ([_]struct { dir: []const u8, home: []const u8, word: []const u8, err: anyerror, message: []const u8 }{
+        .{ .dir = empty_cwd, .home = qpk_home, .word = "bogus", .err = error.NotInstalled, .message = "engine 'bogus' is not installed (installed here for backend 'cuda': alpha, qwen4); run `qpk install -g bogus`" },
+        // Without packages of the user, `qpk install` outside a project installs for the user.
+        .{ .dir = empty_cwd, .home = empty_home, .word = "qwen4", .err = error.StoreMissing, .message = "engine 'qwen4' is not installed (installed here for backend 'cuda': no engine); run `qpk install qwen4`" },
+        .{ .dir = empty_cwd, .home = qpk_home, .word = "alpha", .err = error.NotInstalled, .message = "model engine 'alpha' in .quickpack/models/ could not be loaded for backend 'cuda' (NotInstalled): run `qpk install -g`" },
+        .{ .dir = checkout, .home = qpk_home, .word = "qwen4", .err = error.NotInstalled, .message = "root model package library is missing for backend 'cuda'; run `qpk build` (or pass --engine builtin)" },
+    }) |row| {
+        const cmd = try qs.cli.parseCommand(&.{row.word});
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(row.err, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = row.dir,
+            .quickpack_home = row.home,
+            .engine_arg = cmd.serve.engine,
+            .engine_explicit = cmd.serve.engine_set,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expectEqualStrings(row.message, diag.message());
+    }
+}
