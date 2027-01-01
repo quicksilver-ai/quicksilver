@@ -1,12 +1,16 @@
 # quickgroup-rdna-moe
 
-This group holds kernels for AMD GPUs, written in assembly. They compute the expert layers of the Qwen4 model.
+This group holds kernels for AMD GPUs, most of them written in assembly. They compute the expert layers of the Qwen4 model.
 
 A model with a *mixture of experts* (MoE) has many small networks, the experts, and sends each token to a few of them. Here a layer has 256 experts, and each token uses 8. *Prefill* reads the prompt. *Decoding* produces new tokens.
 
 ## When to use it
 
-Use it to study or to test the kernels. The runtime of Quicksilver cannot run them. Only the eight `63fd4bb` prefill kernels have a recorded run on AMD hardware, on a Strix Halo (`scripts/run-rdna-plasm63-hsa-parity.sh`).
+Use it to study or to test the kernels. The runtime of Quicksilver cannot run them. These kernels have a recorded run on AMD hardware:
+
+- the eight `63fd4bb` prefill kernels, on a Strix Halo (`scripts/run-rdna-plasm63-hsa-parity.sh`);
+- the two router kernels in the decoding table, with the scripts that their rows name;
+- the kernels for HINT weights, on a Strix Halo and an R9700 (`qs-rdna-hint-verify`, for #2276).
 
 The group has no public Zig module. Only its own tests import it.
 
@@ -53,13 +57,21 @@ For decoding, with up to 8 tokens at a time:
 
 The decode kernels read the weights of each expert once, also when several tokens use it. They need a list of these experts, which `qs_fusion_moe_dedup_u32` in the group [fusion](../fusion/README.md) makes.
 
+The kernels for weights in the HINT formats (`HINT2` to `HINT8`) are written in this repository. The C++ kernels compile for both chips and include the HINT decode headers of the [formats](../formats/README.md) group.
+
+| Source | Kernels | What they do |
+| --- | --- | --- |
+| [qs_rdna_hint_moe_dec.qk.hpp](kernels/qs_rdna_hint_moe_dec.qk.hpp) | 24 | Decoding: gate+up (`qs_rdna_hint_moe_gu_q8_*`, `qs_rdna_hint_moe_gu_dedup_q8_*`) and down (`qs_rdna_hint_moe_dn_q8_*`, `qs_rdna_hint_moe_dn_dedup_q8_*`) with INT8 activations. |
+| [qs_rdna_hint_moe_wmma_i8.qk.hpp](kernels/qs_rdna_hint_moe_wmma_i8.qk.hpp) | 36 | Prefill: INT8 WMMA gate+up and down (`qs_rdna_hint_moe_{gu,dn}_wmma_*`) in four tile sizes, and the work list of tiles (`qs_rdna_hint_moe_tiles`, `qs_rdna_hint_moe_group_any`). |
+| `kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b{2,3,4,5,6,8}_i8_w256.s`, `kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b{2,3,4,5,6,8}_y16_w256.s` | 12 | Prefill on `gfx1151` only, from `scripts/gen-rdna-hint-gfx1151-asm.py`: gate+up, and down with a weighted FP16 output (`y16`). 256 threads, 128 x 128 tiles, 32 KiB LDS. |
+
 [root.zig](root.zig) has the arguments of each kernel and CPU versions. [asm_contracts.tsv](asm_contracts.tsv) has the memory and the registers that each kernel uses.
 
 An *endpoint* is the name of a backend that `qpk` installs for. The endpoints `hip` and `rdna4` in [quickpack.yaml](quickpack.yaml) are only labels. They do not mean that these [backends](../../backends/README.md) can run the kernels.
 
 ## Where the kernels come from
 
-They come from the project ROCm/plasm. [PROVENANCE.tsv](PROVENANCE.tsv) has the exact version and the checksum of each file. [NOTICE](NOTICE) has the license, and says what Quicksilver changed.
+The assembly kernels come from the project ROCm/plasm, except the 12 HINT kernels, which `scripts/gen-rdna-hint-gfx1151-asm.py` in this repository writes. `python3 scripts/gen-rdna-hint-gfx1151-asm.py --check` compares them with the script's output, in CI. [PROVENANCE.tsv](PROVENANCE.tsv) has the exact version and the checksum of each file. [NOTICE](NOTICE) has the license, and says what Quicksilver changed.
 
 ## Test and dependents
 
