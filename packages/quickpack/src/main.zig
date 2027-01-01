@@ -352,20 +352,21 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         existing_lock.deinit();
     }
 
-    const declared = explicit_kind == null and manifest_edit.startFromDeclaredKind(&m, &dep);
-    // The kind of a short name is in its table, but not the kind of another folder.
-    const in_table = spec.short != null and explicit_subdir == null;
-    if (explicit_kind == null and !in_table and !(no_install and declared)) {
-        if (no_install and package_arg.kindNeedsFetch(&dep)) {
-            std.debug.print(
-                "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
-                .{ dep.name, dep.kind.sectionPrefix() },
-            );
-        } else try applyDeclaredKind(ctx, &gen, &m, &dep, .{
+    if (explicit_kind == null) {
+        _ = manifest_edit.startFromDeclaredKind(&m, &dep);
+        // The kind of a short name is in its table, but not the kind of another folder.
+        const in_table = spec.short != null and explicit_subdir == null;
+        if (!in_table) applyDeclaredKind(ctx, &gen, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .publishers = &publishers.known,
-        });
+        }) catch |err| {
+            if (no_install) std.debug.print(
+                "qpk add: cannot read the kind of '{s}' from its package, so nothing was added; pass --kind to add it without reading the package\n",
+                .{dep.name},
+            );
+            return err;
+        };
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
