@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.2, with quickdevice 0.1.3. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.3, with quickdevice 0.1.3. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
