@@ -4028,3 +4028,30 @@ test "cancel of waiting request emits finished outside inbox lock (re-entrant st
     try std.testing.expectEqual(@as(u32, 0), rctx.seen_waiting);
     try std.testing.expect(rctx.resubmit_ok);
 }
+
+test "conc-ux: Open.max_concurrent = 0 uses model-reported max_concurrent (> 1)" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 0,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
+
+    // Mock model reports QsModelInfo.max_concurrent = 4; Open.max_concurrent = 0 (auto)
+    // must preserve the model's auto-chosen slot count rather than clamping it to 1.
+    try std.testing.expectEqual(@as(u32, 4), info.max_concurrent);
+}

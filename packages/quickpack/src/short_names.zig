@@ -27,7 +27,7 @@ pub const Entry = struct {
 
 /// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
 /// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
-const QUICKSERVE_RANGE = "^0.1.1";
+const QUICKSERVE_RANGE = "^0.1.2";
 
 comptime {
     for (TABLE) |entry| {
@@ -180,6 +180,32 @@ pub fn releasedEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     if (dep.version == null) return null;
     const entry = closureEntryFor(dep) orelse return null;
     return if (entry.release_range != null) entry else null;
+}
+
+/// The line about a release that `range` leaves out. A newer qpk helps only when the range is the one of
+/// this qpk; every other range stands in the user's own quickpack.yaml.
+pub const NewerRelease = struct {
+    entry: *const Entry,
+    newer: []const u8,
+    range: []const u8,
+
+    pub fn format(self: NewerRelease, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s} {s} is out, but not in the range '{s}'; ", .{ self.entry.package_name, self.newer, self.range });
+        if (std.mem.eql(u8, self.range, self.entry.release_range orelse "")) {
+            try w.print("upgrade qpk to install it as '{s}'", .{self.entry.short_name});
+        } else try w.print("to install it, change `version:` of '{s}' in quickpack.yaml", .{self.entry.package_name});
+    }
+};
+
+test "a newer release asks for a newer qpk only when the range is the one of this qpk" {
+    for ([_]struct { range: []const u8, want: []const u8 }{
+        .{ .range = TABLE[0].release_range.?, .want = "upgrade qpk to install it as 'qsrv'" },
+        .{ .range = "0.0.1", .want = "change `version:` of 'quickserve' in quickpack.yaml" },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{f}", .{NewerRelease{ .entry = &TABLE[0], .newer = "9.0.0", .range = case.range }});
+        try std.testing.expect(std.mem.endsWith(u8, text, case.want));
+    }
 }
 
 /// True when `dep` takes `folder` of this repository.

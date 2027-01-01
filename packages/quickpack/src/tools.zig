@@ -1287,9 +1287,7 @@ const StderrTail = struct {
         return out;
     }
 
-    fn printTail(self: *const StderrTail) void {
-        if (self.len == 0) return;
-        var flat: [STDERR_TAIL_CAP]u8 = undefined;
+    fn flatten(self: *const StderrTail, flat: *[STDERR_TAIL_CAP]u8) []const u8 {
         if (!self.truncated) {
             @memcpy(flat[0..self.len], self.buf[0..self.len]);
         } else {
@@ -1297,7 +1295,12 @@ const StderrTail = struct {
             @memcpy(flat[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
             @memcpy(flat[first..self.len], self.buf[0..self.head]);
         }
-        const trimmed = std.mem.trim(u8, flat[0..self.len], " \t\r\n");
+        return flat[0..self.len];
+    }
+
+    fn printTail(self: *const StderrTail) void {
+        var flat: [STDERR_TAIL_CAP]u8 = undefined;
+        const trimmed = std.mem.trim(u8, self.flatten(&flat), " \t\r\n");
         if (trimmed.len == 0) return;
         if (self.truncated) {
             std.debug.print("... [earlier stderr truncated; showing last {d} bytes]\n", .{trimmed.len});
@@ -1321,6 +1324,32 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
         .unknown => |raw| std.debug.print("qpk: {s} terminated unexpectedly (status {d})\n", .{ tool, raw }),
     }
     stderr_tail.printTail();
+    var flat: [STDERR_TAIL_CAP]u8 = undefined;
+    if (failureAdvice(tool, status, stderr_tail.flatten(&flat))) |advice| std.debug.print("{s}\n", .{advice});
+}
+
+/// What the user can do about a failed git or curl, when its own words do not say it. These texts come
+/// from curl, ssh and the tools of Apple, which do not translate them.
+pub fn failureAdvice(tool: []const u8, status: Status, stderr: []const u8) ?[]const u8 {
+    if (status != .exited) return null;
+    const offline = "qpk: there is no connection to that server; check the network and the proxy, then run the command again";
+    if (std.mem.eql(u8, tool, "curl")) return switch (status.exited) {
+        // No proxy, no host, no connection, too slow, TLS failed, no answer, connection lost.
+        5, 6, 7, 28, 35, 52, 56 => offline,
+        else => null,
+    };
+    if (!std.mem.eql(u8, tool, "git")) return null;
+    for ([_][]const u8{ "xcode-select: ", "xcrun: error: invalid active developer path" }) |text| {
+        if (std.mem.indexOf(u8, stderr, text) != null) return "qpk: git is not installed on this Mac yet; run `xcode-select --install`, then run the command again";
+    }
+    for ([_][]const u8{
+        "Could not resolve ",       "Failed to connect to ", "Couldn't connect to server", "Connection refused",
+        "Connection timed out",     "Operation timed out",   "Network is unreachable",     "No route to host",
+        "Connection reset by peer",
+    }) |text| {
+        if (std.mem.indexOf(u8, stderr, text) != null) return offline;
+    }
+    return null;
 }
 
 const Stall = struct {

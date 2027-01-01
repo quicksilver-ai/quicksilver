@@ -3829,7 +3829,7 @@ fn resolvedByteSource(
 ) FetchError!ByteSource {
     const slug = publisherSlug(dep) orelse return .unsigned_allowed;
     if (!(tiers.publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return .unsigned_allowed;
-    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, or, while it has none, from a commit that you name");
+    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, which a version selects, or from a commit that you name");
     for (tiers.pins) |*pin| {
         const rev = pin.rev orelse continue;
         if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
@@ -3997,6 +3997,36 @@ fn candidateTagsAlloc(
     out.owned_listing = try release_fetch.filterListingByPublicReleasesAlloc(a, out.listing, rels, out.scopes.items, out.allow_unscoped);
     if (out.owned_listing) |l| out.listing = l;
     return out;
+}
+
+/// The version of the newest public release of `dep`, as a range over its tags chooses it. Null if the publisher
+/// need not sign, or has no such release: a tag alone is not enough.
+pub fn newestReleaseAlloc(
+    a: Allocator,
+    io: std.Io,
+    dep: *const manifest.DepSpec,
+    publishers: *const release_fetch.KnownPublishers,
+    git_listings: *GitListingCache,
+    release_listings: *release_fetch.ReleaseListingCache,
+    github_api_url: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!?[]u8 {
+    const slug = publisherSlug(dep) orelse return null;
+    if (!(publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return null;
+    const git_url = try depCloneUrlAlloc(a, dep);
+    defer a.free(git_url);
+    var candidates = try candidateTagsAlloc(a, io, .{
+        .source = dep.source,
+        .name = dep.name,
+        .subdir = dep.subdir,
+        .repo = dep.repo,
+        .git_url = git_url,
+    }, publishers, git_listings, release_listings, github_api_url, tool_env);
+    defer candidates.deinit(a);
+    if (candidates.owned_listing == null) return null;
+    var match = (try candidates.select(a, &.{">=0.0.0"}, null, &.{})) orelse return null;
+    defer match.deinit(a);
+    return try a.dupe(u8, match.version);
 }
 
 /// True when `range` asks for a quickpack release before 0.7.0. Nothing in those releases says that they
@@ -4281,7 +4311,7 @@ pub fn bindEdge(
         if (short_names.releasedEntryFor(dep)) |entry| {
             if (try candidates.newerThanAlloc(allocator, m_tag.version)) |newer| {
                 defer allocator.free(newer);
-                std.debug.print("qpk: {s} {s} is out, but not in the range '{s}'; upgrade qpk to install it as '{s}'\n", .{ entry.package_name, newer, ver_range, entry.short_name });
+                std.debug.print("qpk: {f}\n", .{short_names.NewerRelease{ .entry = entry, .newer = newer, .range = ver_range }});
             }
         }
         const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
@@ -11201,6 +11231,30 @@ pub fn installTransactionalWithGen(
     return installTransactional(allocator, io, m, lf, filter, endpoint, opts);
 }
 
+/// Whether the entries of `sec` are as qpk wrote them, so that a new `resolution` may cover them. `gen`
+/// has quickpack.yaml as it was before this command.
+fn keptEntriesProven(
+    a: Allocator,
+    io: std.Io,
+    gen: *const activation.Generation,
+    lf: *const manifest.Lockfile,
+    sec_opt: ?*const manifest.LockSection,
+    tool_env: tools.EnvLookup,
+) !bool {
+    // Older locks have no `resolution` that still counts.
+    if (lf.isLegacy()) return lf.entries.items.len == 0;
+    const sec = sec_opt orelse return true;
+    if (sec.entries.items.len == 0) return true;
+    if (lf.v4_lock) return false;
+    const text = try gen.manifest() orelse return false;
+    var m = manifest.Manifest.parseFromYaml(a, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer m.deinit();
+    return try @import("resolution.zig").proveSection(a, io, sec, &m, ".", tool_env) != .none;
+}
+
 pub fn installTransactional(
     allocator: Allocator,
     io: std.Io,
@@ -11261,6 +11315,11 @@ pub fn installTransactional(
         lf.sectionFor(triple)
     else
         null;
+
+    // A command that names packages keeps the other entries as they are, also when it has to walk them.
+    const keeps_entries = filter.len != 0 or options.remove_root != null or options.install_weight != null or options.remove_weight != null;
+    const may_seal = !keeps_entries or options.expected_fingerprint != null or options.request != null or
+        try keptEntriesProven(a, io, gen, lf, prior_sec_opt, options.tool_env);
 
     var working_lock = manifest.Lockfile.init(allocator);
     defer working_lock.deinit();
@@ -11662,7 +11721,11 @@ pub fn installTransactional(
         new_section.entries = working_lock.entries;
         working_lock.entries = .empty;
 
-        new_section.resolution = if (complete)
+        if (complete and !may_seal) std.debug.print(
+            "qpk: {s} has entries that qpk cannot confirm, so the lock is not complete; to complete it, run {f}\n",
+            .{ manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}) },
+        );
+        new_section.resolution = if (complete and may_seal)
             try new_section.fingerprintOrder(allocator, m, new_section.buildMode().allowsBuilds(), options.inputs_digest, options.sort_lists)
         else
             null;
@@ -11929,6 +11992,30 @@ pub fn rollback(
         null,
     );
     try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", process_scope.here(&.{.{ .id = .verify }}));
+    try afterCommit(unsealAfterRollback(a, &gen, &restored.lock), "rolled back, but could not compare the lock with quickpack.yaml", process_scope.here(&.{.{ .id = .install }}));
+}
+
+/// A rollback makes `quickpack.lock` equal to the lock of the installed store, so for the next command that
+/// is no proof of its entries. A section keeps its `resolution` only if it fits quickpack.yaml. The lock in
+/// the store stays: it belongs to the digest of that generation.
+fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *manifest.Lockfile) !void {
+    if (lf.isLegacy() or lf.v4_lock) return;
+    try checkpoint("enospc:rollback-unseal");
+    const text = try gen.currentManifestAlloc() orelse return;
+    defer gen.allocator.free(text);
+    var m = try manifest.Manifest.parseFromYaml(a, text);
+    defer m.deinit();
+    var changed = false;
+    for (lf.sections.items) |*sec| {
+        if (sec.resolution == null or try @import("resolution.zig").fitsProject(a, sec, &m, fsopen.CWD)) continue;
+        sec.resolution = null;
+        changed = true;
+    }
+    if (!changed) return;
+    try gen.writeLockOnly(try lf.serialize(a));
+    std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
+        manifest.LOCK_FILE, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}),
+    });
 }
 
 fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lockfile, section: InstalledSection) !void {
@@ -15153,6 +15240,60 @@ test "error-path: bindEdge, bindEdgeReplay, resolvedByteSource" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: newestReleaseAlloc" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, io: std.Io) !void {
+            const commit: [40]u8 = @splat('1');
+            var git: GitListingCache = .{};
+            defer git.deinit(a);
+            {
+                const key = try a.dupe(u8, "https://github.com/quicksilver-ai/pkg.git");
+                errdefer a.free(key);
+                const text = try a.dupe(u8, commit ++ "\trefs/heads/main\n" ++ commit ++ "\trefs/tags/v0.1.0\n" ++ commit ++ "\trefs/tags/v0.2.0\n" ++
+                    commit ++ "\trefs/tags/v0.3.0-rc.1\n" ++ commit ++ "\trefs/tags/v0.4.0\n" ++ commit ++ "\trefs/tags/tool-v0.8.10\n" ++ commit ++ "\trefs/tags/bare-v1.0.0\n");
+                errdefer a.free(text);
+                try git.entries.put(a, key, text);
+            }
+            var releases: release_fetch.ReleaseListingCache = .{};
+            defer releases.deinit(a);
+            {
+                // The newest tag, v0.4.0, has no release, and `bare` has only a tag.
+                var list: std.ArrayListUnmanaged(release_fetch.PublicRelease) = .empty;
+                errdefer {
+                    for (list.items) |*r| r.deinit(a);
+                    list.deinit(a);
+                }
+                for ([_][]const u8{ "v0.1.0", "v0.3.0-rc.1", "v0.2.0", "tool-v0.8.10" }) |tag| {
+                    try list.ensureUnusedCapacity(a, 1);
+                    list.appendAssumeCapacity(.{ .tag = try a.dupe(u8, tag) });
+                }
+                const key = try a.dupe(u8, "https://api.github.com\x00quicksilver-ai/pkg");
+                errdefer a.free(key);
+                try releases.entries.ensureUnusedCapacity(a, 1);
+                releases.entries.putAssumeCapacity(key, .{ .releases = try list.toOwnedSlice(a) });
+            }
+            const known: release_fetch.KnownPublishers = .{ .host = .{}, .load_error = null };
+            for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+                .{ "quicksilver-ai/pkg", null, "0.2.0" },
+                .{ "quicksilver-ai/pkg", "packages/tool", "0.8.10" },
+                .{ "quicksilver-ai/pkg", "packages/bare", null },
+                .{ "stranger/pkg", null, null },
+            }) |row| {
+                const dep: manifest.DepSpec = .{
+                    .name = @constCast(if (row[1]) |folder| std.fs.path.basename(folder) else "pkg"),
+                    .source = .github,
+                    .repo = @constCast(row[0]),
+                    .subdir = if (row[1]) |folder| @constCast(folder) else null,
+                };
+                const got = try newestReleaseAlloc(a, io, &dep, &known, &git, &releases, null, .{});
+                defer if (got) |version| a.free(version);
+                try std.testing.expectEqualDeep(row[2], @as(?[]const u8, got));
+            }
+        }
+    }.body, .{std.testing.io});
+    try std.testing.expect(runs >= 2);
+}
+
 test "afterCommit: every error but OutOfMemory is a note (#1809)" {
     try afterCommit({}, "ok", process_scope.here(&.{.{ .id = .gc }}));
     try afterCommit(error.AccessDenied, "could not clean up", process_scope.here(&.{.{ .id = .gc }}));
@@ -15236,6 +15377,55 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
             try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: keptEntriesProven, unsealAfterRollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prev_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(prev_cwd);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = "package:\n  name: app\n" });
+    try fsopen.changeDirPath(gpa, tmp_abs);
+    defer fsopen.changeDirPath(gpa, prev_cwd) catch {};
+
+    const runs = try @import("qsgate").run(struct {
+        fn body(alloc: Allocator, io_h: std.Io) !void {
+            var arena: std.heap.ArenaAllocator = .init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var gen = try openGenerationWrite(a, io_h, .{}, null);
+            defer gen.deinit();
+            var lf = manifest.Lockfile.init(a);
+            var sec = try manifest.LockSection.initCopy(a, "cpu/macos/arm64", "cpu", "macos", "arm64");
+            try std.testing.expect(try keptEntriesProven(a, io_h, &gen, &lf, null, .{}));
+            try std.testing.expect(try keptEntriesProven(a, io_h, &gen, &lf, &sec, .{}));
+            try sec.entries.append(a, .{
+                .name = try a.dupe(u8, "dep"),
+                .kind = .lib,
+                .source = .path,
+                .resolved = try a.dupe(u8, "path:../dep"),
+                .base_identity_sha256 = try a.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            });
+            try sec.entries.items[0].addEdge(a, .{ .from = try a.dupe(u8, "root:app"), .want = try a.dupe(u8, "*") });
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\n");
+            sec.resolution = try sec.fingerprint(a, &m, false, try manifest.LockSection.prepareInputsInDir(&m, fsopen.CWD));
+            try std.testing.expect(try keptEntriesProven(a, io_h, &gen, &lf, &sec, .{}));
+            try lf.upsertSection(try sec.clone(a));
+            try unsealAfterRollback(a, &gen, &lf);
+            try std.testing.expect(lf.sections.items[0].resolution != null);
+
+            lf.sections.items[0].resolution = @splat('0');
+            try std.testing.expect(!try keptEntriesProven(a, io_h, &gen, &lf, &lf.sections.items[0], .{}));
+            try unsealAfterRollback(a, &gen, &lf);
+            try std.testing.expect(lf.sections.items[0].resolution == null);
+        }
+    }.body, .{io});
     try std.testing.expect(runs >= 2);
 }
 

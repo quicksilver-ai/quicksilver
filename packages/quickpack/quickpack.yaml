@@ -1,7 +1,7 @@
 package:
   name: quickpack
   tag_prefix: qpk
-  version: 0.7.1
+  version: 0.7.2
   license: Apache-2.0
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "f1fc1c3deba035a071aa28b6f8b5616216d532ac25913f0c80608cdf4f0ffcc0"
+      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 security:
@@ -40,7 +40,7 @@ security:
       sha256: "a06424aba2deee2b8222a31780c60cc7a049841abd0fb0e8e0d7193f4c2a3bc7"
       reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
     - path: packages/quickpack/src/release_fetch.zig
-      sha256: "e0aaf7b665f19140e8850b5a6175421137ed7d7774aafb4ffb060aab97150f4d"
+      sha256: "ef755767542ec79a1e2643e3297330053dd226e18a9f153edb3708087a1b9559"
       reason: "test string for the scan of a release archive (1 text finding(s))"
     - path: packages/quickpack/src/scanner.zig
       sha256: "a17cd06d0318998aabec5c075b7cc92593919388cc2f59ef2350586ddaafd794"
@@ -52,10 +52,10 @@ security:
       sha256: "c0cc543c1f4b98bc95e3cb45d099eafb2ebe904df6c369d3b9c67d482c37c2ce"
       reason: "self-hosted scanner rules/docs/negative test fixtures (4 text finding(s))"
     - path: packages/quickpack/src/tests.zig
-      sha256: "f1fc1c3deba035a071aa28b6f8b5616216d532ac25913f0c80608cdf4f0ffcc0"
+      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: scripts/install-qpk.sh
-      sha256: "9314aae462b5ea1ea070e7328b51406ddded5cedc6eca2f479ad93b554fa147e"
+      sha256: "e3b98815118a5747cffb86b743e2cd1bd21466f1c2dcbb658569a635bdf700ad"
       reason: "installer usage header comment (1 text finding(s))"
 
 scripts:

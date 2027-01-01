@@ -28,7 +28,7 @@ pub const OPTIONS = [_]Option{
     .{ .flag = "--port", .value = "<u16>", .bench = false, .text = std.fmt.comptimePrint("Bind port (default: {d})", .{http_server.DEFAULT_PORT}) },
     .{ .flag = "--served-model-name", .value = "<name>", .bench = false, .text = "Override model ID advertised by /v1/models" },
     .{ .flag = "--context", .value = "<u32>", .recipe = true, .text = "Context window override (beats recipe value)" },
-    .{ .flag = "--max-concurrent", .value = "<u32>", .recipe = true, .text = "Max concurrent sequences (beats recipe value)" },
+    .{ .flag = "--max-concurrent", .value = "<u32>", .recipe = true, .text = "Max concurrent sequences (beats recipe value; 0 = auto, as many as memory allows; engine may lower to fit memory)" },
     .{ .flag = "--memory-budget-mb", .value = "<u64>", .recipe = true, .text = "Memory budget in MiB (or QSRV_MEMORY_BUDGET_MB; beats recipe, clamped <= device ceiling). Set it for each server if several run on one machine" },
     .{ .flag = "--engine-options", .value = "<json>", .recipe = true, .text = "Engine options JSON object passed via Open.options_json (beats recipe)" },
     .{ .flag = "--defaults", .value = "<json>", .recipe = true, .text = "Sampling defaults JSON object (beats recipe)" },
@@ -359,6 +359,8 @@ pub const ParseError = error{
     UnknownFlag,
     MissingValue,
     InvalidValue,
+    ZeroContext,
+    ZeroMemoryBudget,
     MissingModel,
     UnexpectedPositional,
     DuplicateFlag,
@@ -366,6 +368,15 @@ pub const ParseError = error{
     ApiKeyAndApiKeyFile,
     UnknownSubcommand,
 };
+
+pub fn formatParseError(err: ParseError) []const u8 {
+    return switch (err) {
+        error.ApiKeyAndApiKeyFile => "--api-key and --api-key-file cannot be used together",
+        error.ZeroContext => "--context must be at least 1 (0 is not allowed)",
+        error.ZeroMemoryBudget => "--memory-budget-mb must be at least 1 (0 is not allowed)",
+        else => @errorName(err),
+    };
+}
 
 /// Formats the `qsrv --version` output line (single owner shared by `main.zig` and unit tests).
 pub fn formatVersionLine(buf: []u8, version: []const u8, git_commit: []const u8) ![]const u8 {
@@ -511,7 +522,9 @@ pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {
         } else if (std.mem.eql(u8, arg, "--context")) {
             if (seen_context) return error.DuplicateFlag;
             seen_context = true;
-            out.context = std.fmt.parseInt(u32, val, 10) catch return error.InvalidValue;
+            const n = std.fmt.parseInt(u32, val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.ZeroContext;
+            out.context = n;
         } else if (std.mem.eql(u8, arg, "--max-concurrent")) {
             if (seen_mc) return error.DuplicateFlag;
             seen_mc = true;
@@ -519,7 +532,9 @@ pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {
         } else if (std.mem.eql(u8, arg, "--memory-budget-mb")) {
             if (seen_mb) return error.DuplicateFlag;
             seen_mb = true;
-            out.memory_budget_mb = std.fmt.parseInt(u64, val, 10) catch return error.InvalidValue;
+            const n = std.fmt.parseInt(u64, val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.ZeroMemoryBudget;
+            out.memory_budget_mb = n;
         } else if (std.mem.eql(u8, arg, "--engine-options")) {
             if (seen_eo) return error.DuplicateFlag;
             if (val.len == 0) return error.InvalidValue;
@@ -666,7 +681,9 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
         } else if (std.mem.eql(u8, arg, "--context")) {
             if (seen_context) return error.DuplicateFlag;
             seen_context = true;
-            out.serve.context = std.fmt.parseInt(u32, next_val, 10) catch return error.InvalidValue;
+            const n = std.fmt.parseInt(u32, next_val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.ZeroContext;
+            out.serve.context = n;
             out.serve.context_set = true;
         } else if (std.mem.eql(u8, arg, "--max-concurrent")) {
             if (seen_max_conc) return error.DuplicateFlag;
@@ -676,7 +693,9 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
         } else if (std.mem.eql(u8, arg, "--memory-budget-mb")) {
             if (seen_mem_mb) return error.DuplicateFlag;
             seen_mem_mb = true;
-            out.serve.memory_budget_mb = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+            const n = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.ZeroMemoryBudget;
+            out.serve.memory_budget_mb = n;
         } else if (std.mem.eql(u8, arg, "--engine-options")) {
             if (seen_engine_opts) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;

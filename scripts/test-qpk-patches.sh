@@ -380,6 +380,11 @@ YAML
   expect_locked "$old" "patch add, update other"
   "$qpk" install demo
   expect_locked "$old" "update other, install demo"
+  # `update other` left the lock incomplete, because of the patch. Only a full install completes it.
+  reject "$qpk" verify
+  "$qpk" install
+  expect_locked "$old" "update other, install demo, install"
+  "$qpk" verify
 
   "$qpk" update demo 2>&1 | tee update.log
   if [ "$selector" = 'rev: full' ]; then

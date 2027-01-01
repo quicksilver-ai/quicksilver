@@ -1357,6 +1357,27 @@ def main() -> int:
         run_qpk(qpk, ["store", "gc"], proj_gc, gc_env)
         print("PASS 21: store gc names the lock that it cannot read")
 
+        # ── 22. A package may have 64 levels of folders, with the shared store and without it ──
+        deep_pkg = root / "pkg-deep"
+        deep = deep_pkg.joinpath(*["d"] * 64)
+        deep.mkdir(parents=True)
+        (deep_pkg / "LICENSE").write_text(MIT_LICENSE)
+        for case, args in (("shared", []), ("local", ["--local"])):
+            deep_env = make_env(root / f"home-deep-{case}")
+            proj_deep = root / f"proj-deep-{case}"
+            write_project_manifest(proj_deep, "deep-app", deep_pkg)
+            installed = proj_deep.joinpath(".quickpack", "libs", "demobuild", *["d"] * 64, "leaf.txt")
+            # The second install moves the first store into the history.
+            for text in ("one\n", "two\n"):
+                (deep / "leaf.txt").write_text(text)
+                run_qpk(qpk, ["update" if installed.exists() else "install", *args, "--endpoint", "cpu"], proj_deep, deep_env)
+                assert installed.read_text() == text, case
+            run_qpk(qpk, ["clean"], proj_deep, deep_env)
+            run_qpk(qpk, ["store", "gc", "--all"], proj_deep, deep_env)
+            left = [p for p in proj_deep.joinpath(".qpk-history").iterdir() if p.name.startswith((".trash-", ".tmp-"))]
+            assert not left, (case, left)
+        print("PASS 22: a package with 64 levels of folders installs and goes away again")
+
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0
 

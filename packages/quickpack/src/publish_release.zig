@@ -980,7 +980,7 @@ fn verifyRemoteTagOnGithub(
 
     const slug = remote_repo_slug orelse {
         std.debug.print(
-            "qpk publish: cannot verify tag '{s}' signature: remote '{s}' is not a GitHub repository URL\n",
+            "qpk publish: cannot verify tag '{s}' signature: remote '{s}' is not a GitHub repository URL; name a remote on GitHub with --remote\n",
             .{ tag, remote },
         );
         return failRemoteTagVerification(a, io, worktree_top, remote, tag, pushed_this_run, tool_env, error.UnsignedTag);
@@ -999,7 +999,8 @@ fn verifyRemoteTagOnGithub(
             "qpk publish: GitHub tag verification query failed for '{s}' ({s})\n",
             .{ tag, @errorName(err) },
         );
-        return failRemoteTagVerification(a, io, worktree_top, remote, tag, pushed_this_run, tool_env, error.UnsignedTag);
+        // The tag can be right: only the question failed.
+        return failRemoteTagVerification(a, io, worktree_top, remote, tag, pushed_this_run, tool_env, error.CommandFailed);
     };
     defer tv.deinit(a);
 

@@ -146,6 +146,9 @@ pub fn checkFingerprintInDir(
 pub const Proof = enum {
     /// The one on disk.
     project,
+    /// None is needed: the section equals the one that qpk installed in this folder, so nobody changed
+    /// it since. Only quickpack.yaml was edited.
+    installed,
     /// The one of the last commit: only quickpack.yaml or its recipe files were edited since.
     last_commit,
     none,
@@ -164,19 +167,42 @@ pub fn proveSection(
     if (sec.resolution == null) return .none;
     var dir = try fsopen.openDir(a, fsopen.CWD, project_dir, .{ .source = .typed, .max_bytes = 0 });
     defer dir.close();
-    const on_disk = sec.checkFingerprintInDir(a, m, dir.fd, null) catch |err| switch (err) {
-        // A recipe file that is gone or not readable was edited too.
-        error.NotFound, error.NotRegular, error.TooLarge, error.PathEscape, error.InvalidAdapter => null,
-        else => return err,
-    };
-    if (on_disk != null) return .project;
+    if (try fitsProject(a, sec, m, dir.fd)) return .project;
+    if (try isInstalled(a, dir.fd, sec)) return .installed;
 
     const commit: LastCommit = .{ .a = a, .io = io, .project_dir = project_dir, .tool_env = tool_env };
     const fits = commit.fits(sec) catch |err| switch (err) {
         error.NotCommitted => false,
-        else => return err,
+        else => |other| return other,
     };
     return if (fits) .last_commit else .none;
+}
+
+/// Whether `resolution` of `sec`, which must be set, fits quickpack.yaml and its recipe files on disk.
+pub fn fitsProject(a: Allocator, sec: *const manifest.LockSection, m: *manifest.Manifest, project_fd: fsopen.Fd) !bool {
+    const match = sec.checkFingerprintInDir(a, m, project_fd, null) catch |err| switch (err) {
+        // A recipe file that is gone or not readable was edited too.
+        error.NotFound, error.NotRegular, error.TooLarge, error.PathEscape, error.InvalidAdapter => return false,
+        else => |other| return other,
+    };
+    return match != null;
+}
+
+/// Whether the lock inside the installed store has the same section. A store without a lock that can be
+/// read proves nothing.
+fn isInstalled(a: Allocator, project_fd: fsopen.Fd, sec: *const manifest.LockSection) !bool {
+    var installed = lock_reader.read(a, project_fd, store.STORE_LOCK_DISPLAY_PATH, "", .{
+        .command = "",
+        .scope = process_scope.get(),
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer installed.deinit(a);
+    const same = installed.lock.findSection(sec.key) orelse return false;
+    return std.mem.eql(u8, &try same.sha256(a), &try sec.sha256(a));
 }
 
 /// The files of a project as they are in the last commit.
@@ -1051,6 +1077,22 @@ test "a lock section is proven by quickpack.yaml on disk or in the last commit (
     try repo.git(&.{ "init", "-q", "." });
     try repo.expect(.none, edited, .{});
 
+    // The same section in the installed store proves it, and one with another commit does not.
+    try tmp.dir.createDirPath(io, "app/.quickpack");
+    for ([_]bool{ true, false }) |same| {
+        var installed = manifest.Lockfile.init(gpa);
+        defer installed.deinit();
+        try installed.upsertSection(try sec.clone(gpa));
+        if (!same) installed.sections.items[0].entries.items[0].commit.?[0] = 'c';
+        const text = try installed.serialize(gpa);
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = "app/.quickpack/.qpk-lock", .data = text });
+        try repo.expect(if (same) .installed else .none, edited, .{});
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/.quickpack/.qpk-lock", .data = "no lock\n" });
+    try repo.expect(.none, edited, .{});
+    try tmp.dir.deleteTree(io, "app/.quickpack");
+
     try repo.git(&.{ "add", "." });
     try repo.commit();
     try repo.expect(.last_commit, edited, .{});
@@ -1093,7 +1135,7 @@ test "a lock section is proven by quickpack.yaml on disk or in the last commit (
     }
 }
 
-test "error-path: proveSection, LastCommit.fits, LastCommit.read, LastCommit.recipeSha256" {
+test "error-path: proveSection, fitsProject, isInstalled, LastCommit.fits, LastCommit.read, LastCommit.recipeSha256" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1123,6 +1165,10 @@ test "error-path: proveSection, LastCommit.fits, LastCommit.read, LastCommit.rec
             var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: edited\n");
             defer m.deinit();
             try std.testing.expectEqual(Proof.last_commit, try proveSection(a, std.testing.io, section, &m, dir, .{}));
+            var project = try fsopen.openDir(a, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 });
+            defer project.close();
+            try std.testing.expect(!try fitsProject(a, section, &m, project.fd));
+            try std.testing.expect(!try isInstalled(a, project.fd, section));
             const last: LastCommit = .{ .a = a, .io = std.testing.io, .project_dir = dir, .tool_env = .{} };
             try std.testing.expect(try LastCommit.fits(last, section));
             const text = try LastCommit.read(last, "dep.yaml", 4);

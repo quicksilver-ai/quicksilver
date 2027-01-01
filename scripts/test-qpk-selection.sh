@@ -2197,6 +2197,8 @@ libs:
     path: $tmp/g3/z_v1
 YAML
 "$qpk" lock
+# The installed copy of the lock confirms its entries after the edit of quickpack.yaml below.
+"$qpk" install --frozen
 cp -Rp . "$tmp/g3-i-full/"
 for dir in "$tmp/g3-i-part" "$tmp/g3-i-full"; do
   cat > "$dir/quickpack.yaml" <<YAML
@@ -2290,6 +2292,7 @@ libs:
     path: $tmp/g3/w_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 cp -Rp . "$tmp/g3-iii-full/"
 for dir in "$tmp/g3-iii-part" "$tmp/g3-iii-full"; do
   cat > "$dir/quickpack.yaml" <<YAML
@@ -2395,6 +2398,7 @@ libs:
     path: $tmp/g3/z_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 cp -Rp . "$tmp/g3-v-full/"
 for dir in "$tmp/g3-v-part" "$tmp/g3-v-full"; do
   cat > "$dir/quickpack.yaml" <<YAML

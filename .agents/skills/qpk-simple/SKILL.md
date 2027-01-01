@@ -31,11 +31,11 @@ A package from `quicksilver-ai` without a signed release needs a full commit has
 ### Install an engine and serve a model
 
 ```sh
-qpk add github:quicksilver-ai/qwen4@0.1.0
+qpk i qwen4
 qsrv --variant hint8 --model <model folder>
 ```
 
-`@0.1.0` installs the signed, ready-built release, so nothing is built. qpk 0.7.0 finds a version only with `qpk add`; a newer qpk also takes `qpk i`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) names the model packs and the `--variant` of each.
+`qpk i qwen4` needs qpk 0.7.2 or newer. It installs the newest signed, ready-built release, so nothing is built, and writes a version range such as `^0.1.1` into `quickpack.yaml`. With an older qpk, name the range: `qpk add github:quicksilver-ai/qwen4@^0.1.1`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.1/README.md#get-a-model-pack) names the model packs and the `--variant` of each.
 
 A package without a signed release is built from source. On a terminal, `qpk i` asks once whether it may build it. In a script, approve first:
 
@@ -58,7 +58,7 @@ In a project, leave out `-g`.
 | Task | Command |
 | --- | --- |
 | Install a package | `qpk i <spec>` |
-| Install a package that qsrv.ai lists by name | `qpk i <name>` (qpk newer than 0.7.0) |
+| Install a package that qsrv.ai lists by name | `qpk i <name>` (qpk 0.7.1 or newer; 0.7.2 or newer for a publisher that must sign, such as `qwen4`) |
 | Install with a build, in a script | `qpk approve <spec>`, then `qpk i <spec> --allow-builds` |
 | Install from a local folder | `qpk i path:../pkg` |
 | Install a backend plugin | `qpk i backend:metal` |

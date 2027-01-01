@@ -172,6 +172,9 @@ def start_standin_server(state: StandInState):
                 with state.lock:
                     state.tag_verify_hits += 1
                     override = dict(state.tag_verify_override) if state.tag_verify_override is not None else None
+                if override is not None and "http" in override:
+                    self._send_json(override["http"], {"message": "Server Error"})
+                    return
                 cat = subprocess.run(
                     ["git", "--git-dir", state.remote_dir, "cat-file", "tag", tag_sha],
                     stdin=subprocess.DEVNULL,
@@ -1403,6 +1406,8 @@ def main():
         r_ua = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
         assert r_ua.returncode != 0 and "unsigned" in r_ua.stderr, r_ua.stderr
         assert "let git sign tags" in r_ua.stderr and r_ua.stderr.endswith("\nerror: UnsignedTag\n"), r_ua.stderr
+        # git makes no second tag with this name, so the advice names the removal.
+        assert "`git tag -d <tag>`" in r_ua.stderr and "`git push <remote> :refs/tags/<tag>`" in r_ua.stderr, r_ua.stderr
         assert "pkg-b-v0.2.2" not in state.releases
 
         # T7c: pre-existing unsigned remote tag (deleted locally) -> fetched & refused
@@ -1423,6 +1428,14 @@ def main():
         assert "pkg-b-v0.2.2" not in state.releases
         ls_after_del = run_cmd(["git", "ls-remote", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir).stdout.strip()
         assert ls_after_del == "", f"expected newly pushed unverified remote tag to be deleted, got: {ls_after_del}"
+
+        # T7g: GitHub does not answer the question about a good tag -> that is the error, not the tag
+        state.tag_verify_override = {"http": 500}
+        r_ask = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        state.tag_verify_override = None
+        assert r_ask.returncode != 0 and "verification query failed" in r_ask.stderr, r_ask.stderr
+        assert "git tag -d" not in r_ask.stderr and r_ask.stderr.endswith("\nerror: CommandFailed\n"), r_ask.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
 
         # T7e: pre-existing remote signed tag where GitHub reports verified=false -> refused with reason AND remote tag NOT deleted!
         run_cmd(["git", "push", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
@@ -3105,6 +3118,63 @@ def main():
             assert "tag: pkg-prebuilt-v0.1.0" in lock_text and "archive_sha256:" in lock_text, lock_text
             run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
             assert os.path.isfile(os.path.join(project, ".quickpack/libs/dep/origin.txt")), name
+
+        # A plain name has no version. From a publisher that must sign, it takes the newest public release, as a range.
+        plain = {"pkg-prebuilt": "packages/pkg-prebuilt", "pkg-tagonly": "packages/pkg-tagonly", "root": ""}
+        plain_yaml = "package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\n"
+
+        class PlainNames(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"names": list(plain), "repo": "demo/monorepo", "subdir": plain[self.path.rpartition("/")[2]]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        release_commit = run_cmd(["git", "--git-dir", remote_dir, "rev-parse", "pkg-prebuilt-v0.1.0^{commit}"]).stdout.strip()
+        assert release_commit != branch_head
+        # Newer, but a prerelease; and the release of the whole repository, which nobody signed.
+        extra_tags = {"pkg-prebuilt-v0.1.9": True, "v0.3.0": False}
+        for name, prerelease in extra_tags.items():
+            run_cmd(["git", "--git-dir", remote_dir, "tag", name, branch_head])
+            state.releases[name] = {"isDraft": False, "prerelease": prerelease, "targetCommitish": branch_head, "assets": {}}
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PlainNames) as names_server:
+            threading.Thread(target=names_server.serve_forever, daemon=True).start()
+
+            def t15k_plain(case, *args, check=True, **more):
+                env = {**t15k_env("known", home=f"plain-{case}"), "QPK_REGISTRY_URL": f"http://127.0.0.1:{names_server.server_port}",
+                       "QPK_INSTALL_DIR": os.path.join(work, f"t15k-plain-{case}-commands"), **more}
+                project = os.path.join(work, f"consumer-t15k-plain-{case}")
+                if not os.path.exists(project):
+                    os.makedirs(project)
+                    Path(project, "quickpack.yaml").write_text(plain_yaml)
+                r = run_cmd([qpk, *args, "--endpoint", "cpu"], cwd=project, env=env, check=check)
+                return r, Path(env["QUICKPACK_HOME"], "global") if "-g" in args else Path(project)
+
+            for case, args in enumerate((["install"], ["add"], ["install", "-g"], ["add", "-g"])):
+                _, scope = t15k_plain(case, *args, "pkg-prebuilt")
+                declared, locked = (scope / "quickpack.yaml").read_text(), (scope / "quickpack.lock").read_text()
+                assert re.search(r'version: "?\^0\.1\.0"?\n', declared) and "rev:" not in declared, declared
+                assert f"commit: {release_commit}" in locked and "tag: pkg-prebuilt-v0.1.0" in locked and "archive_sha256:" in locked, locked
+                t15k_plain(case, "update", *args[1:])
+                assert (scope / "quickpack.lock").read_text() == locked, args
+            # Without a public release, and with --from-source, nothing changes: no branch and no other tag is taken.
+            for case, args, more, said in (
+                ("tagonly", ["pkg-tagonly"], {}, f"'{branch}' is not a signed release"),
+                ("source", ["--from-source", "pkg-prebuilt"], {}, f"'{branch}' is not a signed release"),
+                ("off", ["pkg-prebuilt"], {"QPK_GITHUB_API_URL": "off"}, f"'{branch}' is not a signed release"),
+                ("root", ["root"], {}, "'v0.3.0' has a release without release.json or SHA256SUMS"),
+            ):
+                r, scope = t15k_plain(case, "install", *args, check=False, **more)
+                assert r.returncode != 0 and said in r.stderr and not (scope / "quickpack.lock").exists(), (case, r.stderr)
+                assert (scope / "quickpack.yaml").read_text() == plain_yaml, case
+            names_server.shutdown()
+        for name in extra_tags:
+            state.releases.pop(name)
+            run_cmd(["git", "--git-dir", remote_dir, "tag", "-d", name])
         print("PASS T15k (#1550): a known publisher needs a signed release or a named commit; unknown publishers and existing locks work as before")
 
         # ── T15l (#1550): files that are already there serve a dependency only if it could fetch them itself ──

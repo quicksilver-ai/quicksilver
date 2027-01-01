@@ -1951,17 +1951,9 @@ fn encReplayBatch(
                     if (end_off > bytes_pool_len) return Error.InvalidShape;
                     c.bindSlot(b.slot, pool[b.bytes_pool_off..@intCast(end_off)], false);
                 },
-                2 => {
-                    const pt_slice = patches orelse return Error.InvalidShape;
-                    if (b.patch_id >= n_patches) return Error.InvalidShape;
-                    const pt = pt_slice[b.patch_id];
-                    if (pt.mtl_buf) |buf| {
-                        encSetBuffer(p, buf, pt.byte_offset + b.offset_or_len, b.slot);
-                    } else if (pt.inline_ptr) |ip| {
-                        c.bindSlot(b.slot, ip[0..pt.inline_len], false);
-                    } else {
-                        return Error.InvalidShape;
-                    }
+                2 => switch (try hal.resolveReplayPatch(b, patches, n_patches)) {
+                    .buffer => |buf| encSetBuffer(p, buf.raw, buf.offset, b.slot),
+                    .inline_bytes => |bytes| c.bindSlot(b.slot, bytes, false),
                 },
                 else => return Error.InvalidShape,
             }
@@ -3035,6 +3027,65 @@ test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barr
     try std.testing.expectEqual(addr0, std.mem.readInt(u64, mock.captured_ka[0][0..8], .little));
     try std.testing.expectEqual(addr1, std.mem.readInt(u64, mock.captured_ka[1][0..8], .little));
     try std.testing.expectEqualSlices(u8, &scalar_pool, mock.captured_ka[1][8..12]);
+}
+
+test "rdna4_hsa: MockHSA encReplayBatch applies every patch rule of the backend header" {
+    var mock: MockHsaState = .{ .kernarg_size = 16 };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+    const buf = try bufferAlloc(dev, 256, .unified_shared);
+    defer bufferRelease(buf.raw);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40patch-kernel", "k_patch", .fast);
+    defer kernelRelease(ck.raw);
+
+    const table = hal.replay_patch_cases;
+    const cmds = [_]hal.ReplayCmd{.{
+        .pso = ck.raw,
+        .binding_start = 0,
+        .binding_count = 1,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 64, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    }};
+    var failed: usize = 0;
+    for (table.cases) |case| {
+        const binds = [_]hal.ReplayBind{.{ .mtl_buf = null, .offset_or_len = case.offset, .bytes_pool_off = case.len, .patch_id = case.patch_id, .slot = 0, .kind = 2 }};
+        const patches = [_]hal.ReplayPatchTensor{case.patch(buf.raw)};
+        const cmd = try cmdBegin(stream, false);
+        const enc = try cmdBeginCompute(cmd);
+        const got = encReplayBatch(enc, &cmds, 1, &binds, 1, null, 0, &patches, 1, 0);
+        const ok = if (case.want) |want| ok: {
+            const packet: usize = @intCast(mock.write_index);
+            got catch {
+                cmdRelease(cmd);
+                break :ok false;
+            };
+            _ = try cmdCommitAndWait(cmd, 0);
+            var want_ka: [16]u8 = @splat(0);
+            if (case.buffer_offset != null) {
+                std.mem.writeInt(u64, want_ka[0..8], @intFromPtr(buf.host_ptr.?) + want, .little);
+            } else {
+                want_ka[0..table.VALUE_BYTES].* = table.source[want..][0..table.VALUE_BYTES].*;
+            }
+            break :ok std.mem.eql(u8, &want_ka, mock.captured_ka[packet][0..want_ka.len]);
+        } else ok: {
+            defer cmdRelease(cmd);
+            break :ok got == Error.InvalidShape and as(Command, cmd).launches.items.len == 0;
+        };
+        if (!ok) {
+            std.debug.print("case: {s}\n", .{case.name});
+            failed += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
 test "rdna4_hsa: B1 ring backpressure handles 6 launches on a 4-slot ring without overwrite" {

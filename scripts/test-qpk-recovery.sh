@@ -15,6 +15,7 @@ qs_run_python_block python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
 import hashlib
 import os
 import json
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -496,8 +497,17 @@ def property_single_process(root):
                     f"{case_id}: install repair failed")
         if expect_prev_gen:
             run(rollback)
-            require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
-                    f"{case_id}: rollback lock/store mismatch")
+            store_lock = Path(".quickpack/.qpk-lock").read_bytes()
+            if lock.read_bytes() != store_lock:
+                # The older lock does not fit quickpack.yaml, so it confirms nothing (#2077). Only `resolution` differs,
+                # and a full install completes the lock.
+                unsealed = re.sub(rb"(?m)^    resolution: .*$", b"    resolution: null", store_lock)
+                require(unsealed != store_lock and lock.read_bytes() == unsealed,
+                        f"{case_id}: rollback lock/store mismatch")
+                run(install)
+                require(b"resolution: null" not in lock.read_bytes()
+                        and lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
+                        f"{case_id}: install did not complete the lock after the rollback")
             require(not pending.exists() and not journal_meta.exists(),
                     f"{case_id}: rollback left journal behind")
 

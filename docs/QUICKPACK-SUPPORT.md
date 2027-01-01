@@ -23,15 +23,15 @@ This page tells you which platforms the Quickpack release supports and how to ch
 
 ## Support matrix
 
-This page covers qpk 0.7.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice 0.1.1 (`packages/quickdevice/quickpack.yaml`). The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
+This page covers qpk 0.7.2 and Quickdevice 0.1.3, the versions of the release `qpk-v0.7.2`. The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
 
-[Release run 52768321501](https://github.com/quicksilver-ai/quicksilver/actions/runs/52768321501) prepared the release [qpk-v0.7.0](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.0) at commit `eff0c6db606f41be3a8571762e14dd2681e3d314`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
+[Release run 53072827292](https://github.com/quicksilver-ai/quicksilver/actions/runs/53072827292) prepared the release [qpk-v0.7.2](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.2) at commit `8913cc664b56e7c95dda0d6e60ad4f5ed5487f21`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
 
 | Target | Acceptance artifact ID | Release archive SHA-256 |
 | --- | --- | --- |
-| darwin-arm64 | 18252533580 | `57a546071dd222ddfb472d8d26d39cca8e0db0967bddac69c0140e7d594d144a` |
-| linux-x86_64 | 18252441065 | `e9d1558915006b471adaa57b927fa400e76ffa0aed75a805da6ac46501240bfc` |
-| linux-arm64 | 18251593084 | `b08d447f9d1bee1b7dcb3be48331b4742c757dfafb70fb4292a3a98655e934ff` |
+| darwin-arm64 | 18376592402 | `f3829cefe297babd6fb953791a54acc340c645bedd7acf31bf7a40d6594386c0` |
+| linux-x86_64 | 18375463194 | `ffe310aa9a426740d7edcf304889ee76a0bcf453605b95d11937eee1d2682b07` |
+| linux-arm64 | 18376472865 | `eabfeda91cdcd6e8def36742348333bb0a665ae8c825821567566363a084b4d7` |
 
 The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), prepares the releases of two packages: `qpk`, with the tag `qpk-v<version>`, and `qsrv`, with the tag `qsrv-v<version>`. It has no signing key and publishes nothing. A maintainer signs and publishes the prepared files on their own computer. These rules apply:
 

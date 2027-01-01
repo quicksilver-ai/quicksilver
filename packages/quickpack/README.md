@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.0, with quickdevice 0.1.1. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.2, with quickdevice 0.1.3. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -94,13 +94,13 @@ The line about the device names your own computer. Later outputs on this page le
 | --- | --- |
 | `backend:metal`, `backend:cuda` | A Quicksilver [GPU backend](../backends/README.md). |
 | `hf://org/model` | The weights of a model from Hugging Face. |
-| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. |
+| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. From a publisher that must sign, it takes the newest release. |
 | `owner/repo` or `github:owner/repo` | A package from GitHub. |
 | `git:https://host/repo.git` | A package from another Git server. |
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need a `qpk` newer than 0.7.0.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer. A plain name of a publisher that must sign, such as `qwen4`, needs qpk 0.7.2 or newer.
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
@@ -326,13 +326,13 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ### Go back
 
-`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself, for example from Git. Otherwise `qpk verify`, `qpk run` and `qpk install --frozen` stop with `ResolutionDrift`, and a plain `qpk install` can undo the rollback.
+`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
 
 ### Shared store
 
 `qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
 
-`qpk` reuses a build until the source or the build command of the package changes. A `qpk` newer than 0.7.0 also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
+`qpk` reuses a build until the source or the build command of the package changes. From 0.7.1 on, `qpk` also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
 
 `qpk install --offline` uses only `.quickpack/` and this store. It does not build, and stops with `StoreMiss` if something is missing.
 
@@ -345,6 +345,7 @@ When a command fails, the last line is `error: <Name>`. The lines above it say w
 | `BuildApprovalRequired` | Read the build command, then run `qpk approve <name>`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
 | `HashMismatch` | A file is not the expected one. The message names it. For an installed package, run `qpk clean`, then `qpk install --frozen`. For a patch file, restore that file. For a download, correct its SHA-256. |
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
+| `IncompleteResolution` | The lock is not complete, or has entries that `qpk` cannot confirm. Run `qpk install`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
 | `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |

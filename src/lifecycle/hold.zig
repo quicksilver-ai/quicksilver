@@ -1107,6 +1107,19 @@ pub const HoldContext = struct {
         }
     }
 
+    /// `waitGpuHoldsZero` for a caller that waits for timeline command buffers by epoch: it ends when
+    /// no foreign command buffer holds `hold`, also while timeline ones keep it in use.
+    /// `foreign_holds` does not tell open from committed, so while a foreign command buffer stays
+    /// open this ends only when no GPU hold of any kind is left.
+    pub fn waitForeignGpuHoldsZero(self: *HoldContext, hold: *const Hold) Error!void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        while (hold.foreignCount() > 0 and hold.gpuCount() > 0) {
+            if (self.faulted.load(.acquire)) return Error.CommandBufferExecutionFailed;
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+    }
+
     /// Blocks until at least one drop advances `drop_epoch` past `seen_epoch`, OR no handlers
     /// remain in flight / context is faulted (used by `MemPool` backpressure).
     pub fn waitForDropAfter(self: *HoldContext, seen_epoch: u64) bool {
