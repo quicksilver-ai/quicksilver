@@ -23,7 +23,7 @@ pub const Entry = struct {
 
 /// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
 /// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
-const QUICKSERVE_RANGE = "^0.1.4";
+const QUICKSERVE_RANGE = "^0.1.5";
 
 pub const TABLE = [_]Entry{
     .{
