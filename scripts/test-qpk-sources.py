@@ -1162,6 +1162,28 @@ sys.exit(rc)
                     self.call(command, name, reject=True)
         self.assertEqual(asked, [])
 
+    def test_a_long_name_in_two_versions(self):
+        """A second version adds 30 bytes to the name, and a name has at most 128 (#2090)."""
+        base = self.manifest.read_text()
+        for length in (98, 99):
+            with self.subTest(length=length):
+                name = "n" * length
+                for parent, child in ((f"p{length}", f"one{length}"), (f"q{length}", f"two{length}")):
+                    self.package(child, self.declared("  kind: lib\n", name))
+                    self.package(parent, self.declared("  kind: lib\n", parent, f"libs:\n  {name}:\n    source: path\n    path: ../{child}\n"))
+                (self.project/"quickpack.lock").unlink(missing_ok=True)
+                entries = f"libs:\n  p{length}:\n    source: path\n    path: ../p{length}\n"
+                self.manifest.write_text(base+entries)
+                self.call("lock")
+                self.manifest.write_text(base+entries+f"  q{length}:\n    source: path\n    path: ../q{length}\n")
+                r = self.call("lock", reject=length > 98)
+                if length > 98:
+                    self.assertIn(f"qpk: 'libs/{name}' is needed in two versions, by 'p{length}' and by 'q{length}'. "
+                                  f"A name that needs a second version may have at most 98 bytes, and this one has {length}.", r.stderr)
+                    self.assertTrue(r.stderr.endswith("\nerror: DependencyVersionConflict\n"), r.stderr)
+                else:
+                    self.assertIn(f"{name}__qpk_", (self.project/"quickpack.lock").read_text())
+
     def test_a_dependency_of_a_user_package_keeps_its_name(self):
         asked = self.parent_and_child()
         home = self.root/"qpk-home/global"

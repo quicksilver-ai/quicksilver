@@ -3612,6 +3612,9 @@ pub fn slotKeyDigest(base_identity: []const u8, commit: ?[]const u8) [32]u8 {
     return out;
 }
 
+/// The longest dependency name that can get a suffixed slot name within `MAX_SAFE_NAME_LEN`.
+pub const MAX_SUFFIXED_BASE_NAME_LEN: usize = MAX_SAFE_NAME_LEN - SLOT_MARKER.len - 24;
+
 /// Formats the deterministic suffixed slot name `<dep_name>__qpk_<24-hex>`.
 pub fn formatSuffixedSlotName(buf: *[128]u8, dep_name: []const u8, slot_key: [32]u8) ![]const u8 {
     const hex = std.fmt.bytesToHex(slot_key[0..12], .lower);

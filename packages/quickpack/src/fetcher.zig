@@ -7654,6 +7654,14 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(new_requester), new_want });
     }
 
+    fn refuseLongSlotName(dep: *const manifest.DepSpec, holder: []const u8, requester: []const u8) FetchError {
+        std.debug.print(
+            "qpk: '{s}/{s}' is needed in two versions, by '{s}' and by '{s}'. A name that needs a second version may have at most {d} bytes, and this one has {d}. Use a shorter name, or let both ask for the same version\n",
+            .{ dep.kind.sectionPrefix(), dep.name, manifest.displayFrom(holder), manifest.displayFrom(requester), manifest.MAX_SUFFIXED_BASE_NAME_LEN, dep.name.len },
+        );
+        return FetchError.DependencyVersionConflict;
+    }
+
     fn snapshotHasOptionalDep(self: *const GraphResolver, dep: *const manifest.DepSpec, requester_from: []const u8) bool {
         if (self.snapshot.isLegacy()) return false;
         for (self.snapshot.entries.items) |*e| {
@@ -7806,6 +7814,10 @@ const GraphResolver = struct {
                 return FetchError.DependencyVersionConflict;
             }
             if (isMultiSlotKind(dep.kind)) {
+                if (dep.name.len > manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
+                    const holder = if (occupant.requirements.items.len > 0) occupant.requirements.items[0].requester else occupant.name;
+                    return refuseLongSlotName(dep, holder, requester);
+                }
                 const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                 if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
             }
@@ -7836,11 +7848,15 @@ const GraphResolver = struct {
                 if (snap_holder.slotKey()) |holder_key| {
                     if (!std.mem.eql(u8, &holder_key, &slot_key)) {
                         // Yield plain name to the lock's existing holder so partial and full runs agree (M17).
+                        if (dep.name.len > manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
+                            const holder = if (snap_holder.edges.items.len > 0) snap_holder.edges.items[0].from else snap_holder.name;
+                            return refuseLongSlotName(dep, holder, requester);
+                        }
                         const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                         if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
                     }
                 }
-            } else {
+            } else if (dep.name.len <= manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
                 // If snapshot holds THIS exact slot_key under its suffixed name (e.g. after `qpk remove`
                 // dropped the plain-name sibling), keep its suffixed name for stability.
                 const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
