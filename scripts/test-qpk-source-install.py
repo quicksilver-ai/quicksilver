@@ -195,6 +195,7 @@ def main():
         check_lock(first.project / "quickpack.lock")
         if first.install():
             first.check("qpk verify")
+            first.check("qpk scan")
             first.program_runs()
             second, ok = new_user("second")
             for name in ("quickpack.yaml", "quickpack.lock"):
