@@ -95,7 +95,7 @@ qpk install -g qwen4
 qsrv qwen4
 ```
 
-This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.1.2 or newer. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer.
+This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer.
 
 The engine names its weight packs, from the largest to the smallest. If none of them is installed, `qsrv` offers the first one that fits the memory of your computer, with its size. If you answer `y`, it runs `qpk install -g --weight <pack>` and then starts. Without a terminal, it prints that command and stops. If no pack fits, it stops and says how much memory the smallest pack needs. The next start finds the pack and asks nothing. To use another pack, pass `--model <pack>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4#get-a-model-pack) describes the packs.
 
