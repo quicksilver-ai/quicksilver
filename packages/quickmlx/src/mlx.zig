@@ -12069,15 +12069,16 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
                 while (off < dst.len) : (off += 8) std.mem.reverse(u8, dst[off..][0..8]);
             }
         }
+        // `arr` is `box` itself, so the errdefer above frees it on every failure.
         const arr = arrFromLogical(box);
         if (!hdr.fortran_order) return arr;
-        defer _ = mlx_array_free(arr);
         var out = mlx_array_new();
         if (mlx_transpose(&out, arr, s) != 0) {
             _ = mlx_array_free(out);
             tagFrameCause(error.TransposeFailed);
             return error.TransposeFailed;
         }
+        _ = mlx_array_free(arr);
         return out;
     }
     if (hdr.dtype == .complex64) {
@@ -12109,15 +12110,16 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
                 while (off < dst.len) : (off += 8) std.mem.reverse(u8, dst[off..][0..8]);
             }
         }
+        // `arr` is `box` itself, so the errdefer above frees it on every failure.
         const arr = arrFromLogical(box);
         if (!hdr.fortran_order) return arr;
-        defer _ = mlx_array_free(arr);
         var out = mlx_array_new();
         if (mlx_transpose(&out, arr, s) != 0) {
             _ = mlx_array_free(out);
             tagFrameCause(error.TransposeFailed);
             return error.TransposeFailed;
         }
+        _ = mlx_array_free(arr);
         return out;
     }
     const dt = toQsDType(hdr.dtype) catch return error.UnsupportedDType;
@@ -19980,7 +19982,8 @@ fn runWhereComplex64(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx
 
     if (isCpuStream(s)) {
         const out = allocHostComplex64Box(shape) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         const total = out.meta().elemCount();
         if (total > 0) {
             ensureHostReadable(cb) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
@@ -20001,6 +20004,7 @@ fn runWhereComplex64(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx
                 dv.set(linalg.C64, i, @as(*const linalg.C64, @ptrCast(@alignCast(chosen))).*);
             }
         }
+        out_ok = true;
         assignLogicalResult(res, out);
         return 0;
     }
@@ -20024,7 +20028,8 @@ fn runWhereComplex64(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx
         allocGpuComplex64BoxWithLayout(xl_g, true) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y })
     else
         allocGpuComplex64Box(shape, true) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
-    errdefer out_l.release();
+    var out_ok = false;
+    defer if (!out_ok) out_l.release();
     const out_b = out_l.asGpuComplexOrDevice() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
 
     const Runner = struct {
@@ -20039,6 +20044,7 @@ fn runWhereComplex64(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx
         y_arr.gpuTensorAllowComplex64() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y }),
         out_b.gpuTensorAllowComplex64() catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y }),
     }) catch |e| return failStockKernel(d.name.sliceZ(), e);
+    out_ok = true;
     assignLogicalResult(res, out_l);
     return 0;
 }
@@ -20324,7 +20330,8 @@ fn runStockReduceComplex64Axes(
         }
         if (is_bool_out) {
             const out = allocOutputBox(final_shape, .bool_) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-            errdefer out.release();
+            var out_ok = false;
+            defer if (!out_ok) out.release();
             const dp: [*]bool = @ptrCast(@alignCast(out.hostPtrAfterEnsure() orelse return failErr("[" ++ op_name ++ "] host output allocation failed")));
             const init_b: bool = (op == .and_);
             for (0..out_size) |oi| dp[oi] = init_b;
@@ -20347,11 +20354,13 @@ fn runStockReduceComplex64Axes(
                     }
                 }
             }
+            out_ok = true;
             assignResult(res, out);
             return 0;
         }
         const out = allocHostComplex64Box(final_shape) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         const dp: [*]linalg.C64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure() orelse return failErr("[" ++ op_name ++ "] host output allocation failed")));
         const init_v: linalg.C64 = switch (op) {
             .sum => .{ .re = 0.0, .im = 0.0 },
@@ -20381,6 +20390,7 @@ fn runStockReduceComplex64Axes(
                 };
             }
         }
+        out_ok = true;
         assignLogicalResult(res, out);
         return 0;
     }
@@ -20412,17 +20422,21 @@ fn runStockReduceComplex64Axes(
         };
         if (is_bool_out) {
             const out_b = allocOutputBox(final_shape, .bool_) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-            errdefer out_b.release();
+            var out_ok = false;
+            defer if (!out_ok) out_b.release();
             const ot = out_b.gpuTensor() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
             encodeComplexOp(&.{}, &.{out_b}, InitRunner.run, .{ ot, full_out_shape, full_out_strides, nd, out_size }) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
+            out_ok = true;
             assignResult(res, out_b);
             return 0;
         }
         const out = allocGpuComplex64Box(final_shape, true) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         const ob = out.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
         const ot = ob.gpuTensorAllowComplex64() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
         encodeComplexOp(&.{}, &.{ob}, InitRunner.run, .{ ot, full_out_shape, full_out_strides, nd, out_size }) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
+        out_ok = true;
         assignLogicalResult(res, out);
         return 0;
     }
@@ -20495,7 +20509,8 @@ fn runStockReduceComplex64Axes(
 
     if (is_bool_out) {
         const out_b = allocOutputBox(final_shape, .bool_) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-        errdefer out_b.release();
+        var out_ok = false;
+        defer if (!out_ok) out_b.release();
         const out_t = out_b.gpuTensor() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
         if (dec.scratch_elems > 0) {
             const sc_len = std.math.cast(i32, dec.scratch_elems) orelse return failErr("scratch exceeds i32");
@@ -20511,12 +20526,14 @@ fn runStockReduceComplex64Axes(
                 dec, in_t, out_t, null, in_meta.size, full_out_shape, full_out_strides, nd, out_size,
             }) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
         }
+        out_ok = true;
         assignResult(res, out_b);
         return 0;
     }
 
     const out = allocGpuComplex64Box(final_shape, true) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     const out_b = out.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
     const out_t = out_b.gpuTensorAllowComplex64() catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
 
@@ -20536,6 +20553,7 @@ fn runStockReduceComplex64Axes(
         }) catch |err_val| return failOpErr("runStockReduceComplex64Axes", err_val, &.{a});
     }
 
+    out_ok = true;
     assignLogicalResult(res, out);
     return 0;
 }
@@ -21978,7 +21996,8 @@ fn runScanComplex64(
     if (isCpuStream(s)) {
         src.ensureHostReadable() catch |e| return failOpErr(op_name, e, &.{a});
         const out = allocHostComplex64Box(sm.shapeSlice()) catch |e| return failOpErr(op_name, e, &.{a});
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         const sv = hostViewOf(src) catch |e| return failOpErr(op_name, e, &.{a});
         const dv = hostViewOf(out) catch |e| return failOpErr(op_name, e, &.{a});
         const ax_len: usize = @intCast(sm.shape[ax]);
@@ -22008,6 +22027,7 @@ fn runScanComplex64(
                 if (inclusive) dl.set(linalg.C64, idx, acc);
             }
         }
+        out_ok = true;
         assignLogicalResult(res, out);
         return 0;
     }
@@ -22023,22 +22043,26 @@ fn runScanComplex64(
     if (xm.flags.contiguous and xm.strides[ax] != 0) {
         const dec = stock_scan.decideComplex64Scan(op, xm.shapeSlice(), xm.stridesSlice(), xm.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
         const out_l = allocGpuComplex64BoxWithLayout(x_gpu.layout(), true) catch |e| return failOpErr(op_name, e, &.{a});
-        errdefer out_l.release();
+        var out_ok = false;
+        defer if (!out_ok) out_l.release();
         const in_b = x_gpu.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{a});
         const out_b = out_l.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{a});
         const in_t = in_b.gpuTensorAllowComplex64() catch |e| return failOpErr(op_name, e, &.{a});
         const out_t = out_b.gpuTensorAllowComplex64() catch |e| return failOpErr(op_name, e, &.{a});
         encodeComplexOp(&.{in_b}, &.{out_b}, Runner.run, .{ in_t, out_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
+        out_ok = true;
         assignLogicalResult(res, out_l);
         return 0;
     }
     const out_l = stock_fft.copyComplex64ContiguousGpu(x_gpu) catch |e| return failOpErr(op_name, e, &.{a});
-    errdefer out_l.release();
+    var out_ok = false;
+    defer if (!out_ok) out_l.release();
     const om = out_l.meta();
     const dec = stock_scan.decideComplex64Scan(op, om.shapeSlice(), om.stridesSlice(), om.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
     const out_b = out_l.asGpuComplexOrDevice() catch |e| return failOpErr(op_name, e, &.{a});
     const out_t = out_b.gpuTensorAllowComplex64() catch |e| return failOpErr(op_name, e, &.{a});
     encodeComplexOp(&.{out_b}, &.{out_b}, Runner.run, .{ out_t, out_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
+    out_ok = true;
     assignLogicalResult(res, out_l);
     return 0;
 }
@@ -22079,7 +22103,8 @@ fn runScanHostF64(
     in_box.ensureHostReadable() catch |e| return failOpErr(op_key, e, &.{a});
 
     const out = allocHostF64Box(in_box.meta().shapeSlice()) catch |e| return failOpErr(op_key, e, &.{a});
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     const sv = hostViewOf(in_box) catch |e| return failOpErr(op_key, e, &.{a});
     const dv = hostViewOf(out) catch |e| return failOpErr(op_key, e, &.{a});
     const sp = sv.contiguous(f64) orelse return failOp(op_key, "unreadable buffer", &.{a});
@@ -22180,6 +22205,7 @@ fn runScanHostF64(
             }
         }
     }
+    out_ok = true;
     assignLogicalResult(res, out);
     return 0;
 }
@@ -22250,7 +22276,8 @@ fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_
         return 0;
     }
     const out = copyBoxGeneralToDType(x, out_dt) catch |e| return failOpErr(op_name, e, &.{a});
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     const m = out.meta();
     const dec = stock_scan.decideScan(op, out_dt, out_dt, m.shapeSlice(), m.stridesSlice(), out.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
     const RunnerInplace = struct {
@@ -22260,6 +22287,7 @@ fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_
     };
     const out_t = out.gpuTensor() catch |e| return failOpErr(op_name, e, &.{a});
     encodeOp(&.{out}, &.{out}, RunnerInplace.run, .{ out_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
+    out_ok = true;
     assignResult(res, out);
     return 0;
 }
@@ -22685,9 +22713,11 @@ fn runGatherComplex64(
             };
         }
         const out_box = allocHostComplex64Box(out_dims[0..out_nd]) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
-        errdefer out_box.release();
+        var out_ok = false;
+        defer if (!out_ok) out_box.release();
         const dst_v = hostViewOf(out_box) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
         linalg.evalGatherComplex64Cpu(src_v, cpu_idxs[0..n_idx], axes_i32[0..n_idx], slice_i32[0..nd], dst_v, b_size, slice_total);
+        out_ok = true;
         assignLogicalResult(res, out_box);
         return 0;
     }
@@ -22695,7 +22725,8 @@ fn runGatherComplex64(
     const src_gpu = ensureGpuComplex64Box(src) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
     defer src_gpu.release();
     const out_box = allocGpuComplex64Box(out_dims[0..out_nd], false) catch |err_val| return failOpErr("mlx_gather", err_val, &.{a});
-    errdefer out_box.release();
+    var out_ok = false;
+    defer if (!out_ok) out_box.release();
 
     var in_boxes: [1 + ext.types.MAX_DIMS]*ArrayBox = undefined;
     var in_tensors: [1 + ext.types.MAX_DIMS]ext.Tensor = undefined;
@@ -22747,6 +22778,7 @@ fn runGatherComplex64(
     ) catch |e| {
         return failOpErr("mlx_gather", e, &.{a});
     };
+    out_ok = true;
     assignLogicalResult(res, out_box);
     return 0;
 }
@@ -23209,9 +23241,11 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
             .dtype = fromQsDType(im.dtype),
         };
         const out_box = allocHostComplex64Box(im.shapeSlice()) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
-        errdefer out_box.release();
+        var out_ok = false;
+        defer if (!out_ok) out_box.release();
         const dst_v = hostViewOf(out_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
         linalg.evalGatherAxisComplex64Cpu(src_v, iv, ax, dst_v, im.elemCount());
+        out_ok = true;
         assignLogicalResult(res, out_box);
         return 0;
     }
@@ -23219,7 +23253,8 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
     const src_gpu = ensureGpuComplex64Box(src_box) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
     defer src_gpu.release();
     const out_box = allocGpuComplex64Box(idx_box.meta().shapeSlice(), false) catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices });
-    errdefer out_box.release();
+    var out_ok = false;
+    defer if (!out_ok) out_box.release();
     const src_meta = buildStockIndexingMetaLogical(src_gpu.meta(), .uint64);
     const idx_meta = buildStockIndexingMeta(idx_box.meta());
     const plan = stock_indexing.decideGatherAxis(src_meta, idx_meta, ax) catch |e| return failOpErr("mlx_take_along_axis", e, &.{ a, indices });
@@ -23245,6 +23280,7 @@ fn runTakeAlongAxisComplex64(res: *mlx_array, a: mlx_array, indices: mlx_array, 
         Runner.run,
         .{ (src_gpu_b.gpuTensorAllowComplex64() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices })), (idx_box.gpuTensor() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices })), (out_gpu_b.gpuTensorAllowComplex64() catch |err_val| return failOpErr("mlx_take_along_axis", err_val, &.{ a, indices })), src_meta, idx_meta, plan },
     ) catch |e| return failOpErr("mlx_take_along_axis", e, &.{ a, indices });
+    out_ok = true;
     assignLogicalResult(res, out_box);
     return 0;
 }
@@ -24766,7 +24802,8 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
 
         if (argsort) {
             const out_b = allocOutputBox(sm.shapeSlice(), .uint32) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-            errdefer out_b.release();
+            var out_ok = false;
+            defer if (!out_ok) out_b.release();
             const dv = hostViewOf(out_b.toLogical()) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
             for (0..n_lines) |oi| {
                 const sl = sv.lineAt(ax, oi);
@@ -24775,11 +24812,13 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
                 std.sort.insertion(Pair, buf, {}, pairLess);
                 for (0..ax_len) |i| dl.set(u32, i, buf[i].idx);
             }
+            out_ok = true;
             assignResult(res, out_b);
             return 0;
         }
         const out_l = allocHostComplex64Box(sm.shapeSlice()) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-        errdefer out_l.release();
+        var out_ok = false;
+        defer if (!out_ok) out_l.release();
         const dv = hostViewOf(out_l) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         for (0..n_lines) |oi| {
             const sl = sv.lineAt(ax, oi);
@@ -24788,6 +24827,7 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
             std.sort.insertion(Pair, buf, {}, pairLess);
             for (0..ax_len) |i| dl.set(linalg.C64, i, buf[i].val);
         }
+        out_ok = true;
         assignLogicalResult(res, out_l);
         return 0;
     }
@@ -24828,17 +24868,21 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
         };
         if (argsort) {
             const out_b = allocOutputBox(gm.shapeSlice(), .uint32) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-            errdefer out_b.release();
+            var out_ok = false;
+            defer if (!out_ok) out_b.release();
             const ot = out_b.gpuTensor() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
             encodeComplexOp(&.{in_b}, &.{out_b}, RunnerSingle.run, .{ in_t, ot, plan }) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
+            out_ok = true;
             assignResult(res, out_b);
             return 0;
         }
         const out_l = allocGpuComplex64Box(gm.shapeSlice(), true) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-        errdefer out_l.release();
+        var out_ok = false;
+        defer if (!out_ok) out_l.release();
         const out_b = out_l.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         const ot = out_b.gpuTensorAllowComplex64() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
         encodeComplexOp(&.{in_b}, &.{out_b}, RunnerSingle.run, .{ in_t, ot, plan }) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
+        out_ok = true;
         assignLogicalResult(res, out_l);
         return 0;
     }
@@ -24854,16 +24898,18 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
     const i0_dims: []const i32 = if (ax == nd - 1 and win_idx == 2) gm.shapeSlice() else &mb_dims;
     const i1_dims: []const i32 = if (ax == nd - 1 and win_idx == 3) gm.shapeSlice() else &mb_dims;
 
+    // After a successful encode, the code below frees each box or hands it to a result.
+    var encoded = false;
     const v0_l = allocGpuComplex64Box(v0_dims, true) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-    errdefer v0_l.release();
+    defer if (!encoded) v0_l.release();
     const v1_l = allocGpuComplex64Box(v1_dims, true) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-    errdefer v1_l.release();
+    defer if (!encoded) v1_l.release();
     const i0_b = allocOutputBox(i0_dims, .uint32) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-    errdefer i0_b.release();
+    defer if (!encoded) i0_b.release();
     const i1_b = allocOutputBox(i1_dims, .uint32) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-    errdefer i1_b.release();
+    defer if (!encoded) i1_b.release();
     const p_b = allocOutputBox(&part_dims, .uint32) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
-    errdefer p_b.release();
+    defer if (!encoded) p_b.release();
 
     const v0_b = v0_l.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
     const v1_b = v1_l.asGpuComplexOrDevice() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
@@ -24881,6 +24927,7 @@ fn runStockSortAxisComplex64(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt
         p_b.gpuTensor() catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a}),
         plan,
     }) catch |err_val| return failOpErr("runStockSortAxis", err_val, &.{a});
+    encoded = true;
 
     p_b.release();
     var win_arr = mlx_array_new();
@@ -36372,8 +36419,10 @@ fn qqProduct(
     var scales_w: *ArrayBox = undefined;
     if (w_quantized) {
         w_q = ensureContiguousBox(w) catch |err_val| return failOpErr(tag, err_val, &.{ a, b });
-        errdefer w_q.release();
-        scales_w = ensureContiguousBox(sc.?) catch |err_val| return failOpErr(tag, err_val, &.{ a, b });
+        scales_w = ensureContiguousBox(sc.?) catch |err_val| {
+            w_q.release();
+            return failOpErr(tag, err_val, &.{ a, b });
+        };
     } else {
         const pair = qqQuantizeWeights(w, gw_c, qmode, weight_rows, k) catch |err_val| return failOpErr(tag, err_val, &.{ a, b });
         w_q = pair[0];

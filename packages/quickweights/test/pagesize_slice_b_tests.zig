@@ -351,9 +351,10 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     var kv_lease = try led.lease(32768, .device);
     errdefer kv_lease.release();
     var kv_k = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
-    errdefer kv_k.deinit();
+    var kv_closed = false;
+    defer if (!kv_closed) kv_k.deinit();
     var kv_v = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
-    errdefer kv_v.deinit();
+    defer if (!kv_closed) kv_v.deinit();
     kv_lease.release();
     try std.testing.expectEqual(@as(u64, shard_admitted * 2 + 32768), led.snapshot().reserved);
 
@@ -365,6 +366,7 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     // Deinit everything -> ledger reserved returns to exact 0.
     kv_v.deinit();
     kv_k.deinit();
+    kv_closed = true;
     draft.deinit();
     target.deinit();
     try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);

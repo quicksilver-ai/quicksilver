@@ -909,15 +909,14 @@ pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize
     const out_elems = out_layout.elemCount();
     if (mlx.isCpuStream(s)) {
         const out = mlx.allocHostComplex64BoxPub(out_dims[0..nd]) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
-        errdefer out.release();
+        var out_ok = false;
+        defer if (!out_ok) out.release();
         if (out_elems == 0) {
+            out_ok = true;
             mlx.assignLogicalResultPub(res, out);
             return 0;
         }
-        const out_view = mlx.hostViewOf(out) catch |err_val| {
-            out.release();
-            return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
-        };
+        const out_view = mlx.hostViewOf(out) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
         var origin: [MAX_DIMS]i64 = @splat(0);
         var ax_off: i64 = 0;
         for (items) |a| {
@@ -932,20 +931,20 @@ pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize
             if (in_elems > 0) {
                 ib.ensureHostReadable() catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
                 origin[ax] = ax_off;
-                mlx.copyIntoWindow(out_view, origin[0..nd], ib) catch |err_val| {
-                    out.release();
-                    return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
-                };
+                mlx.copyIntoWindow(out_view, origin[0..nd], ib) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{a});
             }
             ax_off += ib.meta().shape[ax];
         }
+        out_ok = true;
         mlx.assignLogicalResultPub(res, out);
         return 0;
     }
 
     const out = mlx.allocGpuComplex64Box(out_dims[0..nd], true) catch |err_val| return mlx.failOpErr("mlx_concatenate_axis", err_val, &.{});
-    errdefer out.release();
+    var out_ok = false;
+    defer if (!out_ok) out.release();
     if (out_elems == 0) {
+        out_ok = true;
         mlx.assignLogicalResultPub(res, out);
         return 0;
     }
@@ -967,6 +966,7 @@ pub fn concatenateComplex64(res: *mlx_array, items: []const mlx_array, ax: usize
         }
         ax_off += @intCast(ib.meta().shape[ax]);
     }
+    out_ok = true;
     mlx.assignLogicalResultPub(res, out);
     return 0;
 }
