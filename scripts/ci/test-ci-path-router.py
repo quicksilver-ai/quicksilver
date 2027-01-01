@@ -357,7 +357,12 @@ class CiPathRouterTests(unittest.TestCase):
                       {"EVENT_NAME": "merge_group"}, {"RUN_BUILDS": "true"}, {"ALREADY_TESTED": "false"}, {"ALREADY_TESTED": ""}):
             self.assertNotEqual(run_agg(linux_script, {**unchanged_lin, **other}), 0, other)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "ALREADY_TESTED": "true"}), 0)
-        # The fast gate must pass on a pull request and run nowhere else; quicktok runs everywhere but on a pull request into a batch.
+        # A draft runs no job, and nothing but a draft may leave out the fast gate.
+        draft = {**docs_lin, "LINUX_SET": "draft", "RES_FAST_GATE": "skipped", "RUN_E_CHECKS": ""}
+        self.assertEqual(run_agg(linux_script, draft), 0)
+        for other in ({"LINUX_SET": "quick"}, {"LINUX_SET": "complete"}, {"LINUX_SET": ""}, {"RES_FAST_GATE": "failure"}, {"RES_FAST_GATE": "cancelled"}, {"RUN_BUILDS": "true"}):
+            self.assertNotEqual(run_agg(linux_script, {**draft, **other}), 0, other)
+        # The fast gate must pass on any other pull request and run nowhere else; quicktok runs everywhere but on a pull request without the whole set.
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_FAST_GATE": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_FAST_GATE": bad}), 0)
@@ -388,13 +393,13 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_TSAN": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
 
-    def test_07b_only_a_pull_request_into_a_batch_may_have_less_than_the_whole_linux_set(self) -> None:
+    def test_07b_how_much_of_the_linux_set_a_pull_request_runs(self) -> None:
         jobs = ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1", "run_linux_projects", "run_linux_release")
         on = lambda p: {k for k in jobs if p["outputs"][k] == "true"}
         everything, long = ["build.zig"], {"run_linux_tsan", "run_linux_mg1", "run_linux_projects"}
 
-        def pr(base: str, draft: str = "false", labels: str = "[]") -> tuple[str, ...]:
-            return ("--base-ref", base, "--draft", draft, "--labels", labels)
+        def pr(base: str, draft: str = "false", labels: str = "[]", head: str = "fix/x") -> tuple[str, ...]:
+            return ("--base-ref", base, "--head-ref", head, "--draft", draft, "--labels", labels)
 
         quick = self._decide(everything, pr=pr("batch/7-open"))
         self.assertEqual((quick["linux_set"], on(quick), quick["run_builds"]), ("quick", {"run_linux_quickpack", "run_linux_fsopen"}, True))
@@ -418,11 +423,16 @@ class CiPathRouterTests(unittest.TestCase):
                 p = self._decide([path], pr=pr("batch/7-open", labels='["full-linux"]'))
                 self.assertEqual("run_linux_release" in on(p), want, p["linux_reason"])
                 self.assertNotIn("run_linux_release", on(self._decide([path], pr=pr("batch/7-open"))))
-        draft = self._decide(everything, pr=pr("batch/7-open", "true", '["full-linux"]'))
-        self.assertEqual((draft["linux_set"], on(draft), draft["run_builds"], draft["docs_only"]), ("draft", set(), False, False))
-        # Nothing makes it less elsewhere: into main (a merge batch too), without a base branch or a draft flag, or with a similar name.
+        # Into main it is the same while nobody has asked for the merge.
         small = ["packages/groups/elem/kernels/qs_mlx_compiled_extra.metal"]
-        for who in (pr("main"), pr("main", "true"), pr("main", labels='["full-linux"]'), pr(""), pr("batch/7-open", ""), pr("my-batch/x"), pr("batch"), ()):
+        for base in ("batch/7-open", "main"):
+            for paths, want in ((everything, on(quick)), (small, set())):
+                review = self._decide(paths, pr=pr(base, labels='["bug"]'))
+                self.assertEqual((review["linux_set"], on(review), review["run_builds"]), ("quick", want, True), (base, paths))
+            draft = self._decide(everything, pr=pr(base, "true", '["full-linux"]'))
+            self.assertEqual((draft["linux_set"], on(draft), draft["run_builds"], draft["docs_only"]), ("draft", set(), False, False), base)
+        # Everything runs: into main with the label, a merge batch in any state, without a branch or a draft flag, or with a similar name.
+        for who in (pr("main", labels='["full-linux"]'), pr("main", head="batch/7"), pr("main", "true", head="batch/7"), pr("main", head=""), pr("main", ""), pr("main2"), pr(""), pr("batch/7-open", ""), pr("my-batch/x"), pr("batch"), ()):
             with self.subTest(who=who):
                 p = self._decide(small, pr=who)
                 self.assertEqual((p["linux_set"], on(p), p["run_builds"]), ("complete", set(jobs), True))
@@ -436,6 +446,9 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertRegex(body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
         self.assertIn("needs: [ci-plan, fsopen-linux, mg1-selftests]", body)
         self.assertIn("'Full Linux set not run yet' || github.base_ref == 'main' && 'Full Linux set for main' || 'Full Linux set'", body)
+        # Branch protection of main requires `fsopen Linux tests`: a pull request in review must not have a check of that name, also not before its base changes to main.
+        self.assertIn("  fsopen-linux:\n    name: ${{ (needs.ci-plan.outputs.linux_set == 'quick' || needs.ci-plan.outputs.linux_set == 'draft')"
+                      " && 'Linux tests of a part of the set' || 'fsopen Linux tests' }}\n", CI_YML.read_text(encoding="utf-8"))
         script = "\n".join(ln[10:] for ln in body.split("        run: |\n", 1)[1].splitlines())
 
         def rc(**env: str) -> int:
@@ -454,7 +467,8 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertNotEqual(rc(**who, RUN_LINUX_MG1="", RES_MG1="skipped"), 0, who)
         for less in ("quick", "draft"):
             self.assertEqual(rc(LINUX_SET=less, RES_MG1="skipped"), 0)
-            self.assertNotEqual(rc(**{**main_pr, "LINUX_SET": less}), 0)
+            self.assertEqual(rc(BASE_REF="main", LINUX_SET=less, RES_MG1="skipped"), 0)
+            self.assertNotEqual(rc(BASE_REF="other", LINUX_SET=less), 0)
             self.assertNotEqual(rc(**{**push, "LINUX_SET": less}), 0)
         for unknown in ("", "other"):
             self.assertNotEqual(rc(LINUX_SET=unknown), 0)
@@ -505,6 +519,9 @@ class CiPathRouterTests(unittest.TestCase):
             r"(?m)^\s+CI_DOCS_ONLY:\s*\$\{\{\s*needs\.ci-plan\.outputs\.docs_only\s*\}\}\s*$",
             "pr-fast-gate must bind CI_DOCS_ONLY directly to needs.ci-plan.outputs.docs_only",
         )
+        self.assertIn("    if: github.event_name == 'pull_request' && needs.ci-plan.outputs.linux_set != 'draft'\n", fast_body)
+        self.assertIn('            --head-ref "$PR_HEAD_REF" \\\n', job_body("ci-plan"))
+        self.assertIn("          PR_HEAD_REF: ${{ github.head_ref }}\n", job_body("ci-plan"))
 
     def test_09_git_diff_and_grep_errors_fail_closed_with_rc_2(self) -> None:
         # Non-existent 40-hex SHAs must fail closed with rc=2 (never silently treat as empty diff).
@@ -813,7 +830,7 @@ class CiPathRouterTests(unittest.TestCase):
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.assertTrue({f"name: {n}" for n in mod.WHOLE_SET_JOBS - {"Full Linux set for main"}} <= {ln.strip() for ln in CI_YML.read_text(encoding="utf-8").splitlines()})
+        self.assertTrue({f"name: {n}" for n in mod.WHOLE_SET_JOBS - {"Full Linux set for main", "fsopen Linux tests"}} <= {ln.strip() for ln in CI_YML.read_text(encoding="utf-8").splitlines()})
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
