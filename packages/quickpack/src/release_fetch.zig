@@ -479,6 +479,12 @@ pub const ReleaseMetadata = struct {
         return null;
     }
 
+    /// Whether the release has a ready-built archive, for any kind of machine. Every machine gets the same answer.
+    pub fn hasReadyBuilt(self: *const ReleaseMetadata) bool {
+        for (self.assets.items) |*as| if (as.is_prebuilt) return true;
+        return false;
+    }
+
     /// Selects a unique ready-built archive matching `host` when `!from_source`,
     /// fails closed with `error.AmbiguousPrebuiltAsset` if >=2 prebuilt assets match,
     /// or selects `source_archive` with an explanatory one-line note when 0 match or
@@ -612,6 +618,8 @@ pub const SelectedReleaseArchive = struct {
     source_layout: ?SourceLayout = null,
     source_subdir: ?[]u8 = null,
     is_prebuilt: bool,
+    /// `ReleaseMetadata.hasReadyBuilt`: the lock entry of a release without one has the kind `source`.
+    release_has_ready_built: bool,
     signature_verified: bool = false,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
@@ -1928,6 +1936,7 @@ fn buildSelectedArchiveAlloc(
         .source_layout = meta.source_layout,
         .source_subdir = src_sub_d,
         .is_prebuilt = chosen.is_prebuilt,
+        .release_has_ready_built = meta.hasReadyBuilt(),
         .signature_verified = signature_verified,
         .os = os_d,
         .arch = arch_d,
@@ -2991,7 +3000,16 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     var meta = try parseReleaseMetadataJsonAlloc(a, sample_meta);
     defer meta.deinit(a);
     {
-        var c1 = (try meta.selectArchiveForHost(a, mac_host, false)).?;
+        // The ready-built archive is for a Mac, and the answer is the same everywhere.
+        try std.testing.expect(meta.hasReadyBuilt());
+        var source_only = meta;
+        source_only.assets = .empty;
+        try source_only.assets.append(a, meta.findSourceArchive().?.*);
+        defer source_only.assets.deinit(a);
+        try std.testing.expect(!source_only.hasReadyBuilt());
+    }
+    {
+        var c1= (try meta.selectArchiveForHost(a, mac_host, false)).?;
         defer c1.deinit(a);
         try std.testing.expectEqualStrings("demo-0.1.0-darwin-arm64.tar.gz", c1.asset.name);
         try std.testing.expectEqualStrings("ready-built for darwin-arm64", c1.selection_note);
