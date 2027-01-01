@@ -804,7 +804,10 @@ pub const GlobalStore = struct {
                 fetcher.FetchError.OutOfMemory => error.OutOfMemory,
                 else => error.StoreCorrupted,
             };
-            if (std.mem.eql(u8, &raw_digest, prepared_sha256)) return prepared_sha256.*;
+            if (std.mem.eql(u8, &raw_digest, prepared_sha256)) {
+                std.debug.print("qpk: note: '{s}' was not put into the shared store: it has a file or folder that its owner may not write, so an install with --offline cannot take it from there\n", .{package});
+                return prepared_sha256.*;
+            }
             std.debug.print("qpk: the files of '{s}' changed while they were written to the shared store\n", .{package});
             return error.StoreCorrupted;
         }

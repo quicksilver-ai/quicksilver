@@ -502,14 +502,37 @@ pub fn parseAllowedSigners(a: Allocator, text: []const u8) Error![]AllowedSigner
 pub fn serializeAllowedSignersAlloc(a: Allocator, entries: []const AllowedSignerEntry) Allocator.Error![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(a);
-    for (entries) |e| {
-        try buf.appendSlice(a, e.owner);
-        try buf.append(a, ' ');
-        try buf.appendSlice(a, e.key_type);
-        try buf.append(a, ' ');
-        try buf.appendSlice(a, e.key_blob);
+    for (entries) |e| try appendEntryLine(a, &buf, e);
+    return try buf.toOwnedSlice(a);
+}
+
+fn appendEntryLine(a: Allocator, buf: *std.ArrayListUnmanaged(u8), e: AllowedSignerEntry) Allocator.Error!void {
+    try buf.appendSlice(a, e.owner);
+    try buf.append(a, ' ');
+    try buf.appendSlice(a, e.key_type);
+    try buf.append(a, ' ');
+    try buf.appendSlice(a, e.key_blob);
+    try buf.append(a, '\n');
+}
+
+/// `raw` without the key lines whose entry (in the order of `parseAllowedSigners`) is marked in `removed`,
+/// and with `added` at the end. Comment and empty lines stay as they are.
+fn rewriteAllowedSignersAlloc(a: Allocator, raw: []const u8, removed: []const bool, added: ?AllowedSignerEntry) Allocator.Error![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(a);
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    var entry: usize = 0;
+    while (lines.next()) |raw_line| {
+        if (lines.index == null and raw_line.len == 0) break;
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len > 0 and line[0] != '#') {
+            entry += 1;
+            if (entry <= removed.len and removed[entry - 1]) continue;
+        }
+        try buf.appendSlice(a, raw_line);
         try buf.append(a, '\n');
     }
+    if (added) |e| try appendEntryLine(a, &buf, e);
     return try buf.toOwnedSlice(a);
 }
 
@@ -861,16 +884,11 @@ pub fn addTrustedPublisher(
         }
     }
 
-    var next: std.ArrayListUnmanaged(AllowedSignerEntry) = .empty;
-    defer next.deinit(a);
-    try next.ensureTotalCapacity(a, existing.len + 1);
-    for (existing) |e| next.appendAssumeCapacity(e);
-    next.appendAssumeCapacity(.{
+    const text = try rewriteAllowedSignersAlloc(a, raw orelse "", &.{}, .{
         .owner = owner,
         .key_type = info.key_type,
         .key_blob = info.key_blob,
     });
-    const text = try serializeAllowedSignersAlloc(a, next.items);
     defer a.free(text);
     try update.write(a, text);
 
@@ -938,32 +956,28 @@ pub fn removeTrustedPublisher(
     const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
 
-    var kept: std.ArrayListUnmanaged(AllowedSignerEntry) = .empty;
-    defer kept.deinit(a);
+    const drop = try a.alloc(bool, existing.len);
+    defer a.free(drop);
     var removed: usize = 0;
 
-    for (existing) |e| {
-        var should_remove = false;
+    for (existing, drop) |e, *should_remove| {
+        should_remove.* = false;
         if (std.mem.eql(u8, e.owner, owner)) {
             if (fingerprint_opt) |want_fp| {
                 const fp = try computeSshKeyFingerprintAlloc(a, e.key_type, e.key_blob);
                 defer a.free(fp);
-                if (std.mem.eql(u8, fp, want_fp)) should_remove = true;
+                if (std.mem.eql(u8, fp, want_fp)) should_remove.* = true;
             } else {
-                should_remove = true;
+                should_remove.* = true;
             }
         }
-        if (should_remove) {
-            removed += 1;
-        } else {
-            try kept.append(a, e);
-        }
+        if (should_remove.*) removed += 1;
     }
     if (fingerprint_opt != null and removed == 0) {
         return error.TrustedKeyNotFound;
     }
     if (removed > 0) {
-        const text = try serializeAllowedSignersAlloc(a, kept.items);
+        const text = try rewriteAllowedSignersAlloc(a, raw orelse "", drop, null);
         defer a.free(text);
         try update.write(a, text);
     }
@@ -1610,6 +1624,28 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     );
     try std.testing.expectEqual(@as(usize, 0), try removeTrustedPublisher(a, io, home_env, "AliceOrg", null, tool_env));
 
+    // `qpk trust add` and `qpk trust remove` keep the comment and empty lines of the file.
+    {
+        const keep_home = try std.fmt.allocPrint(a, "{s}/comment-home", .{tmp_abs});
+        defer a.free(keep_home);
+        const keep_he: home_env_mod.HomeEnv = .{ .home = keep_home };
+        const keep_cfg = try std.fmt.allocPrint(a, "{s}/.config/qpk", .{keep_home});
+        defer a.free(keep_cfg);
+        var kdir = try fsopen.ensureDirLeafNoFollow(a, keep_cfg);
+        defer kdir.close();
+        const before = try std.fmt.allocPrint(a, "# my keys\n\nalice {s}\n  # rotated in 2026\n", .{pub1.canonical_line});
+        defer a.free(before);
+        try fsopen.replaceFile(a, kdir.fd, ALLOWED_SIGNERS_FILE_NAME, before, .{ .source = .project, .max_bytes = 0 });
+        var added = try addTrustedPublisher(a, io, keep_he, "bob", pub2.canonical_line, tool_env);
+        added.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), try removeTrustedPublisher(a, io, keep_he, "alice", null, tool_env));
+        const after = (try user_file.readAlloc(a, keep_cfg, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES)).?;
+        defer a.free(after);
+        const want = try std.fmt.allocPrint(a, "# my keys\n\n  # rotated in 2026\nbob {s}\n", .{pub2.canonical_line});
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, after);
+    }
+
     // #1865 item 2: pure-Zig wire validation & fingerprint parity with `ssh-keygen -lf`,
     // plus one consistent refusal rule across every reader when allowed_signers has an
     // undecodable base64 blob.
@@ -1842,6 +1878,22 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
         }
     }.body, .{ io, home_env, k1_path, &pub1, sums_path, sums_body, sig_path, sig1_bytes, no_ssh_env });
     try std.testing.expect(runs_ssh >= 4);
+}
+
+test "error-path: rewriteAllowedSignersAlloc" {
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            const added: AllowedSignerEntry = .{ .owner = @constCast("carol"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast("CCCC") };
+            const raw = "# keys\nalice ssh-ed25519 AAAA\n\n  # old\nbob ssh-ed25519 BBBB";
+            const text = try rewriteAllowedSignersAlloc(a, raw, &.{ true, false }, added);
+            defer a.free(text);
+            try std.testing.expectEqualStrings("# keys\n\n  # old\nbob ssh-ed25519 BBBB\ncarol ssh-ed25519 CCCC\n", text);
+            const same = try rewriteAllowedSignersAlloc(a, raw ++ "\n", &.{}, null);
+            defer a.free(same);
+            try std.testing.expectEqualStrings(raw ++ "\n", same);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "parseOfficialKeys takes only one or two plain Ed25519 key lines" {
