@@ -1,6 +1,6 @@
 .{
     .name = .quickformats,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x1e02be31cdffdb8c,
     .minimum_zig_version = "0.17.1",
     .paths = .{
