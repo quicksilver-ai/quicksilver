@@ -6,6 +6,7 @@ const math_mode = @import("math_mode");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const buffer = @import("../buffer.zig");
+const encoder = @import("../encoder.zig");
 const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
@@ -650,6 +651,58 @@ pub const GpuEvent = struct {
         if (st == CUDA_ERROR_NOT_READY) return false;
         try check(st, "cuEventQuery", error.CommandBufferExecutionFailed);
         unreachable;
+    }
+};
+
+/// A captured graph that its owner launches many times without a command buffer. A launch ends in an event of the
+/// owner and never wakes the completion thread, so nothing but that event reports its end or a GPU error.
+/// Keeps its kernels, buffers and stream alive until `deinit`.
+pub const PinnedGraph = struct {
+    stream: *Stream,
+    graph: *CapturedGraph,
+    launched: bool = false,
+
+    /// Takes the graph that `ReplayGraph.replay` encoded into `enc`, as its only work. Call it before `enc.end()`.
+    /// The command buffer of `enc` may be committed or released afterwards.
+    pub fn init(enc: *const encoder.Encoder) Error!PinnedGraph {
+        try requireCuda(enc.vt, "PinnedGraph.init");
+        const c = as(Command, enc.raw orelse return error.UnsupportedOperation);
+        if (c.failure) |err| return err;
+        if (c.work.items.len != 1) return error.InvalidShape;
+        const graph = switch (c.work.items[0]) {
+            .graph => |g| g,
+            .launch => return error.InvalidShape,
+        };
+        retain(c.stream);
+        retain(graph);
+        return .{ .stream = c.stream, .graph = graph };
+    }
+
+    /// After an error `done` may still show an earlier launch, so do not wait for it.
+    pub fn launch(self: *PinnedGraph, done: *const GpuEvent) Error!void {
+        const s = self.stream;
+        if (done.dev != s.d) return error.InvalidShape;
+        try s.d.push();
+        defer s.d.pop();
+        const sub = s.submit();
+        defer sub.end();
+        self.launched = true;
+        try sub.launchGraph(self.graph.exec, error.CommandBufferCommitFailed);
+        try sub.record(done.raw, error.CommandBufferCommitFailed);
+    }
+
+    /// Waits for the stream after a launch. Without proof that the GPU is done, the graph is never freed.
+    pub fn deinit(self: *PinnedGraph) void {
+        if (!self.launched or self.streamIsDone()) release(self.graph);
+        release(self.stream);
+    }
+
+    fn streamIsDone(self: *const PinnedGraph) bool {
+        const s = self.stream;
+        s.d.push() catch return false;
+        defer s.d.pop();
+        s.sync() catch return false;
+        return true;
     }
 };
 
@@ -3700,8 +3753,9 @@ const StreamCall = enum {
     memsetD8,
     record,
     waitOnStream,
+    launchPinned,
 
-    const Target = struct { stream: device.Stream, buf: buffer.Buffer, event: *const GpuEvent };
+    const Target = struct { stream: device.Stream, buf: buffer.Buffer, event: *const GpuEvent, pinned: *PinnedGraph };
 
     fn run(call: StreamCall, t: Target) Error!void {
         var host: [16]u8 = @splat(0);
@@ -3712,6 +3766,7 @@ const StreamCall = enum {
             .memsetD8 => try memsetD8(t.stream, t.buf, 0, 0, host.len),
             .record => try t.event.record(t.stream),
             .waitOnStream => try t.event.waitOnStream(t.stream),
+            .launchPinned => try t.pinned.launch(t.event),
         }
     }
     fn logged(call: StreamCall) FakeDriver.OpKind {
@@ -3719,18 +3774,118 @@ const StreamCall = enum {
             .copyFromHost, .copyH2DAsync => .copy_in,
             .copyToHost => .copy_out,
             .memsetD8 => .fill,
-            .record => .event_record,
+            .record, .launchPinned => .event_record,
             .waitOnStream => .stream_wait,
         };
     }
 };
+
+/// Captures a graph of one launch of `kernel` and pins it. The command buffer is never committed.
+fn pinOneLaunch(s: H, kernel: H) !PinnedGraph {
+    const c = try cmdBegin(s, false);
+    defer cmdRelease(c);
+    const enc: encoder.Encoder = .{ .vt = &vtable, .raw = try beginCompute(c) };
+    const cmd = [_]hal.ReplayCmd{.{ .pso = kernel, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 }};
+    const no_binds: [1]hal.ReplayBind = undefined;
+    try replayBatch(c, &cmd, 1, &no_binds, 0, null, 0, null, 0, 0);
+    return .init(&enc);
+}
+
+test "cuda: a pinned graph launches into the owner's event without a command, and outlives kernel, stream and cache" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    var pinned = try pinOneLaunch(s, k.raw);
+    var done = try GpuEvent.init(fakeDevice(&vtable, d));
+    kernelRelease(k.raw);
+    streamRelease(s);
+
+    FakeDriver.clearOps();
+    for (0..3) |_| try pinned.launch(&done);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 3), FakeDriver.graph_launches);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.events.load(.acquire)); // No marker of its own.
+    try std.testing.expectEqual(@as(usize, 3), FakeDriver.op_log_len);
+    for (FakeDriver.op_log[0..3]) |op| {
+        try std.testing.expectEqual(FakeDriver.OpKind.event_record, op.kind);
+        try std.testing.expectEqual(done.raw, op.handle);
+    }
+
+    const syncs = FakeDriver.stream_syncs;
+    pinned.deinit();
+    try std.testing.expectEqual(syncs + 1, FakeDriver.stream_syncs);
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.graph_execs_live.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.modules);
+    done.deinit();
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: a pinned graph stays allocated if the GPU is not proven done" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    var pinned = try pinOneLaunch(s, k.raw);
+    var done = try GpuEvent.init(fakeDevice(&vtable, d));
+    try pinned.launch(&done);
+    kernelRelease(k.raw);
+    streamRelease(s);
+
+    FakeDriver.stream_sync_status = 700;
+    const graph = pinned.graph;
+    pinned.deinit();
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.graph_execs_live.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.modules);
+
+    release(graph);
+    done.deinit();
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: only an encoder with one graph can be pinned, and only an event of the same device ends a launch" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const recording: encoder.Encoder = .{ .vt = &vtable, .raw = null };
+    try std.testing.expectError(error.UnsupportedOperation, PinnedGraph.init(&recording));
+    const c = try cmdBegin(s, false);
+    const enc: encoder.Encoder = .{ .vt = &vtable, .raw = c };
+    try std.testing.expectError(error.InvalidShape, PinnedGraph.init(&enc));
+    try FakeDriver.stageLaunch(as(Command, c));
+    try std.testing.expectError(error.InvalidShape, PinnedGraph.init(&enc));
+    cmdRelease(c);
+    var metal_vt = vtable;
+    metal_vt.kind = .metal;
+    const foreign: encoder.Encoder = .{ .vt = &metal_vt, .raw = null };
+    try std.testing.expectError(error.UnsupportedOperation, PinnedGraph.init(&foreign));
+
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    var pinned = try pinOneLaunch(s, k.raw);
+    var other = d.*;
+    const wrong: GpuEvent = .{ .dev = &other, .raw = &FakeDriver.token };
+    try std.testing.expectError(error.InvalidShape, pinned.launch(&wrong));
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.graph_launches);
+
+    pinned.deinit();
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
 
 test "cuda: every call that puts work on a stream holds the stream's lock, and no synchronize does" {
     const d = try FakeDriver.device();
     const s = try streamCreate(d);
     const rb = try bufferAlloc(d, 64, .device_local);
     var ev = try GpuEvent.init(fakeDevice(&vtable, d));
-    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev };
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    var pinned = try pinOneLaunch(s, k.raw);
+    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev, .pinned = &pinned };
+    FakeDriver.stream_syncs = 0;
 
     var names: [256]u8 = undefined;
     var broken: std.Io.Writer = .fixed(&names);
@@ -3740,6 +3895,8 @@ test "cuda: every call that puts work on a stream holds the stream's lock, and n
     try std.testing.expectEqualStrings("", broken.buffered());
     try std.testing.expectEqual(@as(u32, 2), FakeDriver.stream_syncs);
 
+    pinned.deinit();
+    kernelRelease(k.raw);
     ev.deinit();
     bufferRelease(rb.raw);
     streamRelease(s);
@@ -3762,7 +3919,10 @@ test "cuda: work of another thread never lands inside a command that is being co
     const s = try streamCreate(d);
     const rb = try bufferAlloc(d, 64, .device_local);
     var ev = try GpuEvent.init(fakeDevice(&vtable, d));
-    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev };
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    var pinned = try pinOneLaunch(s, k.raw);
+    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev, .pinned = &pinned };
 
     var names: [256]u8 = undefined;
     var intruders: std.Io.Writer = .fixed(&names);
@@ -3801,6 +3961,8 @@ test "cuda: work of another thread never lands inside a command that is being co
     }
     try std.testing.expectEqualStrings("", intruders.buffered());
 
+    pinned.deinit();
+    kernelRelease(k.raw);
     ev.deinit();
     bufferRelease(rb.raw);
     streamRelease(s);
