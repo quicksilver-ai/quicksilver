@@ -2824,7 +2824,11 @@ def main():
             "mixed",
             ep_yaml + f"  local:\n    source: path\n    path: {local_pkg}\n    build: \"echo built > marker\"\n",
         )
-        ep_run("mixed", project, env, (["lock"], ["approve", "local"], ["install"], ["verify"], ["install", "--frozen"]))
+        # An approval of the ready-built package itself reaches code that only a source has a scan for.
+        ep_run("mixed", project, env, (
+            ["lock"], ["approve", "local"], ["approve", "pkg-ep"], ["approve", "--update", "pkg-ep"],
+            ["install"], ["verify"], ["install", "--frozen"],
+        ))
         lock_text = open(os.path.join(project, "quickpack.lock")).read()
         if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 2:
             ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")

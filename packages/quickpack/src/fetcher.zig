@@ -2258,7 +2258,7 @@ pub fn scanPackage(
     target_path: []const u8,
     dep_name: []const u8,
     built_library: ?[]const u8,
-    last: ?*?scanner.ScanReport,
+    last: ?*scanner.ScanReport,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
@@ -2279,11 +2279,7 @@ pub fn scanPackage(
         std.debug.print("qpk: paranoid security scan blocked '{s}' ({d} HIGH finding(s))\n", .{ dep_name, refused });
         return FetchError.SecurityScanFailed;
     }
-    if (last) |slot| {
-        const before = slot.* orelse scanner.ScanReport.init(allocator);
-        slot.* = rep;
-        rep = before;
-    }
+    if (last) |slot| std.mem.swap(scanner.ScanReport, slot, &rep);
 }
 
 fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
@@ -5800,8 +5796,9 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    var last_scan: ?scanner.ScanReport = null;
-    defer if (last_scan) |*rep| rep.deinit();
+    // Stays empty for a ready-built archive, which holds programs on purpose and has its own checks.
+    var last_scan: scanner.ScanReport = .init(allocator);
+    defer last_scan.deinit();
     var warnings_shown: usize = 0;
     if (!cloned_from_src_store and !skip_build_prebuilt) {
         try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
@@ -6207,13 +6204,12 @@ pub fn installDepWithOptions(
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
             // A source from the shared store was not scanned here yet, and the question shows the warnings.
-            // A ready-built archive holds programs on purpose and has its own checks, so it is not scanned as source.
-            if (last_scan == null and !skip_build_prebuilt) try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
+            if (cloned_from_src_store and !skip_build_prebuilt) try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
             var warnings: std.Io.Writer.Allocating = .init(allocator);
             defer warnings.deinit();
             const shown_command = try std.fmt.allocPrint(allocator, "{f}", .{bcmd});
             defer allocator.free(shown_command);
-            if (last_scan) |*scan| scan.writeWarnings(&warnings.writer, install_rel, shown_command) catch return FetchError.OutOfMemory;
+            last_scan.writeWarnings(&warnings.writer, install_rel, shown_command) catch return FetchError.OutOfMemory;
             const build_info: approval.PromptInfo = .{
                 .warnings = warnings.written(),
                 .name = slot_name,
@@ -6228,7 +6224,7 @@ pub fn installDepWithOptions(
                     const text = try approval.describeAlloc(allocator, build_info, &token);
                     defer allocator.free(text);
                     std.debug.print("{s}", .{text});
-                    if (last_scan) |s| warnings_shown = s.warning_count;
+                    warnings_shown = last_scan.warning_count;
                 }
             } else {
                 const asked = approval.ensureApproved(allocator, io, options.home_env, token, if (options.prompt_approval) build_info else null) catch |err| switch (err) {
@@ -6244,9 +6240,7 @@ pub fn installDepWithOptions(
                         return FetchError.BuildApprovalRequired;
                     },
                 };
-                if (asked) if (last_scan) |s| {
-                    warnings_shown = s.warning_count;
-                };
+                if (asked) warnings_shown = last_scan.warning_count;
             }
         }
         const look_up_build = if (effective_run_dep_build)
@@ -6403,9 +6397,7 @@ pub fn installDepWithOptions(
         }
         try scanPackage(allocator, install_rel, dep.name, built_library, &last_scan);
     }
-    if (last_scan) |*rep| {
-        if (rep.warning_count != warnings_shown) rep.printWarningCount(dep.name);
-    }
+    if (last_scan.warning_count != warnings_shown) last_scan.printWarningCount(dep.name);
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
@@ -14448,12 +14440,12 @@ test "error-path: scanPackage" {
     try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, ".zig-cache/tmp/no-such-dir-xyz", "demo", null, null));
     const runs = try qsgate.run(struct {
         fn check(a: Allocator, path: []const u8) !void {
-            var last: ?scanner.ScanReport = null;
-            defer if (last) |*rep| rep.deinit();
+            var last: scanner.ScanReport = .init(a);
+            defer last.deinit();
             // The second scan replaces the first.
             for (0..2) |_| {
                 try scanPackage(a, path, "demo", null, &last);
-                try std.testing.expectEqual(@as(usize, 1), last.?.warning_count);
+                try std.testing.expectEqual(@as(usize, 1), last.warning_count);
             }
         }
     }.check, .{root});
