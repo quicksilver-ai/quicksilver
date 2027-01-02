@@ -28,16 +28,6 @@ qsrv --help
 
 The release runs on macOS (Apple silicon) and Linux (x86-64 and arm64), and you do not need Zig for it. `qpk` checks the signature and the archive before it unpacks anything. Outside a project, it links the commands `qsrv` and `qslv` into `~/.local/bin`. They are two names for the same program. The second command puts `~/.local/bin` on `PATH` in this terminal, if it is not there yet; new terminals have it already. In fish, run `source "$HOME/.local/bin/qpk-env.fish"` instead.
 
-A `qpk` built from `main` can also download the source of one commit into your project, and you build it there. For this you need that `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main` that is not older than this page. `qpk` also downloads the tokenizer code. It does not run the build for you.
-
-```sh
-qpk add github:quicksilver-ai/quicksilver//packages/quickserve@<commit>
-cd .quickpack/libs/quickserve
-zig build -Doptimize=ReleaseFast
-```
-
-The program is `zig-out/bin/qsrv` in that folder. The next `qpk install` can replace the folder, so copy the program to another place.
-
 To install an engine and weights for `qsrv` with `qpk`, see [With a real model](#with-a-real-model).
 
 ## Build from source
