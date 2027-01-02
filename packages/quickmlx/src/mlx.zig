@@ -129,6 +129,7 @@ pub const kgdag_compiled = @import("kgdag_compiled.zig");
 pub const compile_groups = @import("compile_groups.zig");
 pub const compile_trace = @import("compile_trace.zig");
 pub const compile_kernel = @import("compile_kernel.zig");
+pub const waiting = @import("waiting.zig");
 pub const order_window = @import("order_window.zig");
 pub const kv_alloc = @import("kv_alloc.zig");
 
@@ -449,7 +450,9 @@ pub inline fn runApiCInt(
             if (compile_trace.refusal(op, args)) |text| break :blk failErr(text);
         }
         if (comptime Lineage.evaluates(op)) Lineage.evaluated();
-        const done = @call(.auto, impl, args);
+        // The one place that lets a call on unread weights wait.
+        const kept: ?c_int = if (comptime compile_trace.isRecorded(op, @TypeOf(impl))) waiting.keep(op, impl, args) else null;
+        const done = kept orelse @call(.auto, impl, args);
         if (comptime compile_trace.isRecorded(op, @TypeOf(impl)) or std.mem.eql(u8, op, "mlx_closure_apply")) if (done == 0) Lineage.note(args);
         break :blk done;
     };
@@ -3544,40 +3547,6 @@ const LazyUniformBound = union(enum) {
     }
 };
 
-const LazyQuantGroup = struct {
-    refs: std.atomic.Value(usize) = .init(1),
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    in_progress: bool = false,
-    materialized: bool = false,
-    input: ?*ArrayBox,
-    kind: union(enum) {
-        affine: QuantDims,
-        mxfp: struct {
-            mode: mlx_mxfp.Mode,
-            rows: u32,
-            k: u32,
-            global_scale: ?*ArrayBox = null,
-        },
-    },
-    out_boxes: [3]?*ArrayBox = @splat(null),
-    n_outs: u8,
-    fn release(self: *LazyQuantGroup) void {
-        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-        if (self.input) |inp| inp.release();
-        switch (self.kind) {
-            .mxfp => |m| if (m.global_scale) |gs| gs.release(),
-            .affine => {},
-        }
-        for (self.out_boxes[0..self.n_outs]) |ob_opt| {
-            if (ob_opt) |ob| ob.release();
-        }
-        _ = std.c.pthread_cond_destroy(&self.cond);
-        _ = std.c.pthread_mutex_destroy(&self.mu);
-        std.heap.c_allocator.destroy(self);
-    }
-};
-
 /// Slice updates of an array something else still held at the first call. They run together at the
 /// first use, as MLX runs them at the eval, so a holder that is gone by then no longer forces a copy.
 const LazySliceUpdate = struct {
@@ -3620,15 +3589,14 @@ const LazyInitSpec = struct {
             loc: ?*ArrayBox,
             scale: ?*ArrayBox,
         },
-        quant_out: struct { group: *LazyQuantGroup, slot: u8 },
         /// An array of a function that `compile_trace` records. It has no storage.
         traced: struct { trace: *compile_trace.Trace, id: u32 },
         /// The result of a call that runs in shape-only mode.
         shape_only,
         file_load: FileLoadSpec,
-        /// A loaded weight in another dtype. The file is read at the first use, so a model that casts its weights and then
-        /// quantizes them one by one never holds all of them.
-        file_cast: *ArrayBox,
+        /// Result `slot` of a call on unread weights. The files are read at the first use, so a model that casts, stacks or
+        /// quantizes its weights and keeps only some of them never holds all of them.
+        waiting: struct { call: *waiting.WaitingCall, slot: u16 },
         slice_update: LazySliceUpdate,
     },
     fn deinit(self: *LazyInitSpec) void {
@@ -3649,11 +3617,10 @@ const LazyInitSpec = struct {
                 if (n.loc) |b| b.release();
                 if (n.scale) |b| b.release();
             },
-            .quant_out => |q| q.group.release(),
             .traced => |t| t.trace.release(),
             .shape_only => {},
             .file_load => |fl| fl.file.release(),
-            .file_cast => |src| src.release(),
+            .waiting => |x| x.call.dropSlot(x.slot),
             .slice_update => |u| u.release(),
         }
     }
@@ -4247,6 +4214,11 @@ pub const ArrayBox = struct {
     /// Id of this array in the order window, if an operation that may be fused away wrote it; else 0. Clearing it rules the
     /// fusion out, because the window then never hears that the array was freed.
     value_id: std.atomic.Value(u32) = .init(0),
+    /// How many waiting calls still need the values of this array, and how many of their results share its memory (#2465).
+    /// The count stays here when a read points the array on to its real buffer, so a writer asks the whole way: `isAwaited`.
+    waiting_readers: std.atomic.Value(u32) = .init(0),
+    /// The array that this result of a waiting call is counted in. Given back once, when the result is freed.
+    counted_in: ?*ArrayBox = null,
     inline fn assertDTypeInvariant(self: *const ArrayBox) void {
         if (toQsDType(self.logical_dtype)) |dt| {
             std.debug.assert(self._tensor_raw.dtype == dt or self.storage == .empty);
@@ -4476,6 +4448,7 @@ pub const ArrayBox = struct {
     }
 
     fn materializeSlow(self: *ArrayBox) ext.Error!void {
+        if (compile_trace.refusesRead()) return ext.Error.NoBackingBuffer;
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         var locked = true;
         defer if (locked) {
@@ -4515,6 +4488,11 @@ pub const ArrayBox = struct {
                     const fill_scope = LazyFillScope.enter();
                     const real_res: ext.Error!*ArrayBox = blk_prep: {
                         const raw = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec) catch |err| break :blk_prep err;
+                        if (spec.op == .waiting and !rb.hasLayoutOf(raw)) {
+                            raw.release();
+                            _ = failErrFmt("[{s}] The result of the call that waited has another shape, dtype or layout than it said.", .{spec.op.waiting.call.name});
+                            break :blk_prep ext.Error.InvalidShape;
+                        }
                         break :blk_prep prepareRealBoxForLazyBind(rb, raw);
                     };
                     fill_scope.exit();
@@ -4537,6 +4515,7 @@ pub const ArrayBox = struct {
                         real_box.release();
                         return err;
                     };
+                    if (spec.op == .waiting) rb.counted_in = spec.op.waiting.call.takeShare(spec.op.waiting.slot);
                     rb.storage = .{ .view_of = .{ .parent = real_box, .rel_byte_offset = 0 } };
                     rb.mat_state.store(0, .release);
                     _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
@@ -4553,6 +4532,34 @@ pub const ArrayBox = struct {
                     try self.syncViewFromMaterializedRootLocked(rb, total_rel_offset);
                     return;
                 },
+            }
+        }
+    }
+
+    /// Whether `real` has the shape, dtype and layout that this pending array shows. Strides of axes of size 1 mean nothing.
+    fn hasLayoutOf(self: *const ArrayBox, real: *const ArrayBox) bool {
+        const nd: usize = self._tensor_raw.ndim;
+        if (self.logical_dtype != real.logical_dtype or self.data_size != real.data_size or !std.mem.eql(i32, self.dimsSlice(), real.dimsSlice())) return false;
+        for (self._tensor_raw.shape[0..nd], self._tensor_raw.strides[0..nd], real._tensor_raw.strides[0..nd]) |d, want, got| {
+            if (d > 1 and want != got) return false;
+        }
+        return true;
+    }
+
+    /// True while a waiting call needs the values of this array, or a result of one shares its memory. Whoever writes in
+    /// place asks first. The way to the last root is fixed once the array has its bytes, and under the lock until then.
+    fn isAwaited(self: *const ArrayBox) bool {
+        const pending = self.mat_state.load(.acquire) != 0;
+        if (pending) _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+        defer if (pending) {
+            _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        };
+        var cur = self;
+        while (true) {
+            if (cur.waiting_readers.load(.acquire) != 0) return true;
+            switch (cur.storage) {
+                .view_of => |v| cur = v.parent,
+                else => return false,
             }
         }
     }
@@ -4969,6 +4976,8 @@ pub const ArrayBox = struct {
     fn dropSelf(self: *ArrayBox) void {
         const value_id = self.value_id.load(.monotonic);
         if (value_id != 0) order_window.noteFreed(value_id);
+        // Before the storage goes, which keeps that array alive.
+        if (self.counted_in) |r| _ = r.waiting_readers.fetchSub(1, .release);
         switch (self.storage) {
             .empty, .arena_ref => {},
             .borrowed => |bw| if (bw.owner) |o| o.release(),
@@ -5074,6 +5083,7 @@ fn arrFromLogical(box: *LogicalBox) mlx_array {
 fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
     if (compile_trace.shape_only) |so| {
         if (box.mat_state.load(.acquire) != 0) {
+            if (compile_trace.refusesRead()) return ext.Error.NoBackingBuffer;
             // A constant has its bytes. Anything made from an argument has none.
             if (!box.hasNoStorage()) box.materializeSlow() catch {};
             if (box.mat_state.load(.acquire) != 0) {
@@ -5445,6 +5455,11 @@ fn recordCapturedExternalBoxes(
 }
 
 fn allocOutputBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    if (compile_trace.shape_only != null) {
+        var out: [1]*ArrayBox = undefined;
+        try shapeOnlyOutputs(&.{.{ .dims = dims, .dt = dt }}, &out);
+        return out[0];
+    }
     return allocBoxWithPolicy(dims, dt, true);
 }
 
@@ -5675,76 +5690,12 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
         .arange => |a| materializeArange(dims, dt, a.scalars),
         .uniform => |u| materializeRandomUniform(dims, dt, u.key, u.low, u.high),
         .normal => |n| materializeRandomNormal(dims, dt, n.key, n.loc, n.scale),
-        .quant_out => |q| materializeQuantSlot(q.group, q.slot),
         .traced => |t| t.trace.evaluate(t.id),
         .shape_only => ext.Error.NoBackingBuffer,
         .file_load => |fl| materializeOneFileLoad(dims, dt, fl),
-        .file_cast => |src| castBox(src, dt),
+        .waiting => |x| x.call.result(x.slot),
         .slice_update => |*u| materializeSliceUpdate(u),
     };
-}
-
-fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
-    _ = std.c.pthread_mutex_lock(&group.mu);
-    var locked = true;
-    defer if (locked) {
-        _ = std.c.pthread_mutex_unlock(&group.mu);
-    };
-
-    while (true) {
-        if (group.materialized) {
-            const chosen = group.out_boxes[slot] orelse return ext.Error.InvalidShape;
-            chosen.retain();
-            return chosen;
-        }
-        if (group.in_progress) {
-            _ = std.c.pthread_cond_wait(&group.cond, &group.mu);
-            continue;
-        }
-        group.in_progress = true;
-        const inp = group.input orelse return ext.Error.InvalidShape;
-        const kind = group.kind;
-        _ = std.c.pthread_mutex_unlock(&group.mu);
-        locked = false;
-
-        var res_boxes: [3]?*ArrayBox = @splat(null);
-        const mat_res: ext.Error!void = switch (kind) {
-            .affine => |qd| blk: {
-                const outs = materializeAffineQuantGroup(inp, qd) catch |err| break :blk err;
-                res_boxes[0] = outs[0];
-                res_boxes[1] = outs[1];
-                res_boxes[2] = outs[2];
-                break :blk {};
-            },
-            .mxfp => |m| blk: {
-                const outs = materializeMxfpQuantGroup(inp, m.mode, m.rows, m.k, m.global_scale) catch |err| break :blk err;
-                res_boxes[0] = outs[0];
-                res_boxes[1] = outs[1];
-                break :blk {};
-            },
-        };
-
-        _ = std.c.pthread_mutex_lock(&group.mu);
-        locked = true;
-        mat_res catch |err| {
-            group.in_progress = false;
-            _ = std.c.pthread_cond_broadcast(&group.cond);
-            return err;
-        };
-
-        group.out_boxes = res_boxes;
-        const old_inp = group.input;
-        group.input = null;
-        group.materialized = true;
-        group.in_progress = false;
-        _ = std.c.pthread_cond_broadcast(&group.cond);
-        const chosen = group.out_boxes[slot] orelse return ext.Error.InvalidShape;
-        chosen.retain();
-        _ = std.c.pthread_mutex_unlock(&group.mu);
-        locked = false;
-        if (old_inp) |oi| oi.release();
-        return chosen;
-    }
 }
 
 pub inline fn isCpuStream(s: mlx_stream) bool {
@@ -6353,6 +6304,10 @@ fn boxIsCaptureRetained(box: *const ArrayBox) bool {
     return false;
 }
 
+/// The refusal of a write into an array that a call on unread weights still needs (#2465).
+const AWAITED_WRITE = "SharedBufferAlias: a result that nobody has read yet still needs the values of this array, or shares its memory. " ++
+    "Read that result or drop it, and drop its views, before you write. A compiled function can hold it as a constant.";
+
 /// Validate explicitly declared `write_inputs` custom-kernel inputs before allocating outputs,
 /// copying non-contiguous inputs, or mutating session/wave-engine state (#813, #875).
 ///
@@ -6363,6 +6318,7 @@ fn boxIsCaptureRetained(box: *const ArrayBox) bool {
 /// 3. Under `QUICKSILVER_STRICT_COW=1` (`root.types.resolveStrictCowForCustomWrites`), fail closed
 ///    (`Error.SharedBufferAlias`) when a declared writable slot or any ancestor along its
 ///    `.view_of` chain has another live CPU owner (via tear-free `Hold.cpuRefCount()`).
+/// 4. Always fail closed (`Error.SharedBufferAlias`) while a call on unread weights waits for the slot's values (#2465).
 fn validateCustomWriteInputs(
     inputs: []const *ArrayBox,
     write_in_mask: u32,
@@ -6373,6 +6329,10 @@ fn validateCustomWriteInputs(
     const strict_cow = root.types.resolveStrictCowForCustomWrites(strict_cow_env_default);
     for (inputs, 0..) |ib, idx| {
         if (!root.op_contract.isWriteInputSlot(write_in_mask, idx)) continue;
+        if (ib.isAwaited()) {
+            setFrameCause(ext.Error.SharedBufferAlias, AWAITED_WRITE);
+            return ext.Error.SharedBufferAlias;
+        }
         const ibt = try ib.gpuTensor();
         if (ibt.mtlBuf() == null and ibt.inlinePtr() != null) {
             return ext.Error.UnsupportedOperation;
@@ -7338,6 +7298,10 @@ pub const NativeGraph = struct {
             if (self.input_is_write.items[i] and !b.isWritable(.gpu)) {
                 setFrameCause(ext.Error.ImmutableBuffer, "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant");
                 return ext.Error.ImmutableBuffer;
+            }
+            if (self.input_is_write.items[i] and b.isAwaited()) {
+                setFrameCause(ext.Error.SharedBufferAlias, AWAITED_WRITE);
+                return ext.Error.SharedBufferAlias;
             }
             dst_slice[i] = try b.gpuTensor();
             box_slice[i] = b;
@@ -10440,6 +10404,97 @@ pub const compile_host = struct {
     }
 };
 
+/// What `waiting` needs of pending arrays. `lock` covers all of them; `*Locked` names and `callOf` ask for it.
+pub const waiting_host = struct {
+    pub const BYTES_PER_RESULT = @sizeOf(ArrayBox) + @sizeOf(LazyInitSpec);
+    pub const readFiles = materializeFileLoadArrs;
+    pub const materialize = ArrayBox.materializeIfLazy;
+    pub const rootOf = ArrayBox.rootBox;
+
+    pub fn lock() void {
+        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
+    }
+    pub fn unlock() void {
+        _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+    }
+    pub fn wait() void {
+        _ = std.c.pthread_cond_wait(&g_lazy_mat_cond, &g_lazy_mat_mu);
+    }
+    pub fn wake() void {
+        _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
+    }
+
+    pub fn rootLocked(box: *ArrayBox) *ArrayBox {
+        return @constCast(box.rootBoxLockedConst());
+    }
+
+    /// The call that makes this root, or null.
+    pub fn callOf(from: *const ArrayBox) ?*waiting.WaitingCall {
+        return switch (from.storage) {
+            .lazy_init => |spec| if (spec.op == .waiting) spec.op.waiting.call else null,
+            else => null,
+        };
+    }
+
+    /// Needs the lock. `none`: the array has its bytes.
+    pub fn pendingKind(box: *ArrayBox) enum { none, unread, fill, other } {
+        return switch (rootLocked(box).storage) {
+            .lazy_init => |spec| switch (spec.op) {
+                .file_load, .waiting => .unread,
+                .fill => .fill,
+                else => .other,
+            },
+            else => .none,
+        };
+    }
+
+    /// A pending array that is made from numbers alone.
+    pub fn isConstant(from: *const ArrayBox) bool {
+        return switch (from.storage) {
+            .lazy_init => |spec| spec.op == .fill or spec.op == .arange,
+            else => false,
+        };
+    }
+
+    /// Counts one more waiting reader of the array's memory. Returns where, for `uncount`.
+    pub fn countReader(box: *ArrayBox) *ArrayBox {
+        const from = box.rootBox();
+        _ = from.waiting_readers.fetchAdd(1, .acq_rel);
+        return from;
+    }
+    pub fn uncount(from: *ArrayBox) void {
+        _ = from.waiting_readers.fetchSub(1, .release);
+    }
+
+    pub fn isOnlyHolder(a: mlx_array) bool {
+        return compile_host.boxOf(a).?.cpuRefCount() == 1;
+    }
+
+    /// Nobody else holds the array or anything that it is a view of.
+    pub fn isOnlyPath(box: *ArrayBox) bool {
+        var cur = box;
+        while (true) {
+            if (cur.cpuRefCount() != 1) return false;
+            switch (cur.storage) {
+                .view_of => |v| cur = v.parent,
+                else => return true,
+            }
+        }
+    }
+
+    /// An array with the shape, dtype and layout of `like` that waits for result `slot` of the call.
+    pub fn makeBox(like: *ArrayBox, call: *waiting.WaitingCall, slot: u16) ext.Error!*ArrayBox {
+        const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+        call.retain();
+        spec.* = .{ .op = .{ .waiting = .{ .call = call, .slot = slot } } };
+        errdefer spec.deinit();
+        const l = like.layout();
+        const box = try makeLazyInitBox(l.shapeSlice(), like.meta().dtype, spec);
+        box.setOutputLayout(l);
+        return box;
+    }
+};
+
 pub fn mlx_closure_new_func_payload(
     fun: ClosureFn,
     payload: ?*anyopaque,
@@ -11395,6 +11450,7 @@ fn materializeFileLoadRoots(boxes: []const *ArrayBox) ext.Error!void {
         }
     }
     if (!any_lazy) return;
+    if (compile_trace.refusesRead()) return ext.Error.NoBackingBuffer;
 
     const Claimed = struct {
         root: *ArrayBox,
@@ -11628,7 +11684,7 @@ pub fn pendingFileLoadsLiveForTest() usize {
     return SharedLoadFile.live.load(.acquire);
 }
 
-/// Test-only: true iff `arr` (or its `.view_of` root) is still an unmaterialized `.file_load` array.
+/// Test-only: true iff `arr` (or its `.view_of` root) is still an unmaterialized `.file_load` array, or waits on one.
 pub fn isPendingFileLoadForTest(arr: mlx_array) bool {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const box = deviceBoxFromArr("isPendingFileLoadForTest", arr) orelse return false;
@@ -11639,7 +11695,7 @@ pub fn isPendingFileLoadForTest(arr: mlx_array) bool {
     var cur = box;
     while (cur.storage == .view_of) cur = cur.storage.view_of.parent;
     return switch (cur.storage) {
-        .lazy_init => |spec| spec.op == .file_load or spec.op == .file_cast,
+        .lazy_init => |spec| spec.op == .file_load or spec.op == .waiting,
         else => false,
     };
 }
@@ -13718,6 +13774,11 @@ pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) 
     // multiple of the new item size. Only a larger item can miss that offset.
     var share = old_bs == new_bs or (new_bs < old_bs and l.strides[nd - 1] == 1) or l.flags.row_contiguous;
     if (share and new_bs > old_bs) {
+        if (compile_trace.shape_only) |so| if (so.mode == .rule) {
+            // Whether it can share depends on an offset that only the read gives. Both ways the result is row contiguous.
+            assignLogicalResult(res, shapeOnlyContigLogicalBox(l.shape[0..nd], dtype) catch |err_val| return failOpErr("mlx_view", err_val, &.{a}));
+            return 0;
+        };
         dev_src.materializeIfLazy() catch |err_val| return failOpErr("mlx_view", err_val, &.{a});
         share = dev_src.viewBaseTensor().byteOffset() % new_bs == 0;
     }
@@ -14496,6 +14557,22 @@ pub fn mlx_slice_update_inplace(
 ) callconv(.c) c_int {
     const dst_box = deviceBoxFromArr("slice_update_inplace", dst) orelse return failDeviceBox("mlx_slice_update_inplace", dst);
     if (!dst_box.isWritable(.gpu)) return failErr("ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant");
+    if (dst_box.isAwaited()) return failErr(AWAITED_WRITE);
+    return sliceUpdateInPlace(dst, update, start, start_num, stop, stop_num, strides, strides_num);
+}
+
+/// `mlx_slice_update_inplace` without the questions whether it may write, for a caller that has settled them.
+fn sliceUpdateInPlace(
+    dst: mlx_array,
+    update: mlx_array,
+    start: [*]const c_int,
+    start_num: usize,
+    stop: [*]const c_int,
+    stop_num: usize,
+    strides: [*]const c_int,
+    strides_num: usize,
+) c_int {
+    const dst_box = deviceBoxFromArr("slice_update_inplace", dst) orelse return failDeviceBox("mlx_slice_update_inplace", dst);
     const upd_raw = deviceBoxFromArr("slice_update_inplace", update) orelse return failDeviceBox("mlx_slice_update_inplace", update);
     if (dst_box.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update_inplace", "empty array", &.{ dst, update });
     const nd: usize = dst_box.meta().ndim;
@@ -15481,7 +15558,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return failOp("mlx_concatenate_axis", "null handle", &.{})));
     if (vec.items.items.len == 0) return failOp("mlx_concatenate_axis", "invalid argument", &.{});
     if (vec.items.items.len == 1) return returnInput("mlx_concatenate_axis", res, vec.items.items[0]);
-    materializeFileLoadArrs(vec.items.items) catch |e| return failOpErr("mlx_concatenate_axis", e, &.{});
+    if (compile_trace.shape_only == null) materializeFileLoadArrs(vec.items.items) catch |e| return failOpErr("mlx_concatenate_axis", e, &.{});
     {
         var any_complex64 = false;
         var any_float64 = false;
@@ -15800,7 +15877,8 @@ fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
 }
 
 fn applySliceUpdate(dst: *ArrayBox, item: *const LazySliceUpdate.Item, nd: usize) ext.Error!void {
-    if (mlx_slice_update_inplace(arrFromBox(dst), arrFromBox(item.upd), &item.start, nd, &item.stop, nd, &item.strides, nd, .{ .ctx = null }) != 0) return ext.Error.UnsupportedOperation;
+    // `dst` is a fresh copy, or `resolveSliceWriteTarget` found that nobody else holds it.
+    if (sliceUpdateInPlace(arrFromBox(dst), arrFromBox(item.upd), &item.start, nd, &item.stop, nd, &item.strides, nd) != 0) return ext.Error.UnsupportedOperation;
 }
 
 /// Leaves the update for the first use when only another holder of `src`'s buffer keeps it from being
@@ -18372,27 +18450,9 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     }
     const dev = ab.asDevice("astype") orelse return failDeviceBox("mlx_astype", ab.toArray());
     const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-    const out = (castUnreadWeight(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a})) orelse
-        castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
+    const out = castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     assignResult(res, out);
     return 0;
-}
-
-/// The cast of a weight whose file has not been read yet, left for its first use. Null for any other array.
-fn castUnreadWeight(src: *ArrayBox, dt: ext.DType) ext.Error!?*ArrayBox {
-    if (src.mat_state.load(.acquire) == 0 or tls_session != null or compile_trace.shape_only != null or src.meta().dtype == dt) return null;
-    {
-        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
-        defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
-        if (src.storage != .lazy_init) return null;
-        const op = src.storage.lazy_init.op;
-        if (op != .file_load and op != .file_cast) return null;
-    }
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
-    src.retain();
-    spec.* = .{ .op = .{ .file_cast = src } };
-    errdefer spec.deinit();
-    return try makeLazyInitBox(src.meta().shapeSlice(), dt, spec);
 }
 
 // ── Stock MLX Unary Ops (`qs_mlx_unary.metal`, all dtypes) ───────────────────
@@ -25715,68 +25775,6 @@ pub fn mlx_quantize(
     const qd = quantAdmit(.{ .op = .quantize, .w = w, .group_size = group_size, .bits = bits, .mode = mode }) orelse return failOpInner("mlx_quantize", &.{ w, global_scale });
 
     const wb_raw = deviceBoxFromArr("quantize", w).?;
-    if (tls_session == null and wb_raw.isLazy()) {
-        const nd = wb_raw.meta().ndim;
-        var q_dims = wb_raw.meta().shape;
-        q_dims[nd - 1] = qd.packed_dim;
-        var sb_dims = wb_raw.meta().shape;
-        sb_dims[nd - 1] = qd.groups_dim;
-
-        const group = std.heap.c_allocator.create(LazyQuantGroup) catch |err_val| return failOpErr("mlx_quantize", err_val, &.{ w, global_scale });
-        wb_raw.retain();
-        group.* = .{
-            .refs = .init(3),
-            .input = wb_raw,
-            .kind = .{ .affine = qd },
-            .n_outs = 3,
-        };
-        const out_specs = [_]OutputSpec{
-            .{ .dims = q_dims[0..nd], .dt = .uint32 },
-            .{ .dims = sb_dims[0..nd], .dt = qd.out_dtype },
-            .{ .dims = sb_dims[0..nd], .dt = qd.out_dtype },
-        };
-        var lazy_boxes: [3]?*ArrayBox = @splat(null);
-        var built: usize = 0;
-        errdefer {
-            for (lazy_boxes[0..built]) |b_opt| {
-                if (b_opt) |b| b.release();
-            }
-            for (built..3) |_| group.release();
-        }
-        for (0..3) |slot| {
-            const spec = std.heap.c_allocator.create(LazyInitSpec) catch {
-                for (lazy_boxes[0..built]) |b_opt| {
-                    if (b_opt) |b| b.release();
-                }
-                for (built..3) |_| group.release();
-                return failOp("mlx_quantize", "invalid argument", &.{ w, global_scale });
-            };
-            spec.* = .{ .op = .{ .quant_out = .{ .group = group, .slot = @intCast(slot) } } };
-            lazy_boxes[slot] = makeLazyInitBox(out_specs[slot].dims, out_specs[slot].dt, spec) catch {
-                spec.deinit();
-                for (lazy_boxes[0..built]) |b_opt| {
-                    if (b_opt) |b| b.release();
-                }
-                for (built + 1..3) |_| group.release();
-                return failOp("mlx_quantize", "shape mismatch", &.{ w, global_scale });
-            };
-            built += 1;
-        }
-        defer {
-            for (lazy_boxes) |b_opt| b_opt.?.release();
-        }
-        const out_arrs = [_]mlx_array{
-            arrFromBox(lazy_boxes[0].?),
-            arrFromBox(lazy_boxes[1].?),
-            arrFromBox(lazy_boxes[2].?),
-        };
-        const out_vec = mlx_vector_array_new_data(&out_arrs, 3);
-        if (out_vec.ctx == null) return failOp("mlx_quantize", "allocation failed", &.{ w, global_scale });
-        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
-        res.* = out_vec;
-        return 0;
-    }
-
     const outs = materializeAffineQuantGroup(wb_raw, qd) catch |err_val| return failOpErr("mlx_quantize", err_val, &.{ w, global_scale });
     defer {
         outs[0].release();
@@ -37348,7 +37346,7 @@ fn mxfpQuantize(
     mode: mlx_mxfp.Mode,
     global_scale: mlx_array,
 ) c_int {
-    var gs_c: ?*ArrayBox = switch (prepareNvfp4GlobalScale("mlx_quantize", mode, global_scale)) {
+    const gs_c: ?*ArrayBox = switch (prepareNvfp4GlobalScale("mlx_quantize", mode, global_scale)) {
         .none => null,
         .box => |b| b,
         .err => |rc| return rc,
@@ -37366,60 +37364,6 @@ fn mxfpQuantize(
     const K: u32 = std.math.cast(u32, wb_raw.meta().shape[nd - 1]) orelse return failErr("mlx_quantize: invalid K");
     if (K == 0 or (K % gs) != 0) return failErr("mlx_quantize: K must be positive and divisible by group_size");
     const rows: u32 = std.math.cast(u32, wb_raw.meta().elemCount() / K) orelse return failErr("mlx_quantize: row count overflow");
-    const pack: u32 = 32 / b;
-    const ng: u32 = K / gs;
-
-    if (tls_session == null and wb_raw.isLazy()) {
-        var q_dims = wb_raw.meta().shape;
-        q_dims[nd - 1] = @intCast(K / pack);
-        var sc_dims = wb_raw.meta().shape;
-        sc_dims[nd - 1] = @intCast(ng);
-
-        const group = std.heap.c_allocator.create(LazyQuantGroup) catch return failErr("mlx_quantize: OutOfMemory");
-        wb_raw.retain();
-        const gs_owned = gs_c;
-        gs_c = null;
-        group.* = .{
-            .refs = .init(2),
-            .input = wb_raw,
-            .kind = .{ .mxfp = .{ .mode = mode, .rows = rows, .k = K, .global_scale = gs_owned } },
-            .n_outs = 2,
-        };
-        const out_specs = [_]OutputSpec{
-            .{ .dims = q_dims[0..nd], .dt = .uint32 },
-            .{ .dims = sc_dims[0..nd], .dt = .uint8 },
-        };
-        var lazy_boxes: [2]?*ArrayBox = @splat(null);
-        var built: usize = 0;
-        for (0..2) |slot| {
-            const spec = std.heap.c_allocator.create(LazyInitSpec) catch {
-                for (lazy_boxes[0..built]) |b_opt| {
-                    if (b_opt) |lb| lb.release();
-                }
-                for (built..2) |_| group.release();
-                return failErr("mlx_quantize: OutOfMemory");
-            };
-            spec.* = .{ .op = .{ .quant_out = .{ .group = group, .slot = @intCast(slot) } } };
-            lazy_boxes[slot] = makeLazyInitBox(out_specs[slot].dims, out_specs[slot].dt, spec) catch {
-                spec.deinit();
-                for (lazy_boxes[0..built]) |b_opt| {
-                    if (b_opt) |lb| lb.release();
-                }
-                for (built + 1..2) |_| group.release();
-                return failErr("mlx_quantize: OutOfMemory");
-            };
-            built += 1;
-        }
-        defer {
-            for (lazy_boxes) |b_opt| b_opt.?.release();
-        }
-        const out_arrs = [_]mlx_array{ arrFromBox(lazy_boxes[0].?), arrFromBox(lazy_boxes[1].?) };
-        const out_vec = mlx_vector_array_new_data(&out_arrs, 2);
-        if (out_vec.ctx == null) return failErr("mlx_quantize: OutOfMemory");
-        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
-        res.* = out_vec;
-        return 0;
-    }
 
     const outs = materializeMxfpQuantGroup(wb_raw, mode, rows, K, gs_c) catch |e| return failOpErr("mlx_quantize", e, &.{w});
     defer {

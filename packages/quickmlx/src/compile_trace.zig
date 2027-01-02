@@ -29,9 +29,20 @@ pub threadlocal var active: ?*Trace = null;
 /// Set while a recorded call runs only for its checks and shapes.
 pub threadlocal var shape_only: ?*ShapeOnly = null;
 pub const ShapeOnly = struct {
-    /// The call asked for the bytes of a traced array.
+    /// The call asked for bytes that it may not have: those of a traced array, or any pending ones under the rule.
     read_data: bool = false,
+    /// `trace`: `mx.compile` records, and may read a constant. `rule`: `waiting` asks whether the call can wait, so nothing
+    /// may be read. A try stops the call.
+    mode: enum { trace, rule } = .trace,
 };
+
+/// Notes a try to read a pending array under the rule. True if the caller must stop.
+pub fn refusesRead() bool {
+    const so = shape_only orelse return false;
+    if (so.mode == .trace) return false;
+    so.read_data = true;
+    return true;
+}
 
 fn dtypeCode(dt: m.mlx_dtype) u8 {
     return @intCast(@backingInt(dt));
@@ -159,7 +170,7 @@ fn declares(comptime owner: type, comptime name: []const u8) bool {
 }
 
 /// The arguments of one call of `impl`. Arrays are taken out: `run` gets them in the order of the parameters.
-fn Recorded(comptime impl: anytype) type {
+pub fn Recorded(comptime impl: anytype) type {
     const Args = std.meta.ArgsTuple(@TypeOf(impl));
     const types = @typeInfo(Args).@"struct".field_types;
     const n_vecs = blk: {
@@ -173,16 +184,17 @@ fn Recorded(comptime impl: anytype) type {
 
         const Self = @This();
 
-        fn save(arena: std.mem.Allocator, args: Args, ids: *std.ArrayListUnmanaged(ArrayId), t: *Trace) !*const Self {
+        /// `holder` takes the arrays one by one, and keeps kernels and their settings alive.
+        pub fn save(arena: std.mem.Allocator, args: Args, holder: anytype) !*const Self {
             const s = try arena.create(Self);
             s.args = args;
             var v: usize = 0;
             inline for (types, 0..) |T, i| {
                 switch (T) {
-                    mlx_array => try ids.append(arena, try t.idOf(args[i])),
+                    mlx_array => try holder.holdArray(args[i]),
                     mlx_vector_array => {
                         const items = h.vectorItems(args[i]);
-                        for (items) |a| try ids.append(arena, try t.idOf(a));
+                        for (items) |a| try holder.holdArray(a);
                         s.vec_lens[v] = @intCast(items.len);
                         v += 1;
                     },
@@ -196,8 +208,8 @@ fn Recorded(comptime impl: anytype) type {
                         if (given) |p| s.args[i] = (try arena.dupeSentinel(u8, std.mem.span(p), 0)).ptr;
                     },
                     *mlx_array, *mlx_vector_array, m.mlx_stream => {},
-                    m.mlx_fast_metal_kernel => s.args[i] = try t.holdKernel(args[i]),
-                    m.mlx_fast_metal_kernel_config => s.args[i] = try t.holdConfig(args[i]),
+                    m.mlx_fast_metal_kernel => s.args[i] = try holder.holdKernel(args[i]),
+                    m.mlx_fast_metal_kernel_config => s.args[i] = try holder.holdConfig(args[i]),
                     m.mlx_fast_cuda_kernel, m.mlx_fast_cuda_kernel_config => {}, // the call always refuses
                     c_int, u32, u64, usize, bool, f32, f64, m.mlx_dtype, m.mlx_optional_int, m.mlx_optional_float, m.mlx_optional_dtype, m.mlx_fft_norm => {},
                     else => @compileError("a traced call cannot keep an argument of type " ++ @typeName(T)),
@@ -232,12 +244,12 @@ fn Recorded(comptime impl: anytype) type {
             return hash.final();
         }
 
-        fn onCpu(args: Args) bool {
+        pub fn onCpu(args: Args) bool {
             inline for (types, 0..) |T, i| if (T == m.mlx_stream) return m.isCpuStream(args[i]);
             return false;
         }
 
-        fn run(ctx: *const anyopaque, in: []const mlx_array, outs: []mlx_array) c_int {
+        pub fn run(ctx: *const anyopaque, in: []const mlx_array, outs: []mlx_array) c_int {
             const s: *const Self = @ptrCast(@alignCast(ctx));
             var args = s.args;
             var vecs: [n_vecs]h.Vector = undefined;
@@ -270,7 +282,7 @@ fn Recorded(comptime impl: anytype) type {
                 defer _ = m.mlx_vector_array_free(made);
                 if (rc == 0) {
                     const items = h.vectorItems(made);
-                    if (out + items.len > outs.len) return m.failErrFmt("[compile] a call gives {d} arrays where a trace can take {d}", .{ out + items.len, outs.len });
+                    if (out + items.len > outs.len) return m.failErrFmt("[compile] a recorded call gives {d} arrays and not {d}", .{ out + items.len, outs.len });
                     for (items, outs[out..][0..items.len]) |a, *o| _ = m.mlx_array_set(o, a);
                 }
             }
@@ -281,7 +293,7 @@ fn Recorded(comptime impl: anytype) type {
 
 /// Places for the results of a call of `impl` that runs for its shapes. The caller's handle can be that of an argument, which
 /// lets some functions write into it.
-fn Outputs(comptime impl: anytype) type {
+pub fn Outputs(comptime impl: anytype) type {
     const Args = std.meta.ArgsTuple(@TypeOf(impl));
     const n = blk: {
         var n: usize = 0;
@@ -292,7 +304,7 @@ fn Outputs(comptime impl: anytype) type {
         arrays: [n]mlx_array = @splat(.{ .ctx = null }),
         vector: mlx_vector_array = .{ .ctx = null },
 
-        fn into(self: *@This(), args: Args) Args {
+        pub fn into(self: *@This(), args: Args) Args {
             var full = args;
             var next: usize = 0;
             inline for (args, 0..) |a, i| switch (@TypeOf(a)) {
@@ -336,7 +348,7 @@ fn Outputs(comptime impl: anytype) type {
             return false;
         }
 
-        fn giveTo(self: *const @This(), args: Args) c_int {
+        pub fn giveTo(self: *const @This(), args: Args) c_int {
             var next: usize = 0;
             inline for (args) |a| {
                 const rc = switch (@TypeOf(a)) {
@@ -357,7 +369,7 @@ fn Outputs(comptime impl: anytype) type {
             return want.eql(Result.ofArray(y) catch return false);
         }
 
-        fn deinit(self: *@This()) void {
+        pub fn deinit(self: *@This()) void {
             for (self.arrays) |a| _ = m.mlx_array_free(a);
             if (self.vector.ctx != null) _ = m.mlx_vector_array_free(self.vector);
         }
@@ -419,6 +431,22 @@ pub const Trace = struct {
         self.arena_state.deinit();
         std.heap.c_allocator.destroy(self);
     }
+
+    /// What `Recorded.save` takes: the trace, and the list for the arrays of this call.
+    const Holder = struct {
+        t: *Trace,
+        ids: *std.ArrayListUnmanaged(ArrayId),
+
+        pub fn holdArray(self: Holder, a: mlx_array) !void {
+            try self.ids.append(self.t.graph.arena, try self.t.idOf(a));
+        }
+        pub fn holdKernel(self: Holder, k: m.mlx_fast_metal_kernel) !m.mlx_fast_metal_kernel {
+            return self.t.holdKernel(k);
+        }
+        pub fn holdConfig(self: Holder, c: m.mlx_fast_metal_kernel_config) !m.mlx_fast_metal_kernel_config {
+            return self.t.holdConfig(c);
+        }
+    };
 
     /// The caller can free a kernel and its settings after the call.
     fn holdKernel(self: *Trace, k: m.mlx_fast_metal_kernel) !m.mlx_fast_metal_kernel {
@@ -531,7 +559,7 @@ pub const Trace = struct {
         const R = Recorded(impl);
         const a = self.graph.arena;
         var ids: std.ArrayListUnmanaged(ArrayId) = .empty;
-        const saved = try R.save(a, args, &ids, self);
+        const saved = try R.save(a, args, Holder{ .t = self, .ids = &ids });
 
         var made_now: Outputs(impl) = .{};
         defer made_now.deinit();

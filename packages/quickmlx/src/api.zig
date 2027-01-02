@@ -288,6 +288,7 @@ pub const kgdag_compiled = raw.kgdag_compiled;
 pub const compile_groups = raw.compile_groups;
 pub const compile_trace = raw.compile_trace;
 pub const compile_kernel = raw.compile_kernel;
+pub const waiting = raw.waiting;
 pub const order_window = raw.order_window;
 pub const abi_order = raw.abi_order;
 pub const abi_caller = raw.abi_caller;
@@ -1139,6 +1140,7 @@ const internal_helper_decls = [_][]const u8{
     "ErrFrame",
     "clearRecoveredError",
     "compile_host",
+    "waiting_host",
     "Lineage",
     "CompiledContiguity",
     "failDeviceBox",

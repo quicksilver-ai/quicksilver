@@ -5474,7 +5474,8 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
         var stacked = m.mlx_array_new();
         defer _ = m.mlx_array_free(stacked);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&stacked, st_in, 0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        try std.testing.expect(m.isPendingFileLoadForTest(sa) and m.isPendingFileLoadForTest(sb)); // it waits (#2465)
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(stacked));
         try std.testing.expect(!m.isPendingFileLoadForTest(sa) and !m.isPendingFileLoadForTest(sb));
         try std.testing.expectEqualSlices(f32, &a_vals, m.mlx_array_data_float32(stacked).?[0..4]);
         try std.testing.expectEqualSlices(f32, &b_vals, m.mlx_array_data_float32(stacked).?[4..8]);
@@ -5680,7 +5681,7 @@ test "gpu: #1422 lazy parallel-pread file load across all byte-touching paths, e
         var rv_out = m.mlx_array_new();
         defer _ = m.mlx_array_free(rv_out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&rv_out, rv_view, one, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(rv_out));
         try std.testing.expect(!m.isPendingFileLoadForTest(rv_w));
         try std.testing.expectEqualSlices(f32, &.{ 5.0, 4.25, -1.0, 2.5 }, m.mlx_array_data_float32(rv_out).?[0..4]);
     }

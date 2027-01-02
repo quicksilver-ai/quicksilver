@@ -30,6 +30,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickmlx/src/ops_compositions.zig", .names = import_mlx, .reason = export_bodies },
             .{ .path = "packages/quickmlx/src/random_ext.zig", .names = import_mlx, .reason = export_bodies },
             .{ .path = "packages/quickmlx/src/stock_fft.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/waiting.zig", .names = import_mlx, .reason = export_bodies },
         },
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "failErr" },

@@ -6,6 +6,7 @@ const qs = @import("quicksilver");
 const catalog = @import("quickgroup_catalog");
 const m = @import("quickmlx").mlx;
 const test_operands = @import("qs_test_support").test_operands;
+const WeightFiles = @import("qs_test_support").weight_files.WeightFiles;
 
 const Array = m.mlx_array;
 const Vector = m.mlx_vector_array;
@@ -209,6 +210,16 @@ const Inputs = struct {
             'k' => p.of(u32, &.{ 7, 99 }, &.{2}, .uint32),
             'c' => p.of(f32, v[0..48], &.{ 4, 6 }, .complex64),
             'P' => p.as(&.{ 0.1, 0.4, 0.2, 0.9, 0.5, 0.6 }, &.{6}, .float32),
+            'A' => p.as(v[0..64], &.{ 2, 32 }, .float32),
+            'W' => p.of(u32, &.{ 0x76543210, 0xfedcba98, 0x13579bdf, 0x02468ace, 0x0f1e2d3c, 0x4b5a6978, 0x8796a5b4, 0xc3d2e1f0 }, &.{ 2, 4 }, .uint32), // 4-bit weights
+            'S' => p.as(&.{ 0.5, 0.25 }, &.{ 2, 1 }, .float32),
+            'E' => p.of(u8, &.{ 127, 126 }, &.{ 2, 1 }, .uint8), // scales of the MX formats
+            'B' => p.of(u8, &.{ 0x38, 0xb8, 0x40, 0x3c, 0x00, 0x7e, 0x01, 0x80 }, &.{ 2, 4 }, .uint8),
+            'V' => p.as(v[0..64], &.{ 1, 4, 4, 4, 1 }, .float32),
+            'U' => p.as(v[0..16], &.{ 2, 2, 2, 2, 1 }, .float32),
+            'D' => p.as(v[0..64], &.{ 2, 4, 2, 4 }, .float32), // queries and keys of a gated delta net
+            'F' => p.as(v[0..96], &.{ 2, 4, 4, 3 }, .float32), // and its values
+            'H' => p.as(w[0..32], &.{ 2, 4, 4 }, .float32), // and its gates
             else => unreachable,
         };
     }
@@ -252,8 +263,8 @@ fn check(comptime name: []const u8, comptime in: []const u8, comptime tail: anyt
     }
 }
 
-fn checkEach(comptime names: []const []const u8, comptime ins: []const []const u8, comptime tail: anytype) !void {
-    inline for (names) |n| inline for (ins) |in| try check(n, in, tail, false);
+fn forEach(comptime f: anytype, comptime names: []const []const u8, comptime ins: []const []const u8, comptime tail: anytype) !void {
+    inline for (names) |n| inline for (ins) |in| try f(n, in, tail, false);
 }
 
 const cases1 = .{
@@ -461,49 +472,269 @@ const cases5 = .{
     .{ "mlx_linalg_norm_matrix", "f", .{ "nuc", d(&.{ 0, 1 }), 2, true } },
 };
 
+/// Calls `f(name, inputs, tail, on_cpu)` for the operations of each area: `check`, or `checkUnread` below.
+fn elementwise(comptime f: anytype) !void {
+    try forEach(f, &.{ "mlx_exp", "mlx_tanh", "mlx_cos", "mlx_sin", "mlx_erf", "mlx_expm1", "mlx_arctan", "mlx_sinh", "mlx_cosh", "mlx_arcsinh", "mlx_sigmoid" }, &.{ "f", "u", "t", "n" }, .{});
+    try forEach(f, &.{ "mlx_log", "mlx_log2", "mlx_log10", "mlx_log1p", "mlx_sqrt", "mlx_rsqrt", "mlx_arcsin", "mlx_arccos", "mlx_erfinv", "mlx_arctanh", "mlx_reciprocal", "mlx_degrees", "mlx_radians", "mlx_tan" }, &.{ "p", "j" }, .{});
+    try forEach(f, &.{"mlx_arccosh"}, &.{"j"}, .{});
+    try forEach(f, &.{ "mlx_abs", "mlx_sign", "mlx_negative", "mlx_square", "mlx_floor", "mlx_ceil", "mlx_trunc", "mlx_stop_gradient", "mlx_copy", "mlx_positive", "mlx_logical_not", "mlx_isnan", "mlx_isinf", "mlx_isposinf", "mlx_isneginf", "mlx_isfinite", "mlx_conjugate", "mlx_real", "mlx_imag" }, &.{ "f", "h", "n" }, .{});
+    try forEach(f, &.{ "mlx_add", "mlx_subtract", "mlx_multiply", "mlx_divide", "mlx_maximum", "mlx_minimum", "mlx_logaddexp", "mlx_equal", "mlx_not_equal", "mlx_greater", "mlx_greater_equal", "mlx_less", "mlx_less_equal", "mlx_logical_and", "mlx_logical_or", "mlx_logical_xor", "mlx_arctan2" }, &.{ "fg", "fu", "un", "tz", "fv", "nj" }, .{});
+    try forEach(f, &.{ "mlx_floor_divide", "mlx_remainder", "mlx_power" }, &.{ "pj", "jj", "pz" }, .{});
+    try forEach(f, &.{ "mlx_exp", "mlx_log", "mlx_tanh", "mlx_sqrt", "mlx_abs", "mlx_real", "mlx_imag", "mlx_conjugate", "mlx_negative", "mlx_square", "mlx_isnan", "mlx_isinf", "mlx_isfinite" }, &.{"c"}, .{});
+    try forEach(f, &.{ "mlx_add", "mlx_subtract", "mlx_multiply", "mlx_divide", "mlx_equal" }, &.{ "cc", "cf", "cz" }, .{});
+    try forEach(f, &.{ "mlx_bitwise_and", "mlx_bitwise_or", "mlx_bitwise_xor", "mlx_left_shift", "mlx_right_shift" }, &.{ "jj", "bb" }, .{});
+    inline for (cases1) |c| try f(c[0], c[1], c[2], false);
+}
+
+fn reductions(comptime f: anytype) !void {
+    const names = [_][]const u8{ "mlx_sum", "mlx_prod", "mlx_max", "mlx_min", "mlx_all", "mlx_any", "mlx_mean", "mlx_logsumexp", "mlx_median", "mlx_count_nonzero" };
+    inline for (names) |n| {
+        try forEach(f, &.{n}, &.{ "f", "u" }, .{false});
+        try forEach(f, &.{n ++ "_axis"}, &.{ "f", "t", "Q" }, .{ -1, true });
+        try forEach(f, &.{n ++ "_axes"}, &.{ "3", "b" }, .{ d(&.{ 0, 1 }), 2, false });
+    }
+    try forEach(f, &.{ "mlx_argmax", "mlx_argmin" }, &.{ "f", "u" }, .{false});
+    try forEach(f, &.{ "mlx_argmax_axis", "mlx_argmin_axis" }, &.{ "f", "t", "Q" }, .{ -1, true });
+    try forEach(f, &.{ "mlx_var", "mlx_std" }, &.{ "f", "u", "n" }, .{ false, 1 });
+    try forEach(f, &.{ "mlx_var_axis", "mlx_std_axis" }, &.{ "f", "t" }, .{ 0, true, 0 });
+    try forEach(f, &.{ "mlx_var_axes", "mlx_std_axes" }, &.{"3"}, .{ d(&.{ 0, 2 }), 2, false, 0 });
+    try forEach(f, &.{ "mlx_cumsum_axis", "mlx_cumprod_axis" }, &.{ "f", "t" }, .{ 1, false, true, no_dtype });
+    try forEach(f, &.{ "mlx_cumsum", "mlx_cumprod" }, &.{"f"}, .{ true, false, no_dtype });
+    try forEach(f, &.{ "mlx_cummax", "mlx_cummin", "mlx_logcumsumexp" }, &.{"f"}, .{ false, true });
+    try forEach(f, &.{ "mlx_cummax_axis", "mlx_cummin_axis", "mlx_logcumsumexp_axis" }, &.{"n"}, .{ 0, false, true });
+    inline for (cases2) |c| try f(c[0], c[1], c[2], false);
+}
+
+fn shapesAndIndices(comptime f: anytype) !void {
+    try forEach(f, &.{ "mlx_transpose", "mlx_zeros_like", "mlx_ones_like", "mlx_matrix_transpose", "mlx_sort", "mlx_argsort", "mlx_squeeze" }, &.{ "f", "n", "t" }, .{});
+    inline for (cases3) |c| try f(c[0], c[1], c[2], false);
+}
+
+fn products(comptime f: anytype) !void {
+    inline for (cases4) |c| try f(c[0], c[1], c[2], false);
+}
+
+fn linalgOnCpu(comptime f: anytype) !void {
+    inline for (cases5) |c| try f(c[0], c[1], c[2], true);
+}
+
 test "gpu: #1351 compiled elementwise operations match direct calls" {
-    try checkEach(&.{ "mlx_exp", "mlx_tanh", "mlx_cos", "mlx_sin", "mlx_erf", "mlx_expm1", "mlx_arctan", "mlx_sinh", "mlx_cosh", "mlx_arcsinh", "mlx_sigmoid" }, &.{ "f", "u", "t", "n" }, .{});
-    try checkEach(&.{ "mlx_log", "mlx_log2", "mlx_log10", "mlx_log1p", "mlx_sqrt", "mlx_rsqrt", "mlx_arcsin", "mlx_arccos", "mlx_erfinv", "mlx_arctanh", "mlx_reciprocal", "mlx_degrees", "mlx_radians", "mlx_tan" }, &.{ "p", "j" }, .{});
-    try checkEach(&.{"mlx_arccosh"}, &.{"j"}, .{});
-    try checkEach(&.{ "mlx_abs", "mlx_sign", "mlx_negative", "mlx_square", "mlx_floor", "mlx_ceil", "mlx_trunc", "mlx_stop_gradient", "mlx_copy", "mlx_positive", "mlx_logical_not", "mlx_isnan", "mlx_isinf", "mlx_isposinf", "mlx_isneginf", "mlx_isfinite", "mlx_conjugate", "mlx_real", "mlx_imag" }, &.{ "f", "h", "n" }, .{});
-    try checkEach(&.{ "mlx_add", "mlx_subtract", "mlx_multiply", "mlx_divide", "mlx_maximum", "mlx_minimum", "mlx_logaddexp", "mlx_equal", "mlx_not_equal", "mlx_greater", "mlx_greater_equal", "mlx_less", "mlx_less_equal", "mlx_logical_and", "mlx_logical_or", "mlx_logical_xor", "mlx_arctan2" }, &.{ "fg", "fu", "un", "tz", "fv", "nj" }, .{});
-    try checkEach(&.{ "mlx_floor_divide", "mlx_remainder", "mlx_power" }, &.{ "pj", "jj", "pz" }, .{});
-    try checkEach(&.{ "mlx_exp", "mlx_log", "mlx_tanh", "mlx_sqrt", "mlx_abs", "mlx_real", "mlx_imag", "mlx_conjugate", "mlx_negative", "mlx_square", "mlx_isnan", "mlx_isinf", "mlx_isfinite" }, &.{"c"}, .{});
-    try checkEach(&.{ "mlx_add", "mlx_subtract", "mlx_multiply", "mlx_divide", "mlx_equal" }, &.{ "cc", "cf", "cz" }, .{});
-    try checkEach(&.{ "mlx_bitwise_and", "mlx_bitwise_or", "mlx_bitwise_xor", "mlx_left_shift", "mlx_right_shift" }, &.{ "jj", "bb" }, .{});
-    inline for (cases1) |c| try check(c[0], c[1], c[2], false);
+    try elementwise(check);
 }
 
 test "gpu: #1351 compiled reductions match direct calls" {
-    const names = [_][]const u8{ "mlx_sum", "mlx_prod", "mlx_max", "mlx_min", "mlx_all", "mlx_any", "mlx_mean", "mlx_logsumexp", "mlx_median", "mlx_count_nonzero" };
-    inline for (names) |n| {
-        try checkEach(&.{n}, &.{ "f", "u" }, .{false});
-        try checkEach(&.{n ++ "_axis"}, &.{ "f", "t", "Q" }, .{ -1, true });
-        try checkEach(&.{n ++ "_axes"}, &.{ "3", "b" }, .{ d(&.{ 0, 1 }), 2, false });
-    }
-    try checkEach(&.{ "mlx_argmax", "mlx_argmin" }, &.{ "f", "u" }, .{false});
-    try checkEach(&.{ "mlx_argmax_axis", "mlx_argmin_axis" }, &.{ "f", "t", "Q" }, .{ -1, true });
-    try checkEach(&.{ "mlx_var", "mlx_std" }, &.{ "f", "u", "n" }, .{ false, 1 });
-    try checkEach(&.{ "mlx_var_axis", "mlx_std_axis" }, &.{ "f", "t" }, .{ 0, true, 0 });
-    try checkEach(&.{ "mlx_var_axes", "mlx_std_axes" }, &.{"3"}, .{ d(&.{ 0, 2 }), 2, false, 0 });
-    try checkEach(&.{ "mlx_cumsum_axis", "mlx_cumprod_axis" }, &.{ "f", "t" }, .{ 1, false, true, no_dtype });
-    try checkEach(&.{ "mlx_cumsum", "mlx_cumprod" }, &.{"f"}, .{ true, false, no_dtype });
-    try checkEach(&.{ "mlx_cummax", "mlx_cummin", "mlx_logcumsumexp" }, &.{"f"}, .{ false, true });
-    try checkEach(&.{ "mlx_cummax_axis", "mlx_cummin_axis", "mlx_logcumsumexp_axis" }, &.{"n"}, .{ 0, false, true });
-    inline for (cases2) |c| try check(c[0], c[1], c[2], false);
+    try reductions(check);
 }
 
 test "gpu: #1351 compiled shape and index operations match direct calls" {
-    try checkEach(&.{ "mlx_transpose", "mlx_zeros_like", "mlx_ones_like", "mlx_matrix_transpose", "mlx_sort", "mlx_argsort", "mlx_squeeze" }, &.{ "f", "n", "t" }, .{});
-    inline for (cases3) |c| try check(c[0], c[1], c[2], false);
+    try shapesAndIndices(check);
 }
 
 test "gpu: #1351 compiled products, series, random numbers and norms match direct calls" {
-    inline for (cases4) |c| try check(c[0], c[1], c[2], false);
+    try products(check);
 }
 
 test "gpu: #1351 compiled linalg calls, whose shapes come from a rule, match direct calls" {
-    inline for (cases5) |c| try check(c[0], c[1], c[2], true);
+    try linalgOnCpu(check);
+}
+
+// ── The same operations on weights that nobody has read (#2465) ──────────────
+
+/// Operations that `checkUnread` does not call, with the reason.
+const not_called_unread = [_][]const u8{
+    "mlx_depends", // gives its inputs themselves
+    "mlx_fft_fftn", "mlx_fft_ifftn", "mlx_fft_rfftn", "mlx_fft_irfftn", // complex64, which is read at the load and has no pending form
+    "mlx_fast_metal_kernel_apply", // needs a kernel: unread_weights.zig
+    "mlx_fast_cuda_kernel_apply", // always refuses
+};
+
+const G32: m.mlx_optional_int = .{ .value = 32, .has_value = true };
+const B4: m.mlx_optional_int = .{ .value = 4, .has_value = true };
+const ROPE_BASE: m.mlx_optional_float = .{ .value = 10000, .has_value = true };
+
+/// Operations that are not in the lists above, or not with what loaders give them.
+const unread_cases = .{
+    .{ "mlx_zeros_like_dtype", "f", .{.int32} },
+    .{ "mlx_ones_like_dtype", "f", .{.int32} },
+    .{ "mlx_astype", "h", .{.float32} },
+    .{ "mlx_astype", "t", .{.bfloat16} },
+    .{ "mlx_view", "B", .{.uint32} },
+    .{ "mlx_from_fp8", "B", .{.float32} },
+    .{ "mlx_from_fp8", "B", .{.bfloat16} },
+    .{ "mlx_quantize", "A", .{ G32, B4, "affine" } },
+    .{ "mlx_quantize", "A", .{ no_int, no_int, "mxfp4" } },
+    .{ "mlx_dequantize", "WSS", .{ G32, B4, "affine", no_dtype } },
+    .{ "mlx_dequantize", "WE", .{ no_int, no_int, "mxfp4", no_dtype } },
+    .{ "mlx_quantized_matmul", "AWSS", .{ true, G32, B4, "affine" } },
+    .{ "mlx_quantized_matmul_global_scale", "AWSS", .{ true, G32, B4, "affine" } },
+    .{ "mlx_qqmm", "AWE", .{ G32, B4, "mxfp4" } },
+    .{ "mlx_fast_rope", "C", .{ 6, false, ROPE_BASE, 1.0, 0 } },
+    .{ "mlx_fast_scaled_dot_product_attention", "CCC", .{ 0.5, "", false } },
+    .{ "mlx_fast_scaled_dot_product_attention_window", "CCC", .{ 0.5, -1, "", false } },
+    .{ "mlx_fast_cross_entropy", "Al", .{} },
+    .{ "mlx_fast_gated_delta_update", "DDFHH", .{} },
+    .{ "mlx_fast_gated_delta_update_states", "DDFHH", .{ false, 0, false } },
+    .{ "mlx_conv3d", "VU", .{ 1, 1, 1, 0, 0, 0, 1, 1, 1, 1 } },
+    .{ "mlx_conv_transpose1d", "33", .{ 1, 0, 1, 0, 1 } },
+    .{ "mlx_conv_transpose2d", "CK", .{ 1, 1, 0, 0, 1, 1, 0, 0, 1 } },
+    .{ "mlx_conv_transpose3d", "VU", .{ 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1 } },
+    .{ "mlx_fft_fftshift", "f", .{ d(&.{0}), 1 } },
+    .{ "mlx_fft_ifftshift", "f", .{ d(&.{1}), 1 } },
+    .{ "mlx_unique", "n", .{ 24, false, false, false } },
+};
+
+/// What `checkUnread` keeps between its calls. It goes on after a fault, so that one run lists all.
+const Unread = struct {
+    files: WeightFiles,
+    saved: [128]bool = @splat(false),
+    /// Operations that gave a result at least once.
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    n_calls: usize = 0,
+    n_bad: usize = 0,
+
+    var now: *Unread = undefined;
+
+    fn bad(self: *Unread, comptime name: []const u8, comptime in: []const u8, comptime what: []const u8, args: anytype) void {
+        self.n_bad += 1;
+        std.debug.print("{s}({s}): " ++ what ++ "\n", .{ name, in } ++ args);
+    }
+
+    /// The inputs of these letters, each from a file of its own. The caller's pool frees them.
+    fn load(self: *Unread, p: *Pool, comptime in: []const u8, out: *[in.len]Array) !void {
+        for (in, out) |letter, *o| {
+            // Only 't' is no dense array: the transpose of 'm'.
+            const from = if (letter == 't') 'm' else letter;
+            if (!self.saved[from]) {
+                var inputs: Inputs = .{};
+                defer inputs.pool.deinit();
+                try self.files.save(&.{from}, &.{try inputs.get(from)});
+                self.saved[from] = true;
+            }
+            var loaded: [1]Array = undefined;
+            try self.files.load(&.{from}, &loaded);
+            o.* = p.keep(loaded[0]);
+            if (letter == 't') {
+                var x: Array = .{};
+                try ok(m.mlx_transpose(&x, o.*, gpu()));
+                o.* = p.keep(x);
+            }
+        }
+    }
+
+    const Given = struct {
+        n: ?usize = null,
+        arrays: [8]Array = undefined,
+        text: [1024]u8 = undefined,
+        text_len: usize = 0,
+
+        /// Why the call was refused, if `n` is null.
+        fn refusal(self: *const Given) []const u8 {
+            return self.text[0..self.text_len];
+        }
+    };
+
+    fn call(p: *Pool, comptime name: []const u8, comptime tail: anytype, in: []const Array, comptime n_in: usize) !Given {
+        const args = m.mlx_vector_array_new_data(in.ptr, in.len);
+        defer _ = m.mlx_vector_array_free(args);
+        var res = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(res);
+        var out: Given = .{};
+        m.installErrorHandler();
+        _ = m.takeError(&out.text); // an earlier call may have left one
+        if (Body(name, n_in, tail, false).call(&res, args, null) != 0) {
+            out.text_len = if (m.takeError(&out.text)) |t| t.len else 0;
+            return out;
+        }
+        out.n = m.mlx_vector_array_size(res);
+        for (out.arrays[0..out.n.?], 0..) |*o, i| {
+            var a: Array = .{};
+            try ok(m.mlx_vector_array_get(&a, res, i));
+            o.* = p.keep(a);
+        }
+        return out;
+    }
+};
+
+fn activeMemory() usize {
+    var n: usize = 0;
+    _ = m.mlx_get_active_memory(&n);
+    return n;
+}
+
+/// The operation reads and allocates nothing, and its result has the bits of the same call on weights that were read first.
+fn checkUnread(comptime name: []const u8, comptime in: []const u8, comptime tail: anytype, comptime on_cpu: bool) !void {
+    const u = Unread.now;
+    if (on_cpu or in.len == 0 or comptime (m.waiting.neverWaits(name) or std.mem.indexOfScalar(u8, in, 'c') != null)) {
+        // Linear algebra runs on the CPU stream alone, and calls there read at once.
+        if (on_cpu) try u.seen.put(std.testing.allocator, name, {});
+        return;
+    }
+    u.n_calls += 1;
+    errdefer std.debug.print("{s}({s})\n", .{ name, in });
+
+    var p: Pool = .{};
+    defer p.deinit();
+    var read: [in.len]Array = undefined;
+    try u.load(&p, in, &read);
+    for (read) |a| try ok(m.mlx_array_eval(a));
+    const want = try Unread.call(&p, name, tail, &read, in.len);
+    if (want.n != null) try u.seen.put(std.testing.allocator, name, {});
+
+    var unread: [in.len]Array = undefined;
+    try u.load(&p, in, &unread);
+    const early = m.waiting.ran_early.load(.monotonic);
+    const before = activeMemory();
+    for (0..2) |round| {
+        var results: Pool = .{};
+        defer results.deinit();
+        const got = try Unread.call(&results, name, tail, &unread, in.len);
+        if (!std.meta.eql(want.n, got.n)) return u.bad(name, in, "gives {?d} results and not {?d}: {s}", .{ got.n, want.n, got.refusal() });
+        const n = want.n orelse {
+            if (!std.mem.eql(u8, want.refusal(), got.refusal())) u.bad(name, in, "refuses with '{s}' and not with '{s}'", .{ got.refusal(), want.refusal() });
+            return;
+        };
+        if (m.waiting.ran_early.load(.monotonic) != early) return u.bad(name, in, "tried to read while only shapes were asked for", .{});
+        for (unread) |a| if (!m.isPendingFileLoadForTest(a)) return u.bad(name, in, "has read a weight", .{});
+        const after = activeMemory();
+        if (after != before) return u.bad(name, in, "has allocated {d} bytes", .{after -% before});
+        if (round == 0) continue; // dropped, and nothing was read
+        for (want.arrays[0..n], got.arrays[0..n]) |x, y| {
+            sameArray(&results, x, y) catch |err| return u.bad(name, in, "gives another result: {s}", .{@errorName(err)});
+        }
+    }
+}
+
+fn takesArrays(comptime name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, "mlx_") or std.mem.startsWith(u8, name, "mlx_io_") or std.mem.startsWith(u8, name, "mlx_map_")) return false;
+    const info = @typeInfo(@TypeOf(m.compile_trace.declared(m, name)));
+    if (info != .@"fn" or info.@"fn".return_type != c_int) return false;
+    if (!m.compile_trace.isRecorded(name, @TypeOf(m.compile_trace.declared(m, name)))) return false;
+    for (info.@"fn".param_types) |P| if (P.? == Array or P.? == Vector) return true;
+    return false;
+}
+
+test "gpu: #2465 every operation on unread weights waits, and gives the bits of weights that were read first" {
+    defer m.shutdown();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var u: Unread = .{ .files = .{ .folder = &tmp.sub_path } };
+    defer u.seen.deinit(std.testing.allocator);
+    Unread.now = &u;
+    try elementwise(checkUnread);
+    try reductions(checkUnread);
+    try shapesAndIndices(checkUnread);
+    try products(checkUnread);
+    try linalgOnCpu(checkUnread);
+    inline for (unread_cases) |c| try checkUnread(c[0], c[1], c[2], false);
+
+    @setEvalBranchQuota(2_000_000);
+    for (not_called_unread) |n| try u.seen.put(std.testing.allocator, n, {});
+    inline for (@typeInfo(m).@"struct".decl_names) |n| {
+        if (comptime !takesArrays(n) or m.waiting.neverWaits(n)) continue;
+        if (!u.seen.contains(n)) u.bad(n, "", "no case of this test gives a result", .{});
+    }
+    std.debug.print("#2465: {d} calls on unread weights, {d} faults\n", .{ u.n_calls, u.n_bad });
+    try expectEqual(@as(usize, 0), u.n_bad);
 }
 
 // ── MLX's groups and kernels ─────────────────────────────────────────────────
@@ -1165,18 +1396,18 @@ test "gpu: #1351 shapeless compiled calls use MLX's shape rules" {
 /// What MLX 0.33.0 builds from a primitive without a shape rule, by function, and the first such primitive. In a shapeless
 /// function it refuses these and nothing else.
 const refused_shapeless = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "mlx_view", "View" },                      .{ "mlx_as_strided", "AsStrided" },         .{ "mlx_eye", "Scatter" },
-    .{ "mlx_identity", "Scatter" },               .{ "mlx_diff", "Slice" },                   .{ "mlx_flip", "Slice" },
-    .{ "mlx_flip_axis", "Slice" },                .{ "mlx_flip_axes", "Slice" },              .{ "mlx_slice", "Slice" },
-    .{ "mlx_topk", "Slice" },                     .{ "mlx_topk_axis", "Slice" },              .{ "mlx_roll", "Split" },
-    .{ "mlx_roll_axis", "Split" },                .{ "mlx_roll_axes", "Split" },              .{ "mlx_split", "Split" },
-    .{ "mlx_split_sections", "Split" },           .{ "mlx_unstack", "Split" },                .{ "mlx_unstack_axis", "Split" },
-    .{ "mlx_linalg_cross", "Split" },             .{ "mlx_block_masked_mm", "BlockMaskedMM" }, .{ "mlx_random_bits", "RandomBits" },
-    .{ "mlx_random_uniform", "RandomBits" },      .{ "mlx_random_normal", "RandomBits" },     .{ "mlx_random_normal_broadcast", "RandomBits" },
-    .{ "mlx_random_truncated_normal", "RandomBits" }, .{ "mlx_random_bernoulli", "RandomBits" }, .{ "mlx_random_randint", "RandomBits" },
-    .{ "mlx_random_gumbel", "RandomBits" },       .{ "mlx_random_laplace", "RandomBits" },    .{ "mlx_random_categorical", "RandomBits" },
-    .{ "mlx_random_categorical_shape", "RandomBits" }, .{ "mlx_random_categorical_num_samples", "RandomBits" }, .{ "mlx_random_permutation", "RandomBits" },
-    .{ "mlx_random_permutation_arange", "RandomBits" }, .{ "mlx_random_split", "RandomBits" }, .{ "mlx_random_split_num", "RandomBits" },
+    .{ "mlx_view", "View" },                            .{ "mlx_as_strided", "AsStrided" },                      .{ "mlx_eye", "Scatter" },
+    .{ "mlx_identity", "Scatter" },                     .{ "mlx_diff", "Slice" },                                .{ "mlx_flip", "Slice" },
+    .{ "mlx_flip_axis", "Slice" },                      .{ "mlx_flip_axes", "Slice" },                           .{ "mlx_slice", "Slice" },
+    .{ "mlx_topk", "Slice" },                           .{ "mlx_topk_axis", "Slice" },                           .{ "mlx_roll", "Split" },
+    .{ "mlx_roll_axis", "Split" },                      .{ "mlx_roll_axes", "Split" },                           .{ "mlx_split", "Split" },
+    .{ "mlx_split_sections", "Split" },                 .{ "mlx_unstack", "Split" },                             .{ "mlx_unstack_axis", "Split" },
+    .{ "mlx_linalg_cross", "Split" },                   .{ "mlx_block_masked_mm", "BlockMaskedMM" },             .{ "mlx_random_bits", "RandomBits" },
+    .{ "mlx_random_uniform", "RandomBits" },            .{ "mlx_random_normal", "RandomBits" },                  .{ "mlx_random_normal_broadcast", "RandomBits" },
+    .{ "mlx_random_truncated_normal", "RandomBits" },   .{ "mlx_random_bernoulli", "RandomBits" },               .{ "mlx_random_randint", "RandomBits" },
+    .{ "mlx_random_gumbel", "RandomBits" },             .{ "mlx_random_laplace", "RandomBits" },                 .{ "mlx_random_categorical", "RandomBits" },
+    .{ "mlx_random_categorical_shape", "RandomBits" },  .{ "mlx_random_categorical_num_samples", "RandomBits" }, .{ "mlx_random_permutation", "RandomBits" },
+    .{ "mlx_random_permutation_arange", "RandomBits" }, .{ "mlx_random_split", "RandomBits" },                   .{ "mlx_random_split_num", "RandomBits" },
 });
 
 /// A shapeless compiled call gives what the function gives, or the refusal of primitive `refused`.
@@ -2707,7 +2938,8 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
                 _ = qos.pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY
             }
             self.started.store(true, .release);
-            self.pipe = catalog.precompiled_catalog.compileUnitFcBackground(&self.ctx.pipelines,
+            self.pipe = catalog.precompiled_catalog.compileUnitFcBackground(
+                &self.ctx.pipelines,
                 self.ctx.dev,
                 .msl,
                 self.src,
@@ -2728,7 +2960,8 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     }
     var ts_wait: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
     _ = std.c.nanosleep(&ts_wait, null);
-    const fg_pipe = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
+    const fg_pipe = try catalog.precompiled_catalog.compileUnitFc(
+        &ctx.pipelines,
         ctx.dev,
         .msl,
         unique_bg_src,

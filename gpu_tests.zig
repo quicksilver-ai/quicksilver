@@ -35,6 +35,7 @@ comptime {
     _ = @import("packages/quickgroup-fusion/test/gpu/fusion.zig");
     _ = @import("packages/quickmlx/test/gpu/fusion_mlx.zig");
     _ = @import("packages/quickmlx/test/gpu/mlx_compile.zig");
+    _ = @import("packages/quickmlx/test/gpu/unread_weights.zig");
     _ = @import("packages/quickgroup-nax-bf16/test/gpu/fusion_nax_bf16.zig");
     _ = @import("packages/quickgroup-nax-int8/test/gpu/fusion_nax_int8.zig");
     _ = @import("packages/quickgroup-fusion/test/gpu/fusion_x.zig");
