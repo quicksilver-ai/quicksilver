@@ -1076,6 +1076,7 @@ pub const layer_norm_contract: op_contract.OpContract(
             .in_place_with = @backingInt(LayerNormArg.x),
         },
     }),
+    .index = .initFill(.{ .width = .u32, .counts = .elements_and_reach }),
     .kernels = .init(.{
         .metal_bf16 = &.{ "layer_normbfloat16", "layer_norm_loopedbfloat16" },
         .metal_f16 = &.{ "layer_normfloat16", "layer_norm_loopedfloat16" },

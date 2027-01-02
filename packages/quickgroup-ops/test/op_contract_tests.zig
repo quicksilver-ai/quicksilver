@@ -2725,6 +2725,12 @@ test "op_contract #504: layerNorm, gelu, geluApprox, placeLastDimU16 & full_nax_
         CountingMock.resetCounts();
         try ops_host.ops.layerNorm(dev, &cache, &enc, x, w_bcast, null, out, 1e-6);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        // Strided weight whose reach (axis_size - 1) * stride overflows 32-bit kernel indexing is refused.
+        var w_reach_overflow = w;
+        w_reach_overflow.strides[0] = 4_000_000;
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.ElementLimitExceeded, ops_host.ops.layerNorm(dev, &cache, &enc, x, w_reach_overflow, null, out, 1e-6));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
         // Looped variant when D > 6656.
         CountingMock.resetCounts();
         const xl = makeBufTensor(0x50000, 0, &.{ 2, 7000 }, .float16);
