@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -2110,6 +2111,130 @@ def publish_needs_the_installed_shim(p: Project) -> None:
     assert r.returncode == 0, f"publish refuses the new shim after an install: {messages(r)}"
 
 
+# #2090: a command that qpk prints runs as the user pastes it, without another option. `Project.run` passes
+# `--endpoint cpu`, and without it qpk takes metal here, so a printed command that leaves the target out
+# works on the other section.
+def pasted(p: Project, command: str) -> subprocess.CompletedProcess:
+    env = {**p.env, "PATH": f"{Path(p.qpk).parent}:{p.env['PATH']}"}
+    return subprocess.run(["sh", "-c", command], cwd=p.dir, env=env, capture_output=True, text=True, timeout=120)
+
+
+def last_advice(r: subprocess.CompletedProcess) -> str:
+    found = re.findall(r"run `([^`]+)`", r.stderr)
+    assert found, f"no command in the output: {messages(r)}"
+    return found[-1]
+
+
+def approval_remedy(r: subprocess.CompletedProcess) -> str:
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), messages(r)
+    return r.stderr.split("on a TTY, or run:\n  ")[1].splitlines()[0]
+
+
+def locked_names(p: Project, backend: str) -> set[str]:
+    """The packages of the lock sections of one backend."""
+    names, section = set(), ""
+    for line in (p.dir / "quickpack.lock").read_text().splitlines():
+        if m := re.match(r"^  (\S+):$", line):
+            section = m.group(1)
+        elif (m := re.match(r"^      ([^\s:]+):$", line)) and section.startswith(backend + "/"):
+            names.add(m.group(1))
+    return names
+
+
+def printed_lock_for_a_missing_section(p: Project) -> None:
+    """command_error NoSectionForBackend: the lock has only the section of metal."""
+    p.depend("a")
+    p.ok("lock", "--endpoint", "metal")
+    r = p.run("install", "--frozen")
+    assert r.returncode != 0, messages(r)
+    command = last_advice(r)
+    r = pasted(p, command)
+    assert r.returncode == 0, f"{command}: {messages(r)}"
+    p.ok("verify")
+
+
+def printed_repair_of_a_missing_file(p: Project) -> None:
+    """command_error HashMismatch: `qpk clean && qpk install --frozen` installs the section of the command."""
+    p.depend("a")
+    p.ok("install")
+    p.file("a", "data").unlink()
+    r = p.run("verify")
+    assert r.returncode != 0, "verify accepts a missing file"
+    command = last_advice(r)
+    r = pasted(p, command)
+    assert r.returncode == 0, f"{command}: {messages(r)}"
+    assert p.file("a", "data").read_text() == "v1\n", f"{command} did not put the file back"
+    p.ok("verify")
+
+
+def printed_approval_of_the_project(p: Project) -> None:
+    """fetcher requirePermits without a remedy of the command: the approval is for the target of the install."""
+    p.depend("a", BUILD)
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), messages(r)
+    command = r.stderr.split("on a TTY, or run ")[1].split("`")[1]
+    r = pasted(p, command)
+    assert r.returncode == 0, f"{command}: {messages(r)}"
+    p.ok("install")
+    assert p.file("a", "marker").exists(), f"{command} did not approve the build"
+
+
+def printed_approval_of_a_new_package(p: Project) -> None:
+    """The remedy of `qpk install <spec>`: it approves and installs the package for the target of the install."""
+    pkg = p.package("b")
+    (pkg / "quickpack.yaml").write_text(
+        "package:\n  name: b\n  version: 0.1.0\n  license: MIT\n"
+        "entrypoints:\n  default:\n    library: marker\n    symbol: b_init\n    build: echo one > marker\n"
+    )
+    command = approval_remedy(p.run("install", f"path:{pkg}"))
+    r = pasted(p, command)
+    assert r.returncode == 0, f"{command}: {messages(r)}"
+    assert p.file("pkg-b", "marker").exists(), f"{command} did not build the package"
+    p.ok("verify")
+
+
+def printed_approval_of_a_user_update(p: Project) -> None:
+    """The reported case: `qpk update -g <name>` without a terminal."""
+    p.ok("add", "-g", "--no-install", f"path:{p.package('a')}", "--build", BUILD)
+    p.ok("approve", "-g", "pkg-a")
+    p.ok("install", "-g")
+    manifest = p.root / "home/global/quickpack.yaml"
+    manifest.write_text(manifest.read_text().replace(BUILD, "echo two > marker"))
+    command = approval_remedy(p.run("update", "-g", "pkg-a"))
+    r = pasted(p, command)
+    assert r.returncode == 0, f"{command}: {messages(r)}"
+    marker = p.root / "home/global/.quickpack/libs/pkg-a/marker"
+    assert marker.read_text() == "two\n", f"{command} did not build the new command"
+    p.ok("verify", "-g")
+
+
+def printed_approval_of_a_user_add(p: Project) -> None:
+    """`qpk add -g --name --build` without a terminal: the printed approval is for exactly that build."""
+    pkg = p.package("b")
+    command = approval_remedy(p.run("add", "-g", "--name", "tool", "--build", BUILD, f"path:{pkg}"))
+    r = pasted(p, command)
+    assert r.returncode == 0, f"{command}: {messages(r)}"
+    marker = p.root / "home/global/.quickpack/libs/tool/marker"
+    assert marker.exists() and marker.read_text() == "one\n", f"{command} did not add and build 'tool'"
+    p.ok("verify", "-g")
+
+
+def printed_weight_uninstall_keeps_other_sections(p: Project) -> None:
+    """main.zig cmdUninstallWeight --keep-cache: the printed uninstall leaves the weight of metal alone."""
+    p.depend("w", kind="weights")
+    for target in (("--endpoint", "metal"), ()):
+        p.ok("install", *target)
+        p.ok("install", "--weight", "w", *target)
+    assert "w" in locked_names(p, "metal") and "w" in locked_names(p, "cpu"), (p.dir / "quickpack.lock").read_text()
+    r = p.run("uninstall", "--weight", "w", "--keep-cache")
+    assert r.returncode == 0, messages(r)
+    command = r.stderr.split("to free the disk space, run: ")[1].splitlines()[0].removesuffix(")")
+    # Not `&&` in the command: the uninstall may find nothing to do, and the store is cleared after it.
+    pasted(p, command)
+    assert "w" in locked_names(p, "metal"), f"{command} uninstalled the weight of metal"
+    assert "w" not in locked_names(p, "cpu"), "the weight of cpu is back"
+
+
 CASES = (
     update_keeps_builds,
     named_update_keeps_builds,
@@ -2204,6 +2329,13 @@ CASES = (
     table_of_two_weight_packs,
     publish_needs_the_locked_files,
     publish_needs_the_installed_shim,
+    printed_lock_for_a_missing_section,
+    printed_repair_of_a_missing_file,
+    printed_approval_of_the_project,
+    printed_approval_of_a_new_package,
+    printed_approval_of_a_user_update,
+    printed_approval_of_a_user_add,
+    printed_weight_uninstall_keeps_other_sections,
 )
 
 

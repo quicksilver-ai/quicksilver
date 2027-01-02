@@ -1039,6 +1039,29 @@ printf 'pub const tampered = 2;\n' >> "$tamper_dir/.quickpack/libs/dep/dep.zig"
 expect_blocked "TAMPER-publish-hash-mismatch" "$tamper_dir" "HashMismatch" "$qpk" publish --check
 expect_blocked "TAMPER-licenses-hash-mismatch" "$tamper_dir" "HashMismatch" "$qpk" licenses
 
+# #2090: after the refresh, the printed `qpk publish` runs as pasted, with the options of the first one.
+again_dir="$work/scope-notices-again"
+make_pub_dep_repo "$again_dir" ""
+printf ' ' >> "$again_dir/THIRD_PARTY_NOTICES.md"
+git_fixture "$again_dir" commit -qam "drift 1 byte in notices"
+expect_blocked "REMEDY-publish-again-refresh" "$again_dir" "refreshed THIRD_PARTY_NOTICES.md" "$qpk" publish --apply --tag-only
+# shellcheck disable=SC2016  # the backquotes are in the printed text
+again_cmd=$(sed -n 's/.*and re-run `\(qpk [^`]*\)`$/\1/p' "$work/case.log")
+git_fixture "$again_dir" commit -qam "commit refreshed notices"
+mkdir -p "$work/again-path"
+ln -sf "$qpk" "$work/again-path/qpk"
+again_rc=0
+(cd "$again_dir" && PATH="$work/again-path:$PATH" GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid \
+    GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid sh -c "$again_cmd") >"$work/case.log" 2>&1 || again_rc=$?
+if [[ -z "$again_cmd" || "$again_rc" -ne 0 || -z "$(git_fixture "$again_dir" tag -l)" ]]; then
+    echo "FAIL [REMEDY-publish-again]: '$again_cmd' (rc=$again_rc) did not make the local tag" >&2
+    cat "$work/case.log" >&2
+    fail_count=$((fail_count + 1))
+else
+    echo "PASS [REMEDY-publish-again]"
+    pass_count=$((pass_count + 1))
+fi
+
 echo "test-qpk-license-gate: $pass_count passed, $fail_count failed"
 if [[ "$fail_count" -ne 0 ]]; then
     exit 1

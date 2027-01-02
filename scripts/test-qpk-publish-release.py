@@ -786,6 +786,21 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
     down.clear()
     assert run_cmd([qpk, "registry", "add", "demo/monorepo"], cwd=repo_dir, env=env).stdout == "added demo/monorepo\n"
 
+    # #2090: the printed listing, pasted as it is, signs with the key of the release, not with the selected one.
+    run_cmd([qpk, "key", "generate", "release"], cwd=repo_dir, env=env)
+    release_fp = run_cmd([qpk, "key", "show", "release"], cwd=repo_dir, env=env).stdout.split("fingerprint: ")[1].strip()
+    org["principals"].append({"key": "r", "fingerprint": release_fp, "role": "member", "alias": "", "addedAt": None})
+    org["repos"].clear()
+    asked.clear()
+    commit("1.0.1")
+    down.append("/api/challenge")
+    r = publish(*apply, "--sign-key", str(Path(home, ".config/qpk/keys/release")), message="to list it, run `")
+    command = r.stderr.split("to list it, run `")[1].split("`")[0]
+    down.clear()
+    pasted = subprocess.run(["sh", "-c", command], cwd=repo_dir, env=env | {"PATH": f"{Path(qpk).parent}:{env['PATH']}"},
+                            capture_output=True, text=True, timeout=120)
+    assert pasted.returncode == 0 and [a["actor"] for a in asked] == [release_fp], f"{command}: {asked}\n{pasted.stderr}"
+
     org["repos"].clear()
     asked.clear()
     commit("1.1.0")
@@ -3621,6 +3636,25 @@ def main():
 
         t15l_case("kept package in an update", kept_package_update)
 
+        # #2090: pasted as printed, the update takes the signed files in the section of the command. Without
+        # `--endpoint cpu` this device gets metal.
+        def kept_package_update_pasted():
+            env = known | {"QPK_DEVICE": "apple-m4"}
+            project = t15l_project("kept-pasted", t15l_edge("pkg-three", f"rev: {three_head}"), t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'))
+            t15l_run(project, env, "lock")
+            t15l_run(project, env, "install")
+            t15l_write(os.path.join(work, "t15l-kept-pasted-1"), "local-1", t15l_edge("pkg-three", 'version: "^0.1.0"'))
+            r = t15l_run(project, env, "update", "local-1", refused=("'pkg-three' in 'local-1' needs the signed release",))
+            command = r.stderr.split("To take the signed files, run `")[1].split("`")[0]
+            pasted = subprocess.run(["sh", "-c", command], cwd=project, env=env | {"PATH": f"{os.path.dirname(qpk)}:{env['PATH']}"},
+                                    capture_output=True, text=True, timeout=120)
+            assert pasted.returncode == 0, (command, pasted.stderr)
+            cpu = re.search(r"^  cpu/\S+:\n(?:(?: {3,}.*)?\n)*", t15l_lock_text(project), re.M)
+            assert cpu and "tag: pkg-three-v0.1.0" in cpu.group(0), (command, t15l_lock_text(project))
+            t15l_run(project, env, "install", "--frozen")
+
+        t15l_case("kept package in an update, pasted", kept_package_update_pasted)
+
         def kept_package_approve():
             project = t15l_project("kept-approve", t15l_edge("pkg-three", f"rev: {three_head}"))
             t15l_run(project, known, "install")
@@ -4787,6 +4821,11 @@ def main():
         # T23 (#2090): a release cannot follow each setting of a dependency, and qpk says which.
         files_note = "qpk: pkg-layout-both: 'docs/extra' under files: is not installed; the archive of the release does not hold it"
         build_note = "qpk: pkg-layout-both: its build: does not run, because the release has a ready-built archive"
+
+        def lock_text_t23(project):
+            with open(os.path.join(project, "quickpack.lock")) as f:
+                return f.read()
+
         for host in ("a", "c"):
             env = t14_env.copy()
             env["HOME"] = os.path.join(work, f"t22-closure-{host}-user")
@@ -4810,6 +4849,15 @@ def main():
                 assert installed.stderr.count(build_note) == 1, installed.stderr
                 assert "qpk lock --from-source" in installed.stderr, installed.stderr
                 assert not os.path.exists(built), "the build ran on a ready-built archive"
+                # #2090: pasted as printed, the lock from source is for the target of the install, also when the
+                # environment names another one.
+                command = installed.stderr.split(build_note)[1].split("run `")[1].split("`")[0]
+                pasted = subprocess.run(
+                    ["sh", "-c", command], cwd=project, capture_output=True, text=True, timeout=120,
+                    env=env | {"QUICKSILVER_ENDPOINT": "metal", "PATH": f"{os.path.dirname(qpk)}:{env['PATH']}"},
+                )
+                cpu = re.search(r"^  cpu/\S+:\n(?:(?: {3,}.*)?\n)*", lock_text_t23(project), re.M)
+                assert pasted.returncode == 0 and cpu and "archive_kind: source" in cpu.group(0), (command, pasted.stderr)
             else:
                 # No archive fits, so the package comes from its source and the build of the project runs.
                 run_cmd([qpk, "approve", "pkg-layout-both", "--endpoint", "cpu"], cwd=project, env=env)
