@@ -1172,8 +1172,66 @@ sections:
 """
 
 
+def work_on_the_users_packages(p: Project) -> None:
+    """From here on the project is the folder of the user's own packages, where qpk links commands."""
+    p.dir = p.root / "home/global"
+    p.dir.mkdir()
+    (p.dir / "LICENSE").write_text(LICENSE)
+    p.deps = {"libs": {}, "weights": {}}
+
+
+def program_only_where_its_command_is_linked(p: Project) -> None:
+    """A library with a program is built only for the user who installs it by name. A project gets its files (#2448)."""
+    repo = Monorepo(p)
+    repo.package("packages/tool")
+    manifest = repo.dir / "packages/tool/quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    repo.package("packages/user", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/user")
+    marker, command = "marker", p.root / "home/.local/bin/tool"
+
+    def files_only(note: bool) -> None:
+        r = p.run("install")
+        assert r.returncode == 0, r.stderr[-400:]
+        assert ("its command is installed with `qpk install -g tool`" in r.stderr) == note, r.stderr[-600:]
+        assert p.file("tool", "data").exists() and not p.file("tool", marker).exists(), "the program was built"
+        p.ok("verify")
+        p.ok("install", "--frozen")
+        p.ok("clean")
+        p.ok("install", "--frozen")
+        assert not p.file("tool", marker).exists(), "--frozen built the program"
+        assert not command.is_symlink(), "the command is linked"
+
+    def program() -> None:
+        assert p.file("tool", marker).exists() and command.is_symlink(), "the program is not there"
+        p.ok("verify")
+        p.ok("install", "--frozen")
+        p.ok("clean")
+        p.ok("install", "--frozen")
+        assert p.file("tool", marker).exists() and command.is_symlink(), "--frozen lost the program"
+
+    repo.depend("packages/user")
+    files_only(note=False)
+    repo.depend("packages/tool")
+    files_only(note=True)
+
+    work_on_the_users_packages(p)
+    repo.depend("packages/user")
+    files_only(note=False)
+    repo.depend("packages/tool")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.install_built("tool")
+    program()
+    p.ok("remove", "tool")
+    files_only(note=False)
+    p.ok("add", "github:acme/mono//packages/tool@^0.1.0")
+    program()
+
+
 def program_from_source(p: Project) -> None:
     """A package that brings a command is built with its own `scripts.build`, and must then have the program."""
+    work_on_the_users_packages(p)
     dep = p.depend("dep")
     manifest = dep / "quickpack.yaml"
     plain = manifest.read_text()
@@ -1210,6 +1268,7 @@ def compiled_program_from_source(p: Project) -> None:
         arm = platform.machine() == "aarch64"
         p.env.update(QPK_DEVICE="nvidia-gb10" if arm else "nvidia-rtx-3090",
                      QPK_TARGET_OS="linux", QPK_TARGET_ARCH="arm64" if arm else "x86_64")
+    work_on_the_users_packages(p)
     dep = p.depend("dep")
     manifest = dep / "quickpack.yaml"
     plain = manifest.read_text() + "bin:\n  tool: out/tool\n"
@@ -1238,12 +1297,15 @@ def compiled_program_from_source(p: Project) -> None:
         assert r.returncode != 0 and "out/tool (unexpected-native-binary)" in r.stderr, r.stderr[-400:]
 
 
+LIBRARY = "entrypoints:\n  default:\n    library: marker\n    symbol: tool_init\n    build: cp data marker\n"
+
+
 def partial_runs_keep_the_rule_of_source_only(p: Project) -> None:
     """`qpk add` and `qpk update <name>` change who needs a package built. The lock must say so at once."""
     repo = Monorepo(p)
     repo.package("packages/tool")
     manifest = repo.dir / "packages/tool/quickpack.yaml"
-    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    manifest.write_text(manifest.read_text() + LIBRARY)
     source = repo.need("packages/tool") + "    source_only: true\n"
     repo.package("packages/side", source)
     repo.package("packages/top", repo.need("packages/tool"))
@@ -1267,7 +1329,7 @@ def source_only_is_not_built(p: Project) -> None:
     repo = Monorepo(p)
     repo.package("packages/tool")
     manifest = repo.dir / "packages/tool/quickpack.yaml"
-    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    manifest.write_text(manifest.read_text() + LIBRARY)
     repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n")
     repo.package("packages/user", repo.need("packages/tool"))
     repo.release("packages/tool", "packages/top", "packages/user")
@@ -1999,6 +2061,7 @@ CASES = (
     installed_two_versions,
     only_version_gets_the_plain_name,
     failed_build_leaves_nothing,
+    program_only_where_its_command_is_linked,
     program_from_source,
     compiled_program_from_source,
     source_only_is_not_built,
