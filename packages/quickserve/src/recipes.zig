@@ -3698,6 +3698,7 @@ pub fn resolveProjectBackend(
         }
     }
 
+    var locked_packages: usize = 0;
     if (in_qpk_project) {
         const lock_triple = try qpl.tripleFor(res.backend, res.profile.os.asString(), res.profile.arch.asString());
         var check = qpl.checkLock(
@@ -3709,6 +3710,7 @@ pub fn resolveProjectBackend(
             setLockDiag(opts.diag, &eff_proj, err, lock_triple);
             return err;
         };
+        locked_packages = check.packages;
         check.deinit(allocator);
     }
 
@@ -3771,7 +3773,16 @@ pub fn resolveProjectBackend(
             is_builtin_engine = false;
             pkg_dir = try allocator.dupe(u8, active_project_dir);
         } else {
-            if (try listModelEngines(allocator, io, &eff_proj, res.backend, res.profile.arch.asString(), opts.diag)) |candidates| {
+            const installed_opt = try listModelEngines(allocator, io, &eff_proj, res.backend, res.profile.arch.asString(), opts.diag);
+            if (installed_opt == null and locked_packages > 0) {
+                // Without the store, qsrv cannot tell whether one of the locked packages is the engine.
+                setDiag(opts.diag, "the packages of quickpack.lock are not installed: '.quickpack/' is missing, as after {f}; run {f}, or pass --engine builtin", .{
+                    qpl.commandText(eff_proj.scope, &.{.{ .id = .clean }}),
+                    qpl.commandText(eff_proj.scope, &.{.{ .id = .install }}),
+                });
+                return error.StoreMissing;
+            }
+            if (installed_opt) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
                 const store_label: []const u8 = if (eff_proj.scope == .user) "user-global store" else ".quickpack/models/";
                 const chosen_opt: ?[]const u8 = if (candidates.len == 1)
@@ -4125,7 +4136,11 @@ fn resolveProjectModelCore(
         }
 
         if (weights_opt == null) {
-            setDiag(diag, "no --model specified and no '.quickpack/' store found; run {f} or pass --model <dir>", .{qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } })});
+            setDiag(diag, "no --model specified and no '.quickpack/' store found; run {f} if quickpack.lock has your models ({f} removes the store), run {f} for a new one, or pass --model <dir>", .{
+                qpl.commandText(opts.scope, &.{.{ .id = .install }}),
+                qpl.commandText(opts.scope, &.{.{ .id = .clean }}),
+                qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } }),
+            });
         } else {
             setDiag(diag, "no weight packages installed in .quickpack/weights/; run {f} or pass --model <dir>", .{qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } })});
         }

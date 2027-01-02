@@ -118,6 +118,8 @@ pub const ResolvedEntrypoint = struct {
 pub const LockCheckResult = struct {
     section_key: []u8,
     backend: []u8,
+    /// The number of packages in the section: with none, a project needs no `.quickpack/`.
+    packages: usize,
 
     pub fn deinit(self: *LockCheckResult, a: Allocator) void {
         a.free(self.section_key);
@@ -979,7 +981,7 @@ pub fn checkLock(
 
                 const section_key = try alloc.dupe(u8, sec.key);
                 errdefer alloc.free(section_key);
-                return .{ .section_key = section_key, .backend = try alloc.dupe(u8, sec.backend) };
+                return .{ .section_key = section_key, .backend = try alloc.dupe(u8, sec.backend), .packages = sec.entries.items.len };
             }
         }.read,
         LockCheckResult.deinit,
@@ -1647,12 +1649,14 @@ test "quickpack_lookup: projectBackends and checkLock multi-section v4, drift, l
     defer res_metal.deinit(a);
     try std.testing.expectEqualStrings("metal/macos/arm64", res_metal.section_key);
     try std.testing.expectEqualStrings("metal", res_metal.backend);
+    try std.testing.expectEqual(@as(usize, 2), res_metal.packages);
 
     // 4c) CUDA triple selects cuda/linux/x86_64 without .quickpack/.
     var res_cuda = try checkLock(a, io, proj, cuda_triple);
     defer res_cuda.deinit(a);
     try std.testing.expectEqualStrings("cuda/linux/x86_64", res_cuda.section_key);
     try std.testing.expectEqualStrings("cuda", res_cuda.backend);
+    try std.testing.expectEqual(@as(usize, 1), res_cuda.packages);
 
     // 4d) Unmatched triple -> LockSectionMissing.
     try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, rdna_triple));
