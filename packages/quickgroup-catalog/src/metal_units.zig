@@ -27,6 +27,7 @@ const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 
 /// Single-owner math-mode and Metal-std definitions re-exported from `packages/quicksilver-core/backend/math_mode.zig`.
+pub const MIN_MACOS = math_mode.MIN_MACOS;
 pub const MetalStd = math_mode.MetalStd;
 pub const MathMode = math_mode.MathMode;
 pub const MetalApiMathMode = math_mode.MetalApiMathMode;

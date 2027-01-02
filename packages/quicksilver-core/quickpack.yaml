@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 package:
   name: quicksilver-core
-  version: 0.1.2
+  version: 0.1.3
   kind: lib
   license: Apache-2.0 AND MIT
   description: "The Quicksilver GPU runtime without kernels: devices, buffers, encoders and the backends. A kernel catalog plugs in at build time"
@@ -29,7 +29,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/qsenv
-    version: "^0.1.3"
+    version: "^0.1.0"
   qslifecycle:
     source: github
     repo: quicksilver-ai/quicksilver
@@ -39,7 +39,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickdevice
-    version: "^0.1.7"
+    version: "^0.1.0"
     source_only: true
   quickformats:
     source: github
