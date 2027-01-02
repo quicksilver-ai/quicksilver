@@ -386,6 +386,13 @@ pub const RenderedChat = union(enum) {
         };
     }
 
+    pub fn imageUrls(self: *const RenderedChat) []const []u8 {
+        return switch (self.*) {
+            .spans => |*s| s.image_urls,
+            .text => &.{},
+        };
+    }
+
     pub fn deinit(self: *RenderedChat, allocator: Allocator) void {
         switch (self.*) {
             .spans => |*s| s.deinit(allocator),
@@ -395,14 +402,19 @@ pub const RenderedChat = union(enum) {
     }
 };
 
+/// Single owner for the `qsrv` policy mapping role `developer` to `system` when a template
+/// does not reference `developer` (#1880).
+pub fn shouldRewriteDeveloperRole(template_source: []const u8) bool {
+    return std.mem.indexOf(u8, template_source, "'developer'") == null and
+        std.mem.indexOf(u8, template_source, "\"developer\"") == null;
+}
+
 /// The request with the role `developer` as `system`, for a template that does not name `developer`: it would drop the
 /// message or refuse the request (#1880). `arena` keeps the result. A request that is not valid stays as it is, and the
 /// render step reports it.
 fn requestForTemplateAlloc(arena: Allocator, raw_req_json: []const u8, template_source: []const u8) Allocator.Error![]const u8 {
     if (std.mem.indexOf(u8, raw_req_json, "developer") == null) return raw_req_json;
-    for ([_][]const u8{ "'developer'", "\"developer\"" }) |name| {
-        if (std.mem.indexOf(u8, template_source, name) != null) return raw_req_json;
-    }
+    if (!shouldRewriteDeveloperRole(template_source)) return raw_req_json;
     var root = qt.json.parseFromSliceLeaky(std.json.Value, arena, raw_req_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return raw_req_json,
@@ -431,6 +443,38 @@ pub const ChatTemplate = union(enum) {
 
     pub fn initMock(mock: MockChatTemplate) ChatTemplate {
         return .{ .mock = mock };
+    }
+
+    /// Single-pass normalize + render from pre-sliced top-level chat fields.
+    /// `work_alloc` (backing freeing allocator) holds transient parse/Jinja scratch and releases it
+    /// before returning; `out_alloc` receives only the final rendered spans/text.
+    pub fn renderSlicesAlloc(
+        self: *const ChatTemplate,
+        work_alloc: Allocator,
+        out_alloc: Allocator,
+        slices: qt.ChatRawSlices,
+        raw_req_json: []const u8,
+        now_unix_secs: ?i64,
+        has_tools: bool,
+        options: qt.RenderOptions,
+    ) TemplateRenderError!RenderedChat {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
+                var eff_options = options;
+                eff_options.developer_as_system = shouldRewriteDeveloperRole(tpl.sourceBytes());
+                const sp = tpl.renderSlicesOptionsAlloc(work_alloc, out_alloc, slices, now_unix_secs, eff_options) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.InvalidArg => error.InvalidArg,
+                    error.InvalidUtf8 => error.InvalidUtf8,
+                    error.UnsupportedFeature => error.UnsupportedFeature,
+                    error.UnsupportedContentPart => error.UnsupportedContentPart,
+                    else => error.TemplateError,
+                };
+                break :blk .{ .spans = sp };
+            },
+            .mock => |m| .{ .text = try m.render_fn(m.ctx, out_alloc, raw_req_json, has_tools) },
+        };
     }
 
     /// Normalize (D10) and render an OpenAI `/v1/chat/completions` JSON request body into
@@ -692,5 +736,23 @@ test "error-path: Tokenizer.encodePlainAlloc" {
             try std.testing.expectEqualSlices(u32, &.{ 'h', 'i' }, ids);
         }
     }.body, .{&tok});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: ChatTemplate.renderSlicesAlloc" {
+    const qsgate = @import("qsgate");
+    const Mock = struct {
+        fn render(_: ?*anyopaque, a: Allocator, raw: []const u8, _: bool) TemplateRenderError![]u8 {
+            return try a.dupe(u8, raw);
+        }
+    };
+    const tpl: ChatTemplate = .{ .mock = .{ .render_fn = Mock.render } };
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, t: *const ChatTemplate) !void {
+            const rendered = try t.renderSlicesAlloc(a, a, .{ .messages = "[]" }, "{\"messages\":[]}", 0, false, .{});
+            defer a.free(rendered.text);
+            try std.testing.expectEqualStrings("{\"messages\":[]}", rendered.text);
+        }
+    }.body, .{&tpl});
     try std.testing.expect(runs >= 2);
 }

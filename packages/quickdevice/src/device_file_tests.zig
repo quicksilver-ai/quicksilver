@@ -147,7 +147,6 @@ test "device file: declare writes what every GPU takes, and refuses the rest wit
         .{ .host = &mac, .flags = .{ .vram_gb = 128 }, .has = "vram_gb: 128\n" },
         .{ .host = &mac, .flags = .{ .features = &.{"metal4"} }, .has = "add_features:\n  - metal4\n" },
         .{ .host = &mac, .flags = .{ .name = "my computer" }, .has = "name: my computer\n" },
-        .{ .host = &mac, .flags = .{ .overrides = &.{"bad-key=1"} }, .refused = "bad-key" },
         .{ .host = &mac, .flags = .{ .endpoints = &.{"default"} }, .refused = "endpoints" },
         .{ .host = &equal, .flags = .{ .features = &.{"metal4"} }, .refused = "features" },
         .{ .host = &equal, .flags = .{ .name = "card" }, .has = "name: card\n" },
@@ -236,6 +235,15 @@ test "device file: a later declare wins over an earlier one and over a removal" 
     }
     try std.testing.expectError(error.UnsetFlagValue, device_file.declare(a, path, .{ .gpu_cores = 0 }, &host, &diag, &bad_flag));
     try std.testing.expectEqualStrings("--gpu-cores", bad_flag);
+    const before = try tmp.dir.readFileAlloc(io, "device.yaml", a, .limited(1 << 20));
+    defer a.free(before);
+    for ([_][]const u8{ " =1", "bad-key=1" }) |raw| {
+        try std.testing.expectError(error.InvalidOverrideKey, device_file.declare(a, path, .{ .overrides = &.{raw} }, &host, &diag, &bad_flag));
+        try std.testing.expectEqualStrings(raw[0..std.mem.indexOfScalar(u8, raw, '=').?], bad_flag);
+    }
+    const after = try tmp.dir.readFileAlloc(io, "device.yaml", a, .limited(1 << 20));
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
 }
 
 test "device file: a device id names a card that the probe cannot name, and changes no memory size" {

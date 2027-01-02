@@ -23,7 +23,7 @@ Add `quicktok` to your `qpk` project as the [package overview](../README.md#name
    ./scripts/quicktok/fetch-adapter.sh
    ```
 
-2. In an empty folder, make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. The module name is `quicktok`.
+2. In an empty folder, make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. The module name is `quicktok`. quicktok has its own `build.zig.zon`, but in a copy of the repository only the build of the whole repository finds the downloaded code.
 3. Make a folder `model` there with a tokenizer and a chat template. The [quickengine example](../quickengine/README.md#example) makes both files: `model/tokenizer.json` and `model/chat_template.jinja`.
 4. Save this program as `main.zig` and run `zig build run`.
 
@@ -143,4 +143,4 @@ When both `tokenizer.json` and a `.gguf` file exist in `model_dir`, `tokenizer.j
 
 Download the tokenizer code first. Then run `zig build quicktok-test -Dprecompile-metal=false` in the repository root.
 
-quicktok needs [fsopen](../fsopen/README.md), [quickformats](../quickformats/README.md), [qsyaml](../qsyaml/README.md), and the downloaded code. [quickserve](../quickserve/README.md) uses it.
+quicktok needs [fsopen](../fsopen/README.md), [qsgate](../qsgate/README.md), [quickformats](../quickformats/README.md), [qsyaml](../qsyaml/README.md), and the downloaded code. [quickserve](../quickserve/README.md) uses it.

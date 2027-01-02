@@ -8,6 +8,8 @@
 pub const engine_host = @import("engine_host.zig");
 pub const stream_bridge = @import("stream_bridge.zig");
 pub const diag = @import("diag.zig");
+pub const request_memory = @import("request_memory.zig");
+pub const media = @import("media.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const reasoning = @import("reasoning.zig");
 pub const openai = @import("openai.zig");
@@ -46,11 +48,15 @@ test {
     _ = bench;
     _ = bench_run;
     _ = browser_guard;
-    _ = @import("chat_completions.zig");
+    _ = chat_completions;
     _ = check_abi;
     _ = cli;
     _ = engine_host;
+    _ = http_server;
     _ = kl_eval;
+    _ = media;
+    _ = openai;
     _ = recipes;
+    _ = request_memory;
     _ = tokenizer;
 }

@@ -157,6 +157,21 @@ fn isTty() bool {
 
 const builtin = @import("builtin");
 
+fn probeOptionsFromEnv(env_cfg: qsenv.Config) qd.ProbeOptions {
+    return .{
+        .overlays = .{
+            .home = env_cfg.get(.home),
+            .env_file = env_cfg.get(.quickdevice_file),
+        },
+        .visible_devices = .{
+            .rocr = env_cfg.get(.rocr_visible_devices),
+            .hip = env_cfg.get(.hip_visible_devices),
+            .cuda = env_cfg.get(.cuda_visible_devices),
+            .cuda_device_order = env_cfg.get(.cuda_device_order),
+        },
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -227,10 +242,7 @@ pub fn main(init: std.process.Init) !void {
                 .engine_arg = show_args.engine,
                 .engine_explicit = show_args.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
-                .probe_options = .{ .overlays = .{
-                    .home = env_cfg.get(.home),
-                    .env_file = env_cfg.get(.quickdevice_file),
-                } },
+                .probe_options = probeOptionsFromEnv(env_cfg),
                 .picker = picker_io,
                 .diag = &backend_diag,
                 .require_built_engine = false,
@@ -554,10 +566,7 @@ pub fn main(init: std.process.Init) !void {
                 .engine_arg = parsed.engine,
                 .engine_explicit = parsed.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
-                .probe_options = .{ .overlays = .{
-                    .home = env_cfg.get(.home),
-                    .env_file = env_cfg.get(.quickdevice_file),
-                } },
+                .probe_options = probeOptionsFromEnv(env_cfg),
                 .picker = picker_io,
                 .diag = &backend_diag,
             }) catch |err| {
@@ -810,7 +819,11 @@ pub fn main(init: std.process.Init) !void {
             const t_load_start = t_open_start - if (engine_library) |l| l.dlopen_ns else 0;
             var host = if (engine_library) |library|
                 qs.EngineHost.openLibrary(gpa, library, open_cfg, created, &verdict, io, &open_timing) catch |err| {
-                    std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ engine_lib_path.?, @errorName(err), verdict.whySlice() });
+                    const w = &stderr_writer.interface;
+                    w.print("qsrv: failed to open engine '{s}' ({s}): ", .{ engine_lib_path.?, @errorName(err) }) catch {};
+                    qs.recipes.writeOpenRefusal(w, &resolved, verdict.whySlice()) catch {};
+                    w.writeByte('\n') catch {};
+                    w.flush() catch {};
                     std.process.exit(1);
                 }
             else blk_open: {
@@ -854,6 +867,11 @@ pub fn main(init: std.process.Init) !void {
                 if (parsed.max_connections_set) parsed.max_connections else null,
                 host.info.max_concurrent,
             );
+            const request_mem_limits = qs.request_memory.resolveLimits(
+                parsed.request_memory_mb,
+                parsed.request_memory_total_mb,
+                parsed.max_body_bytes,
+            );
 
             var diag_sink = qs.diag.LogSink.stderr();
             diag_sink.writeStartupReport(io, .{
@@ -867,6 +885,9 @@ pub fn main(init: std.process.Init) !void {
                 .max_concurrent = host.info.max_concurrent,
                 .max_concurrent_auto_requested = (effective_max_concurrent == 0),
                 .max_connections = effective_max_connections,
+                .request_memory_per_mb = request_mem_limits.perRequestMb(),
+                .request_memory_total_mb = request_mem_limits.totalMb(),
+                .request_memory_body_mb = request_mem_limits.bodyMb(),
                 .caps = host.info.caps,
                 .load_s = load_s,
                 .footprint_bytes = fp_after_load.current_bytes,
@@ -899,6 +920,8 @@ pub fn main(init: std.process.Init) !void {
                 .port = parsed.port,
                 .max_connections = effective_max_connections,
                 .max_body_bytes = parsed.max_body_bytes,
+                .request_memory_per_mb = parsed.request_memory_mb,
+                .request_memory_total_mb = parsed.request_memory_total_mb,
                 .api_key = effective_api_key,
                 .allow_origins = parsed.allowOrigins(),
                 .sampling_defaults = sampling_defaults,

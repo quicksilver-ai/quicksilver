@@ -61,15 +61,65 @@ pub const Device = struct {
 
     /// Single-owner host builder for `hal.BackendConfig` passed to `VTable.deviceInitDefault`.
     /// Non-RDNA backends always receive `flags = 0`; `.rdna4_hsa` receives the encoded
-    /// `QUICKSILVER_RDNA_BACKEND` + `ROCR_VISIBLE_DEVICES` flags so `libquickrdna4` never
+    /// `QUICKSILVER_RDNA_BACKEND` + `ROCR_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` flags
+    /// (resolved through `quickdevice.resolveAmdRuntimeOrdinals`) so `libquickrdna4` never
     /// reads process environment variables directly.
+    fn failEmptyVisibleVar(var_name: []const u8, runtime_label: []const u8) Error {
+        var msg_buf: [256]u8 = undefined;
+        const msg = quickdevice.visible_devices.formatEmptyVisibleDeviceMsg(&msg_buf, var_name, runtime_label);
+        config.setRuntimeEnvError("{s}", .{msg});
+        return Error.InvalidEnvValue;
+    }
+
     fn backendConfigForKind(kind: BackendKind) Error!hal.BackendConfig {
+        config.clearRuntimeEnvError();
         return switch (kind) {
-            .rdna4_hsa => .{
-                .flags = try hal.encodeRdnaBackendConfigFlags(
-                    try config.rdnaBackend(),
+            .rdna4_hsa => blk: {
+                const amd_ords = quickdevice.resolveAmdRuntimeOrdinals(
                     try config.rocrVisibleDevices(),
-                ),
+                    try config.hipVisibleDevices(),
+                );
+                const kfd_ord: ?u16 = switch (amd_ords.kfd) {
+                    .any => null,
+                    .ordinal => |ord| ord,
+                    .non_numeric => null,
+                    .invalid_empty_rocr => return failEmptyVisibleVar(quickdevice.visible_devices.rocr_env_name, "ROCr"),
+                    .invalid_empty_hip => return failEmptyVisibleVar(quickdevice.visible_devices.hip_env_name, "HIP"),
+                    .invalid_hip => {
+                        config.setRuntimeEnvError(
+                            "{s} selects an invalid or out-of-range GPU index",
+                            .{quickdevice.visible_devices.hip_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    },
+                };
+                break :blk .{
+                    .flags = try hal.encodeRdnaBackendConfigFlagsResolved(
+                        try config.rdnaBackend(),
+                        kfd_ord,
+                        amd_ords.kfd == .non_numeric,
+                        amd_ords.aql_from_hip,
+                    ),
+                };
+            },
+            .hip => blk: {
+                const amd_ords = quickdevice.resolveAmdRuntimeOrdinals(
+                    try config.rocrVisibleDevices(),
+                    try config.hipVisibleDevices(),
+                );
+                switch (amd_ords.kfd) {
+                    .invalid_empty_rocr => return failEmptyVisibleVar(quickdevice.visible_devices.rocr_env_name, "ROCr"),
+                    .invalid_empty_hip => return failEmptyVisibleVar(quickdevice.visible_devices.hip_env_name, "HIP"),
+                    else => break :blk .{ .flags = 0 },
+                }
+            },
+            .cuda => blk: {
+                if (try config.cudaVisibleDevices()) |raw_cuda| {
+                    if (std.mem.trim(u8, raw_cuda, " \t").len == 0) {
+                        return failEmptyVisibleVar(quickdevice.visible_devices.cuda_env_name, "CUDA");
+                    }
+                }
+                break :blk .{ .flags = 0 };
             },
             else => .{ .flags = 0 },
         };

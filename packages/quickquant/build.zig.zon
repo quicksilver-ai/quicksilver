@@ -1,9 +1,10 @@
 .{
     .name = .quickquant,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x2aacd9f1c60f4b87,
     .minimum_zig_version = "0.17.1",
     .paths = .{
+        "NOTICE",
         "README.md",
         "build.zig",
         "build.zig.zon",

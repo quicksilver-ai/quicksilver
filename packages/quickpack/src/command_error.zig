@@ -272,6 +272,12 @@ const rows = [_]Row{
         .what = "there is no earlier installation to go back to",
     },
     .{
+        .names = &.{ "PreviousDamaged", "PreviousTooOld" },
+        .what = "the earlier installation cannot be used any more",
+        .next = &.{.{ .id = .install }},
+        .tip = "but first put the earlier quickpack.yaml and quickpack.lock back, for example with git",
+    },
+    .{
         .names = &.{"RecoveryRequired"},
         .what = "an earlier command was interrupted",
         .next = &.{.{ .id = .recover }},
@@ -690,6 +696,11 @@ const rows = [_]Row{
         .names = &.{ "ArchiveDigestMismatch", "InvalidReleaseMetadata", "ReleasePageLimitExceeded" },
         .what = "a release is incomplete, or its files are not the expected ones",
         .tip = "use another version, or tell its author",
+    },
+    .{
+        .names = &.{"InvalidVisibleDevice"},
+        .what = "a GPU visibility variable selects a device that cannot be resolved on this machine",
+        .tip = "unset the variable or use an index the message lists",
     },
 };
 

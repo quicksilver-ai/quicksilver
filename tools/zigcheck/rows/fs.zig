@@ -50,6 +50,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "json.parseFromTokenSourceLeaky", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "json.Value.jsonParse", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "json.Value.jsonParseFromValue", .kind = .owned, .owner_row_id = "JSON-1" },
+    .{ .path = "json.Scanner.initCompleteInput", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "log", .kind = .subtree },
     .{ .path = "macho", .kind = .subtree },
     .{ .path = "math", .kind = .subtree },
@@ -2486,6 +2487,13 @@ pub const rows = [_]Row{
                 .remover = "none: child process lifecycle",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/media.zig", .decl = "decodePngWithOptionsAlloc" },
+                .name = "std.compress.flate.Decompress.init",
+                .count = 1,
+                .reason = "in-memory inflate of a PNG IDAT, no file access",
+                .remover = "none: PNG IDAT inflate",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },
                 .name = "std.Io.net.IpAddress",
                 .count = 1,
@@ -3415,7 +3423,22 @@ pub const rows = [_]Row{
         .added_by = "fsopen-755",
         .scope = &.{""},
         .owners = &.{},
-        .allow = &.{},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickdevice/src/cpu_level.zig", .decl = "cpuid" },
+                .name = "asm",
+                .count = 1,
+                .reason = "CPUID names the features of an x86-64 processor; std has no public function for it (#2449)",
+                .remover = "none: reads the processor, calls nothing",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/cpu_level.zig", .decl = "readXcr0" },
+                .name = "asm",
+                .count = 1,
+                .reason = "XGETBV says which registers the operating system saves; std has no public function for it (#2449)",
+                .remover = "none: reads the processor, calls nothing",
+            },
+        },
         .include_tests = true,
         .rule = .{ .no_inline_asm = {} },
     },
@@ -3526,12 +3549,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     }
     try std.testing.expectEqual(@as(usize, 0), fsn5_follow_up_count);
 
-    // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 0 allow rows).
+    // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 2 allow rows:
+    // cpu_level.zig reads CPUID and XCR0, #2449).
     try std.testing.expectEqual(@as(usize, 1), fsn6_live.scope.len);
     try std.testing.expectEqualStrings("", fsn6_live.scope[0]);
     try std.testing.expect(fsn6_live.include_tests);
     try std.testing.expectEqual(@as(usize, 0), fsn6_live.owners.len);
-    try std.testing.expectEqual(@as(usize, 0), fsn6_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 2), fsn6_live.allow.len);
 
     // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N / FS-N5 allow entries.
     for ([_]zc.Row{ fs1_live, fs2_live, fsn_live, fsn5_live }) |row| {
@@ -4671,7 +4695,8 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
     const a = std.testing.allocator;
     var fsn5 = findLiveRow("FS-N5") orelse return error.MissingFsN5Row;
     fsn5.allow = &.{};
-    const fsn6 = findLiveRow("FS-N6") orelse return error.MissingFsN6Row;
+    var fsn6 = findLiveRow("FS-N6") orelse return error.MissingFsN6Row;
+    fsn6.allow = &.{};
 
     // 1. N6 red fixtures: asm volatile in fn, container-level comptime { asm }, asm inside test block,
     //    asm inside fsopen (no exemption), and asm inside scripts/ (whole-repo scope).
