@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single owner of the text of a `qpk` command in a message (#2090). The packages of the user need
-//! `-g`: without it the command works on the project, or finds none. The name of a command, and
-//! whether it takes `-g`, come from the table of the parser. The lint row QPK-CMD-2 refuses a command
-//! that is written by hand.
+//! Single owner of the text of a `qpk` command in a message (#2090). A printed command repeats the
+//! invocation that printed it: the scope (`-g` for the packages of the user), and each option of the
+//! running command that the table of the parser marks with `carry`, if the printed command takes it. A
+//! site changes an option only through a named override of `Invocation`. The lint rows QPK-CMD-2 and
+//! QPK-CMD-5 refuse a command, or a carried option, that is written by hand.
 
 const std = @import("std");
 const cli_args = @import("cli_args.zig");
@@ -22,49 +23,237 @@ pub const Scope = enum {
     }
 };
 
+/// One option of the running command. `value` is null for a switch.
+pub const Carried = struct {
+    flag: []const u8,
+    value: ?[]const u8 = null,
+};
+
+/// The switches that a site can set or clear; the value of the site wins.
+pub const Switches = struct {
+    from_source: ?bool = null,
+};
+
+pub const Switch = std.meta.FieldEnum(Switches);
+
+fn switchFlag(comptime s: Switch) []const u8 {
+    return switch (s) {
+        .from_source => "--from-source",
+    };
+}
+
+/// What a printed command takes from the running one. Plain data: `main` copies it into memory that lives
+/// as long as the process, because the last message comes after the command line is freed.
+pub const Invocation = struct {
+    /// Null: the caller does not know it. Then the text says when to add `-g`.
+    scope: ?Scope,
+    /// The options of the running command whose flag has `carry`, in the order of the command line.
+    carried: []const Carried = &.{},
+    /// The running command only reads the packages, for a target that is not this computer's. A printed
+    /// install would replace the working store with that target, so the text only locks it.
+    guard_store: bool = false,
+    /// The folder of the package that `qpk publish` checks, when it is not the current folder.
+    folder: ?[]const u8 = null,
+    switches: Switches = .{},
+    /// Set: the target is `--device` with this value, in place of the carried target.
+    device: ?[]const u8 = null,
+    /// False for another scope: the target and `--local` are those of the other packages.
+    keeps_target: bool = true,
+
+    pub fn with(self: Invocation, comptime s: Switch) Invocation {
+        var out = self;
+        @field(out.switches, @tagName(s)) = true;
+        return out;
+    }
+
+    pub fn without(self: Invocation, comptime s: Switch) Invocation {
+        var out = self;
+        @field(out.switches, @tagName(s)) = false;
+        return out;
+    }
+
+    /// For a template that names another device.
+    pub fn withDevice(self: Invocation, template: []const u8) Invocation {
+        var out = self;
+        out.device = template;
+        return out;
+    }
+
+    /// A command for the other packages: the project's, or the user's own.
+    pub fn forScope(self: Invocation, scope: Scope) Invocation {
+        var out = self;
+        out.scope = scope;
+        out.keeps_target = false;
+        out.guard_store = false;
+        out.folder = null;
+        return out;
+    }
+
+    pub fn textOf(self: Invocation, commands: []const Command) Text {
+        return .{ .invocation = self, .commands = commands };
+    }
+};
+
 pub const Command = struct {
     id: cli_args.CommandId,
-    /// The words after the command and its `-g`. An empty word is left out.
+    /// The words after the command and its carried options. An empty word is left out.
     args: []const []const u8 = &.{},
 };
 
 /// Prints with `{f}`: the commands between backticks.
 pub const Text = struct {
-    /// Null: the caller does not know it. Then the text says when to add `-g`.
-    scope: ?Scope,
+    invocation: Invocation,
     commands: []const Command,
     quoted: bool = true,
     separator: []const u8 = " && ",
 
     /// Without the backticks, for a line that somebody copies into a shell.
     pub fn bare(self: Text) Text {
-        var plain = self;
-        plain.quoted = false;
-        return plain;
+        var plain_text = self;
+        plain_text.quoted = false;
+        return plain_text;
     }
 
     pub fn format(self: Text, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const inv = self.invocation;
+        const lock_only: []const Command = &.{.{ .id = .lock }};
+        const commands = if (inv.guard_store and touchesStore(self.commands)) lock_only else self.commands;
         var unsure = false;
         if (self.quoted) try w.writeByte('`');
-        for (self.commands, 0..) |command, i| {
+        if (inv.folder) |folder| if (commands.len > 0 and flagOf(find(commands[0].id).spec, "--folder") == null) {
+            try w.writeAll("cd ");
+            try writeWord(w, &.{folder});
+            try w.writeAll(" && ");
+        };
+        for (commands, 0..) |command, i| {
             if (i > 0) try w.writeAll(self.separator);
             try w.writeAll("qpk");
             const found = find(command.id);
             if (found.parent) |parent| try w.print(" {s}", .{parent.name});
             try w.print(" {s}", .{found.spec.name});
             if (found.spec.takesGlobal()) {
-                if (self.scope == .user) try w.writeAll(" -g");
-                if (self.scope == null) unsure = true;
+                if (inv.scope == .user) try w.writeAll(" -g");
+                if (inv.scope == null) unsure = true;
             }
-            for (command.args) |arg| if (arg.len > 0) try w.print(" {s}", .{arg});
+            try writeCarried(w, found.spec, command.args, inv);
+            try writeArgs(w, found.spec, command.args);
         }
         if (self.quoted) try w.writeByte('`');
         if (unsure) try w.writeAll(" (add -g for packages installed for the user)");
     }
 };
 
+/// A text without carried options: for the name of the running command, and for a command that does not
+/// repeat the running one.
 pub fn text(scope: ?Scope, commands: []const Command) Text {
-    return .{ .scope = scope, .commands = commands };
+    return (Invocation{ .scope = scope }).textOf(commands);
+}
+
+fn touchesStore(commands: []const Command) bool {
+    for (commands) |command| if (command.id == .install or command.id == .clean) return true;
+    return false;
+}
+
+fn isTarget(flag: []const u8) bool {
+    return std.mem.eql(u8, flag, "--endpoint") or std.mem.eql(u8, flag, "--device");
+}
+
+fn flagOf(spec: *const cli_args.Spec, name: []const u8) ?cli_args.Flag {
+    for (spec.flags) |flag| if (std.mem.eql(u8, flag.name, name)) return flag;
+    return null;
+}
+
+/// The site names this option itself, so its value wins.
+fn named(args: []const []const u8, flag: []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+        if (arg.len > flag.len and std.mem.startsWith(u8, arg, flag) and arg[flag.len] == '=') return true;
+    }
+    return false;
+}
+
+fn carries(spec: *const cli_args.Spec, args: []const []const u8, flag: []const u8) bool {
+    const found = flagOf(spec, flag) orelse return false;
+    return found.carry and !named(args, flag);
+}
+
+fn writeCarried(w: *std.Io.Writer, spec: *const cli_args.Spec, args: []const []const u8, inv: Invocation) std.Io.Writer.Error!void {
+    for (inv.carried) |option| {
+        if (!carries(spec, args, option.flag)) continue;
+        if (!inv.keeps_target and (isTarget(option.flag) or std.mem.eql(u8, option.flag, "--local"))) continue;
+        if (inv.device != null and isTarget(option.flag)) continue;
+        var switched = false;
+        inline for (comptime std.enums.values(Switch)) |s| {
+            if (@field(inv.switches, @tagName(s)) != null and std.mem.eql(u8, option.flag, switchFlag(s))) switched = true;
+        }
+        if (switched) continue;
+        try writeOption(w, option.flag, option.value);
+    }
+    if (inv.device) |device| if (carries(spec, args, "--device")) try writeOption(w, "--device", device);
+    inline for (comptime std.enums.values(Switch)) |s| {
+        if (@field(inv.switches, @tagName(s))) |on| if (on and carries(spec, args, switchFlag(s))) try writeOption(w, switchFlag(s), null);
+    }
+}
+
+fn writeOption(w: *std.Io.Writer, flag: []const u8, value: ?[]const u8) std.Io.Writer.Error!void {
+    try w.writeByte(' ');
+    const v = value orelse return w.writeAll(flag);
+    // The parser takes a value that starts with `-` only in this form.
+    if (v.len > 0 and v[0] == '-') return writeWord(w, &.{ flag, "=", v });
+    try w.writeAll(flag);
+    try w.writeByte(' ');
+    try writeWord(w, &.{v});
+}
+
+fn writeArgs(w: *std.Io.Writer, spec: *const cli_args.Spec, args: []const []const u8) std.Io.Writer.Error!void {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len == 0) continue;
+        const takes_value = if (flagOf(spec, arg)) |flag| flag.value == .required else false;
+        if (takes_value and i + 1 < args.len) {
+            try writeOption(w, arg, args[i + 1]);
+            i += 1;
+            continue;
+        }
+        try w.writeByte(' ');
+        try writeWord(w, &.{arg});
+    }
+}
+
+/// A word that the user fills in, such as `<name>` or `hf://<org>/<repo>`, stays as it is.
+fn isPlaceholder(word: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, word, '<') orelse return false;
+    if (std.mem.indexOfScalarPos(u8, word, open, '>') == null) return false;
+    for (word) |c| if (std.ascii.isWhitespace(c) or c == '\'' or c == '"' or c == '`' or c == '$') return false;
+    return true;
+}
+
+fn plain(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-_./:=@%+,", c) != null;
+}
+
+fn allPlain(parts: []const []const u8) bool {
+    var len: usize = 0;
+    for (parts) |part| {
+        len += part.len;
+        for (part) |c| if (!plain(c)) return false;
+    }
+    return len > 0;
+}
+
+/// The one quoting of a word for a POSIX shell: in single quotes when it has another character than the
+/// `plain` ones. `parts` are written as one word.
+fn writeWord(w: *std.Io.Writer, parts: []const []const u8) std.Io.Writer.Error!void {
+    if (allPlain(parts) or (parts.len == 1 and isPlaceholder(parts[0]))) {
+        for (parts) |part| try w.writeAll(part);
+        return;
+    }
+    try w.writeByte('\'');
+    for (parts) |part| for (part) |c| {
+        if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    };
+    try w.writeByte('\'');
 }
 
 const Found = struct { spec: *const cli_args.Spec, parent: ?*const cli_args.Spec = null };
@@ -75,6 +264,44 @@ fn find(id: cli_args.CommandId) Found {
         for (spec.sub) |*sub| if (sub.id == id) return .{ .spec = sub, .parent = spec };
     }
     return .{ .spec = &cli_args.SHORTHAND_SPEC };
+}
+
+/// The words of a line as a POSIX shell splits them, for the forms that `writeWord` writes. A character
+/// that the shell would read as more than a letter, outside quotes, is an error.
+fn shellWords(a: std.mem.Allocator, line: []const u8) ![]const []const u8 {
+    var words: std.ArrayList([]const u8) = .empty;
+    var word: std.ArrayList(u8) = .empty;
+    var in_word = false;
+    var i: usize = 0;
+    while (i < line.len) {
+        const c = line[i];
+        if (c == ' ') {
+            if (in_word) try words.append(a, try word.toOwnedSlice(a));
+            in_word = false;
+            i += 1;
+            continue;
+        }
+        in_word = true;
+        switch (c) {
+            '\'' => {
+                const end = std.mem.indexOfScalarPos(u8, line, i + 1, '\'') orelse return error.UnclosedQuote;
+                try word.appendSlice(a, line[i + 1 .. end]);
+                i = end + 1;
+            },
+            '\\' => {
+                if (i + 1 >= line.len) return error.TrailingBackslash;
+                try word.append(a, line[i + 1]);
+                i += 2;
+            },
+            '"', '`', '$', '>', '<', '|', '&', ';', '(', ')', '*', '?', '~', '^', '#' => return error.UnquotedShellCharacter,
+            else => {
+                try word.append(a, c);
+                i += 1;
+            },
+        }
+    }
+    if (in_word) try words.append(a, try word.toOwnedSlice(a));
+    return words.toOwnedSlice(a);
 }
 
 /// The parser reads the text of the command back: the same command, positionals and flag, and `-g` if
@@ -102,9 +329,10 @@ fn expectReadBack(command: Command, positionals: usize, flag: ?[]const u8) !void
     }
 }
 
+/// Not commands that a message can tell somebody to run.
+const not_commands = [_]cli_args.CommandId{ .help, .version, .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group, .script_shorthand };
+
 test "command_text: the parser reads each command back, with the scope of the message" {
-    // Not commands that a message can tell somebody to run.
-    const not_commands = [_]cli_args.CommandId{ .help, .version, .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group, .script_shorthand };
     var with_g: usize = 0;
     for (std.enums.values(cli_args.CommandId)) |id| {
         errdefer std.debug.print("command {t}\n", .{id});
@@ -138,6 +366,7 @@ test "command_text: the parser reads back the commands with flags that messages 
         .{ .{ .id = .citations, .args = &.{"--write"} }, 0, "--write" },
         .{ .{ .id = .publish, .args = &.{"--apply"} }, 0, "--apply" },
         .{ .{ .id = .trust_remove, .args = &.{ "o", "--fingerprint", "<SHA256:...>" } }, 1, "--fingerprint" },
+        .{ .{ .id = .registry_add, .args = &.{ "--key", "k", "o/r" } }, 1, "--key" },
     }) |row| try expectReadBack(row[0], row[1], row[2]);
 }
 
@@ -161,6 +390,130 @@ test "command_text: the words of a message" {
     var either = text(.user, &.{ .{ .id = .uninstall, .args = &.{ "--weight", "pack" } }, .{ .id = .store_gc } });
     either.separator = "; ";
     try std.testing.expectFmt("qpk uninstall -g --weight pack; qpk store gc", "{f}", .{either.bare()});
+}
+
+test "command_text: a printed command repeats the options of the running one" {
+    const cuda: Invocation = .{ .scope = .project, .carried = &.{
+        .{ .flag = "--endpoint", .value = "cuda" },
+        .{ .flag = "--from-source" },
+        .{ .flag = "--name", .value = "tool" },
+        .{ .flag = "--build", .value = "echo it's > out" },
+        .{ .flag = "--local" },
+    } };
+    const build = "--build 'echo it'\\''s > out'";
+    for ([_]struct { Invocation, []const Command, []const u8 }{
+        .{ cuda, &.{ .{ .id = .lock }, .{ .id = .install } }, "qpk lock --endpoint cuda --from-source --local && qpk install --endpoint cuda --from-source --local" },
+        // The name and the build of `qpk add` go to its approval, in quotes for the shell.
+        .{ cuda, &.{ .{ .id = .approve, .args = &.{"path:/p"} }, .{ .id = .add, .args = &.{"path:/p"} } }, "qpk approve --endpoint cuda --from-source --name tool " ++ build ++ " --local path:/p && " ++
+            "qpk add --endpoint cuda --from-source --name tool " ++ build ++ " --local path:/p" },
+        // The value of the site wins.
+        .{ cuda, &.{.{ .id = .add, .args = &.{ "<spec>", "--name", "<other-name>" } }}, "qpk add --endpoint cuda --from-source " ++ build ++ " --local <spec> --name <other-name>" },
+        .{ cuda.without(.from_source), &.{.{ .id = .update }}, "qpk update --endpoint cuda --local" },
+        .{ cuda.withDevice("<profile>"), &.{.{ .id = .lock }}, "qpk lock --from-source --local --device <profile>" },
+        .{ cuda.forScope(.user), &.{.{ .id = .install, .args = &.{"x"} }}, "qpk install -g --from-source x" },
+        // `--local` of `qpk config set` is another option.
+        .{ cuda, &.{.{ .id = .config_set, .args = &.{ "publish.sign", "true" } }}, "qpk config set publish.sign true" },
+        // A value that starts with `-`.
+        .{ .{ .scope = .user, .carried = &.{.{ .flag = "--device", .value = "-box.yaml" }} }, &.{.{ .id = .verify }}, "qpk verify -g --device=-box.yaml" },
+        // A command that only reads, for another computer, does not install over the store.
+        .{ .{ .scope = .project, .guard_store = true, .carried = &.{.{ .flag = "--endpoint", .value = "cuda" }} }, &.{ .{ .id = .clean }, .{ .id = .install, .args = &.{"--frozen"} } }, "qpk lock --endpoint cuda" },
+        .{ .{ .scope = .project, .folder = "/r/my pkg" }, &.{.{ .id = .notices, .args = &.{"--write"} }}, "cd '/r/my pkg' && qpk notices --write" },
+        .{ .{ .scope = .project, .folder = "/r/my pkg", .carried = &.{.{ .flag = "--package", .value = "one" }} }, &.{.{ .id = .publish, .args = &.{"--apply"} }}, "qpk publish --package one --apply" },
+    }) |row| try std.testing.expectFmt(row[2], "{f}", .{row[0].textOf(row[1]).bare()});
+}
+
+const round_trip_options = [_]Carried{
+    .{ .flag = "--endpoint", .value = "cuda" },
+    .{ .flag = "--device", .value = "-my box.yaml" },
+    .{ .flag = "--from-source" },
+    .{ .flag = "--trust-publisher", .value = "o'x=SHA256:abc" },
+    .{ .flag = "--local" },
+    .{ .flag = "--no-modify-path" },
+    .{ .flag = "--name", .value = "tool" },
+    .{ .flag = "--kind", .value = "lib" },
+    .{ .flag = "--subdir", .value = "sub dir" },
+    .{ .flag = "--version", .value = "^0.2.0" },
+    .{ .flag = "--sha256", .value = "ab" },
+    .{ .flag = "--build", .value = "make > out; echo \"$HOME\" `x` ~ #" },
+    .{ .flag = "--tag-only" },
+    .{ .flag = "--asset", .value = "a b.tar.gz" },
+    .{ .flag = "--source-archive", .value = "s.tar.gz" },
+    .{ .flag = "--sign-key", .value = "~/k" },
+    .{ .flag = "--package", .value = "one" },
+    .{ .flag = "--remote", .value = "up" },
+};
+
+/// What the parser must read back for `option`: null when the printed command leaves it out.
+fn expectedValue(spec: *const cli_args.Spec, inv: Invocation, option: Carried) ?[]const u8 {
+    const flag = flagOf(spec, option.flag) orelse return null;
+    if (!flag.carry) return null;
+    if (!inv.keeps_target and (isTarget(option.flag) or std.mem.eql(u8, option.flag, "--local"))) return null;
+    if (inv.device) |device| {
+        if (std.mem.eql(u8, option.flag, "--device")) return device;
+        if (isTarget(option.flag)) return null;
+    }
+    if (std.mem.eql(u8, option.flag, "--from-source")) if (inv.switches.from_source) |on| return if (on) "" else null;
+    return option.value orelse "";
+}
+
+test "command_text: each command with each carried option and override is read back by the parser" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var checked: usize = 0;
+    for ([_]Scope{ .project, .user }) |scope| {
+        // `--local` and `-g` are never on one command line.
+        var kept: std.ArrayList(Carried) = .empty;
+        for (round_trip_options) |option| {
+            if (scope == .user and std.mem.eql(u8, option.flag, "--local")) continue;
+            try kept.append(a, option);
+        }
+        const options = kept.items;
+        const base: Invocation = .{ .scope = scope, .carried = options };
+        for ([_]Invocation{
+            base,
+            base.with(.from_source),
+            base.without(.from_source),
+            base.withDevice("other.yaml"),
+            base.forScope(.project),
+            base.forScope(.user),
+        }) |inv| {
+            for (std.enums.values(cli_args.CommandId)) |id| {
+                if (std.mem.indexOfScalar(cli_args.CommandId, &not_commands, id) != null) continue;
+                const found = find(id);
+                const args: []const []const u8 = &.{ "a", "b" };
+                const command: Command = .{ .id = id, .args = args[0..found.spec.positionals.min] };
+                const line = try std.fmt.allocPrint(a, "{f}", .{inv.textOf(&.{command}).bare()});
+                errdefer std.debug.print("{s}\n", .{line});
+                const words = try shellWords(a, line);
+                try std.testing.expectEqualStrings("qpk", words[0]);
+                const top = cli_args.lookupCommand(words[1]) orelse return error.UnknownCommand;
+                // The parser refuses a flag that is there twice, one that the command does not take, and two that conflict.
+                const parsed = try cli_args.parseDispatch(a, top, words[2..], null);
+                try std.testing.expectEqual(id, parsed.spec.id);
+                try std.testing.expectEqual(found.spec.positionals.min, parsed.positionals.items.len);
+                try std.testing.expectEqual(inv.scope == .user and found.spec.takesGlobal(), parsed.has("--global"));
+                for (options) |option| {
+                    errdefer std.debug.print("{s}\n", .{option.flag});
+                    const want = expectedValue(found.spec, inv, option) orelse {
+                        try std.testing.expect(!parsed.has(option.flag));
+                        continue;
+                    };
+                    try std.testing.expect(parsed.has(option.flag));
+                    if (option.value != null) {
+                        const values = try parsed.getAllAlloc(a, option.flag);
+                        try std.testing.expectEqual(@as(usize, 1), values.len);
+                        try std.testing.expectEqualStrings(want, values[0]);
+                    }
+                    checked += 1;
+                }
+                if (inv.switches.from_source orelse false) {
+                    try std.testing.expectEqual(flagOf(found.spec, "--from-source") != null, parsed.has("--from-source"));
+                }
+            }
+        }
+    }
+    try std.testing.expect(checked > 500);
 }
 
 test "command_text: -g, a project, and a folder without one" {

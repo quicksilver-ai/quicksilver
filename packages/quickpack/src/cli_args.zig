@@ -28,6 +28,9 @@ pub const Flag = struct {
     value: ValueKind = .none,
     value_hint: []const u8 = "",
     repeatable: bool = false,
+    /// A `qpk` command that a message prints repeats this option of the running command, if it takes the
+    /// option with `carry` too (#2090). False for an option that a printed command changes on purpose.
+    carry: bool = false,
 };
 
 pub const Positionals = struct {
@@ -156,9 +159,10 @@ pub const Spec = struct {
 };
 
 /// Shared `--endpoint` / `--device` flags declared once and reused across commands.
+/// The target: one unit, so a command that takes one of them takes both.
 pub const TARGET_FLAGS = [_]Flag{
-    .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
-    .{ .name = "--device", .value = .required, .value_hint = "<dev>" },
+    .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>", .carry = true },
+    .{ .name = "--device", .value = .required, .value_hint = "<dev>", .carry = true },
 };
 
 pub const GLOBAL_FLAGS = [_]Flag{
@@ -167,42 +171,60 @@ pub const GLOBAL_FLAGS = [_]Flag{
 
 const TARGET_AND_GLOBAL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS;
 
+const FROM_SOURCE_FLAG: Flag = .{ .name = "--from-source", .value = .none, .carry = true };
+const TRUST_PUBLISHER_FLAG: Flag = .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true, .carry = true };
+const LOCAL_FLAG: Flag = .{ .name = "--local", .value = .none, .carry = true };
+const NO_MODIFY_PATH_FLAG: Flag = .{ .name = "--no-modify-path", .value = .none, .carry = true };
+
+/// The words of `qpk add` that make its entry, and so its build. `qpk approve <spec>` takes them too, so that
+/// it approves the build that this `qpk add` asks for (#2090).
+const ENTRY_FLAGS = [_]Flag{
+    .{ .name = "--name", .value = .required, .value_hint = "<n>", .carry = true },
+    .{ .name = "--kind", .value = .required, .value_hint = "<k>", .carry = true },
+    .{ .name = "--subdir", .value = .required, .value_hint = "<p>", .carry = true },
+    .{ .name = "--version", .value = .required, .value_hint = "<range>", .carry = true },
+    .{ .name = "--sha256", .value = .required, .value_hint = "<hex>", .carry = true },
+    .{ .name = "--build", .value = .required, .value_hint = "<cmd>", .carry = true },
+};
+
 const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--weight", .value = .required, .value_hint = "<name>" },
     .{ .name = "--frozen", .value = .none },
     .{ .name = "--offline", .value = .none },
     .{ .name = "--allow-builds", .value = .none },
     .{ .name = "--no-build", .value = .none },
-    .{ .name = "--no-modify-path", .value = .none },
-    .{ .name = "--from-source", .value = .none },
-    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
-    .{ .name = "--local", .value = .none },
+    NO_MODIFY_PATH_FLAG,
+    FROM_SOURCE_FLAG,
+    TRUST_PUBLISHER_FLAG,
+    LOCAL_FLAG,
     .{ .name = "--rebuild", .value = .none },
 };
 
 const REMOVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--weight", .value = .required, .value_hint = "<name>" },
     .{ .name = "--keep-cache", .value = .none },
-    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
+    TRUST_PUBLISHER_FLAG,
 };
 
 const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
-    .{ .name = "--from-source", .value = .none },
-    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
-    .{ .name = "--local", .value = .none },
+    FROM_SOURCE_FLAG,
+    TRUST_PUBLISHER_FLAG,
+    LOCAL_FLAG,
 };
 
 const APPROVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--update", .value = .none },
-    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
-};
+    TRUST_PUBLISHER_FLAG,
+    FROM_SOURCE_FLAG,
+    LOCAL_FLAG,
+} ++ ENTRY_FLAGS;
 
 const UPDATE_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
-    .{ .name = "--no-modify-path", .value = .none },
-    .{ .name = "--from-source", .value = .none },
-    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
-    .{ .name = "--local", .value = .none },
+    NO_MODIFY_PATH_FLAG,
+    FROM_SOURCE_FLAG,
+    TRUST_PUBLISHER_FLAG,
+    LOCAL_FLAG,
 };
 
 const CONFIG_SCOPE_FLAGS = [_]Flag{
@@ -575,18 +597,12 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .add,
         .name = "add",
-        .flags = &(GLOBAL_FLAGS ++ [_]Flag{
-            .{ .name = "--name", .value = .required, .value_hint = "<n>" },
-            .{ .name = "--kind", .value = .required, .value_hint = "<k>" },
-            .{ .name = "--subdir", .value = .required, .value_hint = "<p>" },
-            .{ .name = "--version", .value = .required, .value_hint = "<range>" },
-            .{ .name = "--sha256", .value = .required, .value_hint = "<hex>" },
-            .{ .name = "--build", .value = .required, .value_hint = "<cmd>" },
-            .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
+        .flags = &(TARGET_AND_GLOBAL_FLAGS ++ ENTRY_FLAGS ++ [_]Flag{
             .{ .name = "--no-install", .value = .none },
-            .{ .name = "--no-modify-path", .value = .none },
-            .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
-            .{ .name = "--local", .value = .none },
+            NO_MODIFY_PATH_FLAG,
+            FROM_SOURCE_FLAG,
+            TRUST_PUBLISHER_FLAG,
+            LOCAL_FLAG,
         }),
         .conflicts = &.{.{ "--local", "--global" }},
         .positionals = .{ .names = &.{"<spec>"}, .min = 1, .max = 1 },
@@ -612,6 +628,7 @@ pub const COMMANDS = [_]Spec{
         .id = .approve,
         .name = "approve",
         .flags = &APPROVE_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
         .positionals = .{ .names = &.{"[name|spec...]"}, .min = 0, .max = null },
         .summary = "Grant a local permit for these exact build inputs (without a name: every build of the project)",
     },
@@ -649,8 +666,8 @@ pub const COMMANDS = [_]Spec{
         .id = .adapt,
         .name = "adapt",
         .flags = &.{
-            .{ .name = "--name", .value = .required, .value_hint = "<n>" },
-            .{ .name = "--kind", .value = .required, .value_hint = "<k>" },
+            ENTRY_FLAGS[0],
+            ENTRY_FLAGS[1],
             .{ .name = "--overlay", .value = .required, .value_hint = "<file>" },
             .{ .name = "--write", .value = .none },
         },
@@ -720,16 +737,16 @@ pub const COMMANDS = [_]Spec{
         .flags = &(TARGET_FLAGS ++ [_]Flag{
             .{ .name = "--check", .value = .none },
             .{ .name = "--apply", .value = .none },
-            .{ .name = "--tag-only", .value = .none },
+            .{ .name = "--tag-only", .value = .none, .carry = true },
             .{ .name = "--yes", .value = .none },
-            .{ .name = "--asset", .value = .required, .value_hint = "<path>", .repeatable = true },
-            .{ .name = "--source-archive", .value = .required, .value_hint = "<tar.gz>" },
-            .{ .name = "--sign-key", .value = .required, .value_hint = "<path>" },
-            .{ .name = "--no-sign", .value = .none },
-            .{ .name = "--register", .value = .none },
-            .{ .name = "--package", .value = .required, .value_hint = "<name>" },
-            .{ .name = "--folder", .value = .required, .value_hint = "<path>" },
-            .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
+            .{ .name = "--asset", .value = .required, .value_hint = "<path>", .repeatable = true, .carry = true },
+            .{ .name = "--source-archive", .value = .required, .value_hint = "<tar.gz>", .carry = true },
+            .{ .name = "--sign-key", .value = .required, .value_hint = "<path>", .carry = true },
+            .{ .name = "--no-sign", .value = .none, .carry = true },
+            .{ .name = "--register", .value = .none, .carry = true },
+            .{ .name = "--package", .value = .required, .value_hint = "<name>", .carry = true },
+            .{ .name = "--folder", .value = .required, .value_hint = "<path>", .carry = true },
+            .{ .name = "--remote", .value = .required, .value_hint = "<remote>", .carry = true },
         }),
         .conflicts = &.{
             .{ "--package", "--folder" },
@@ -1603,6 +1620,40 @@ test "cli_args: table-driven guard over every spec in COMMANDS (including nested
             try testLeafSpec(alloc, spec);
         }
     }
+}
+
+/// `--global` and `--local` of `qpk config set`: the scope of a setting, another option than `-g`.
+fn settingScope(spec: *const Spec, flag: Flag) bool {
+    return !spec.takesGlobal() and (std.mem.eql(u8, flag.name, "--global") or std.mem.eql(u8, flag.name, "--local"));
+}
+
+test "cli_args: each copy of an option carries as the others do, and a command takes the whole target (#2090)" {
+    const a = std.testing.allocator;
+    var specs: std.ArrayList(*const Spec) = .empty;
+    defer specs.deinit(a);
+    for (&COMMANDS) |*spec| {
+        try specs.append(a, spec);
+        for (spec.sub) |*sub| try specs.append(a, sub);
+    }
+    var carried: usize = 0;
+    for (specs.items) |spec| {
+        errdefer std.debug.print("qpk {s}\n", .{spec.name});
+        var target: usize = 0;
+        for (spec.flags) |flag| {
+            if (std.mem.eql(u8, flag.name, "--endpoint") or std.mem.eql(u8, flag.name, "--device")) target += 1;
+            if (flag.carry) carried += 1;
+            if (settingScope(spec, flag)) continue;
+            for (specs.items) |other| {
+                for (other.flags) |same| {
+                    if (!std.mem.eql(u8, same.name, flag.name) or settingScope(other, same)) continue;
+                    errdefer std.debug.print("{s} of qpk {s}\n", .{ flag.name, other.name });
+                    try std.testing.expectEqual(flag.carry, same.carry);
+                }
+            }
+        }
+        try std.testing.expect(target == 0 or target == 2);
+    }
+    try std.testing.expect(carried > 40);
 }
 
 test "cli_args: D2 pass-through rule on run and script shorthand" {
