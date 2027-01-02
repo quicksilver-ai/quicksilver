@@ -56,17 +56,21 @@ pub fn findPackageRef(
     return if (dep_opt) |dep| .{ .declared = dep } else .source;
 }
 
-/// The key of the lock section for `backend` on `os_name`, for a caller that knows no architecture:
-/// the installed files are those of one machine.
-pub fn sectionKeyForBackend(lf_opt: ?*const manifest.Lockfile, backend: []const u8, os_name: []const u8) ?[]const u8 {
+/// The key of the lock section for `backend` on `os_name` and `arch`, the section that `checkLock` checks
+/// (#2077). A lock without it gives a section of the backend on that OS, else on another OS.
+pub fn sectionKeyForBackend(lf_opt: ?*const manifest.Lockfile, backend: []const u8, os_name: []const u8, arch: []const u8) ?[]const u8 {
     const lf = lf_opt orelse return null;
+    var same_os: ?[]const u8 = null;
     var other_os: ?[]const u8 = null;
     for (lf.sections.items) |*sec| {
         if (!std.ascii.eqlIgnoreCase(sec.backend, backend)) continue;
-        if (std.mem.eql(u8, sec.os, os_name)) return sec.key;
-        if (other_os == null) other_os = sec.key;
+        if (!std.mem.eql(u8, sec.os, os_name)) {
+            if (other_os == null) other_os = sec.key;
+        } else if (std.mem.eql(u8, sec.arch, arch)) {
+            return sec.key;
+        } else if (same_os == null) same_os = sec.key;
     }
-    return other_os;
+    return same_os orelse other_os;
 }
 
 /// The one reader of the manifest in a package folder (#466 P20, #2061). For an adapted package the
@@ -566,9 +570,10 @@ test "dep_manifest: findPackageRef takes the entry of the caller's section (#206
     try std.testing.expectEqualStrings("overlay", findPackageRef(&lf, "cuda/linux/x86_64", null, "dual").locked.adapter.?);
     // The lock has no section for this machine: any section that names the package.
     try std.testing.expect(findPackageRef(&lf, "metal/macos/arm64", null, "dual") == .locked);
-    try std.testing.expectEqualStrings("cuda/linux/x86_64", sectionKeyForBackend(&lf, "cuda", "linux").?);
-    try std.testing.expectEqualStrings("cpu/linux/x86_64", sectionKeyForBackend(&lf, "cpu", "macos").?);
-    try std.testing.expect(sectionKeyForBackend(&lf, "metal", "macos") == null);
+    try std.testing.expectEqualStrings("cuda/linux/x86_64", sectionKeyForBackend(&lf, "cuda", "linux", "x86_64").?);
+    try std.testing.expectEqualStrings("cuda/linux/x86_64", sectionKeyForBackend(&lf, "cuda", "linux", "arm64").?);
+    try std.testing.expectEqualStrings("cpu/linux/x86_64", sectionKeyForBackend(&lf, "cpu", "macos", "arm64").?);
+    try std.testing.expect(sectionKeyForBackend(&lf, "metal", "macos", "arm64") == null);
     try std.testing.expect(findPackageRef(&lf, null, null, "other") == .source);
     const dep: manifest.DepSpec = .{ .name = @constCast("other"), .kind = .lib, .source = .path };
     try std.testing.expect(findPackageRef(null, null, &dep, "other") == .declared);

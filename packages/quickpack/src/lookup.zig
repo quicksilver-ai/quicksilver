@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const backend_catalog = @import("backend_catalog");
+const quickdevice = @import("quickdevice");
 const fsopen = @import("fsopen");
 const command_text = @import("command_text.zig");
 const declaration = @import("declaration.zig");
@@ -612,6 +613,7 @@ fn listEntrypointPackagesInScope(
     };
 
     const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
+    const section_key = dep_manifest.sectionKeyForBackend(lf_ptr, endpoint, os_name, quickdevice.Arch.fromBuiltin().asString());
     var matched: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer {
         for (matched.items) |s| a.free(s);
@@ -638,7 +640,7 @@ fn listEntrypointPackagesInScope(
         defer pkg_dir.close();
 
         const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
-        const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, endpoint, os_name), dep_opt, name);
+        const ref = dep_manifest.findPackageRef(lf_ptr, section_key, dep_opt, name);
         var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, ref) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileTooBig => return error.FileTooBig,
@@ -857,7 +859,8 @@ pub fn resolveEntrypoint(
                 const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
                 const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
-                const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, ctx.endpoint, os_name), dep_opt, ctx.name);
+                const section_key = dep_manifest.sectionKeyForBackend(lf_ptr, ctx.endpoint, os_name, quickdevice.Arch.fromBuiltin().asString());
+                const ref = dep_manifest.findPackageRef(lf_ptr, section_key, dep_opt, ctx.name);
                 var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, os_name, ref) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.FileTooBig => return error.FileTooBig,
@@ -1956,6 +1959,73 @@ test "quickpack_lookup: the lock section of the endpoint says which manifest of 
     var ep = try resolveEntrypoint(a, io, proj, "two", "cpu");
     defer ep.deinit(a);
     try std.testing.expectEqualStrings("native_init", ep.symbol.?);
+}
+
+test "quickpack_lookup: the adapter of a package comes from the lock section of this machine's architecture (#2077)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj/.quickpack/libs/two");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "package:\n  name: app\n  version: 0.1.0\n" });
+
+    // The section of the other architecture comes first and uses an adapter; checkLock never reads it here.
+    const os = backend_catalog.osNameFromTag(builtin.os.tag);
+    const arch = quickdevice.Arch.fromBuiltin().asString();
+    const other_arch = if (std.mem.eql(u8, arch, "arm64")) "x86_64" else "arm64";
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const entry =
+        \\      two:
+        \\        kind: libs
+        \\        source: path
+        \\        resolved: path:upstream
+        \\        base_identity_sha256: "qpk-base-inputs-v1:
+    ++ sha ++
+        \\"
+        \\        install_path: .quickpack/libs/two
+        \\        prepared_sha256: "sha256-tree-v2:
+    ++ sha ++
+        \\"
+        \\        edges:
+        \\          - from: "root:app"
+        \\            want: head
+        \\
+    ;
+    const lock = try std.fmt.allocPrint(a,
+        \\version: 5
+        \\sections:
+        \\  cpu/{s}/{s}:
+        \\    backend: cpu
+        \\    os: {s}
+        \\    arch: {s}
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\{s}        adapter: overlay
+        \\  cpu/{s}/{s}:
+        \\    backend: cpu
+        \\    os: {s}
+        \\    arch: {s}
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\{s}
+    , .{ os, other_arch, os, other_arch, entry, os, arch, os, arch, entry });
+    defer a.free(lock);
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.lock", .data = lock });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/two/quickpack.yaml", .data = "package:\n  name: two\n  version: 1.0.0\nentrypoints:\n  default:\n    library: libnative.so\n    symbol: native_init\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/two/.quickpack-adapted.yaml", .data = "package:\n  name: two\n  version: 1.0.0\nentrypoints:\n  cuda:\n    library: liboverlay.so\n    symbol: overlay_init\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/two/libnative.so", .data = "x" });
+
+    var ep = try resolveEntrypoint(a, io, proj, "two", "cpu");
+    defer ep.deinit(a);
+    try std.testing.expectEqualStrings("native_init", ep.symbol.?);
+    const listed = try listEntrypointPackages(a, io, proj, .lib, "cpu");
+    defer freeStringSlice(a, listed);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("two", listed[0]);
 }
 
 test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {
