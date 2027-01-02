@@ -12327,9 +12327,9 @@ pub fn installTransactionalWithGen(
     return installTransactional(allocator, io, m, lf, filter, endpoint, opts);
 }
 
-/// Whether the entries of `sec` are as qpk wrote them, so that a new `resolution` may cover them. `gen`
+/// Whether the entries of `sec` are as qpk wrote them, so that a new `resolution` or notices may cover them. `gen`
 /// has quickpack.yaml as it was before this command.
-fn keptEntriesProven(
+pub fn keptEntriesProven(
     a: Allocator,
     io: std.Io,
     gen: *const activation.Generation,

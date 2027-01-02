@@ -1208,9 +1208,16 @@ sys.exit(rc)
                 self.assertIn("the address of 'dep' holds a login", r.stderr)
                 self.assertNotIn(secret, r.stdout+r.stderr)
                 self.assertEqual(lock.read_text(), bad)
+        # Only the installed copy confirms an edited lock.
+        kept = installed.read_text()
         for command in (("notices",), ("citations",)):
             with self.subTest(command=command):
+                r = self.call(*command, reject=True)
+                self.assertTrue(r.stderr.endswith("\nerror: UnconfirmedLockEntries\n"), r.stderr[-600:])
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                installed.write_text(bad)
                 r = self.call(*command)
+                installed.write_text(kept)
                 self.assertIn(address, r.stdout)
                 self.assertNotIn(secret, r.stdout+r.stderr)
         for command in ("install", "lock"):
@@ -1282,6 +1289,32 @@ sys.exit(rc)
         profile = self.root/f"{endpoint}-{system}.yaml"
         profile.write_text(f"schema_version: 1\ndevice_id: test-{endpoint}\nvendor: nvidia\nos: {system}\narch: {arch}\nendpoints: [{endpoint}]\n")
         return profile
+
+    def test_notices_refuse_a_lock_that_nothing_confirms(self):
+        """Notices and citations are published, so they come only from a lock that qpk wrote."""
+        # `qpk licenses` checks the project too, so it needs a license of its own.
+        (self.project/"LICENSE").write_text(self.MIT)
+        self.call("install", self.git_package("dep", self.declared("  kind: lib\n", "dep")))
+        lock = self.project/"quickpack.lock"
+        good, address = lock.read_text(), "git+https://fixture.local/dep.git"
+        self.assertEqual(good.count(address), 1)
+        wrong = good.replace(address, "git+https://fixture.local/other.git")
+        lock.write_text(wrong)
+        written = (self.project/"THIRD_PARTY_NOTICES.md", self.project/"CITATIONS.md")
+        for args in (("notices",), ("notices", "--write"), ("citations",), ("citations", "--write"), ("licenses", "--write-notices")):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                self.assertIn("qpk cannot confirm the entries of quickpack.lock", r.stderr)
+                self.assertTrue(r.stderr.endswith("\nerror: UnconfirmedLockEntries\n"), r.stderr[-600:])
+                self.assertEqual(r.stdout, "")
+                self.assertFalse(any(path.exists() for path in written))
+        self.assertNotIn("cannot confirm", self.call("licenses").stderr)
+        self.assertEqual(lock.read_text(), wrong)
+        lock.write_text(good)
+        self.assertIn(address, self.call("notices").stdout)
+        self.call("citations", "--write")
+        self.call("licenses", "--write-notices")
+        self.assertTrue(all(path.exists() for path in written))
 
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
