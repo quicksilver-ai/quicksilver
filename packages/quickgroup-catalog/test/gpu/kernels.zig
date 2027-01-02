@@ -1445,7 +1445,7 @@ test "gpu: precompiled_catalog staticUnitSha256 matches SHA-256 of u.source for 
 
 test "gpu: report declared runtime kernels not dispatched during GPU suite" {
     const summary = catalog.metal_units.declaredDispatchSummary();
-    try std.testing.expectEqual(@as(usize, 79), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 91), summary.declared_core);
     try std.testing.expectEqual(@as(usize, 13), summary.declared_mlx);
     catalog.metal_units.logUntestedDeclaredKernels();
 }

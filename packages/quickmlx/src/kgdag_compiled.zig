@@ -18,11 +18,11 @@ const compile_fuse = @import("compile_fuse.zig");
 const stock_binary = @import("stock_binary.zig");
 const stock_kernel = @import("stock_kernel.zig");
 
-pub const WPT_THRESHOLD: u32 = 1 << 16;
+pub const WPT_THRESHOLD: u32 = metal_units.MLX_ELEM_WPT_THRESHOLD;
 
 /// Upper bound on total elements handled by 32-bit KGDAG index math (`base + WPT` never wraps `u32`).
 /// Larger tensors fall through cleanly to `compile_kernel.zig`'s 64-bit kernel.
-pub const MAX_CONTIG_ELEMS: u32 = std.math.maxInt(u32) - 4;
+pub const MAX_CONTIG_ELEMS: u32 = metal_units.MLX_ELEM_MAX_CONTIG_ELEMS;
 
 /// Extra 32-bit bit-packed scalar parameters (e.g. `swiglu_oai` alpha/limit/neg_limit).
 pub const ExtraParams = struct {
@@ -113,15 +113,6 @@ fn dtSuffix(comptime dt: ext.DType) []const u8 {
         .bfloat16 => "bf16",
         .float16 => "f16",
         .float32 => "f32",
-        else => @compileError("kgdag_compiled: unsupported float dtype"),
-    };
-}
-
-fn wptFor(comptime dt: ext.DType, wide: bool) u32 {
-    if (!wide) return 1;
-    return switch (dt) {
-        .bfloat16, .float16 => 4,
-        .float32 => 2,
         else => @compileError("kgdag_compiled: unsupported float dtype"),
     };
 }
@@ -466,10 +457,9 @@ fn encodeUnaryContigTyped(
     var p: ContigParams = .{ .total_elems = total };
     try enc.setValue(ContigParams, &p, 2);
 
-    const wpt = comptime wptFor(dt, wide);
-    const nthreads: u32 = @intCast((@as(u64, total) + wpt - 1) / wpt);
-    const tg: u32 = @min(nthreads, pso.max_tg_threads);
-    try enc.launchThreads(ticket, .{ nthreads, 1, 1 }, .{ tg, 1, 1 });
+    const launch = metal_units.planMlxElemContigLaunch(total, dt.byteSize(), pso.max_tg_threads);
+    std.debug.assert(launch.wide == wide);
+    try enc.launchThreads(ticket, .{ launch.nthreads, 1, 1 }, .{ launch.tg, 1, 1 });
 }
 
 pub fn encodeUnaryContig(
@@ -632,10 +622,9 @@ fn encodeBinaryContigTyped(
         try enc.setValue(ContigParams, &p, 3);
     }
 
-    const wpt = comptime wptFor(dt, wide);
-    const nthreads: u32 = @intCast((@as(u64, total) + wpt - 1) / wpt);
-    const tg: u32 = @min(nthreads, pso.max_tg_threads);
-    try enc.launchThreads(ticket, .{ nthreads, 1, 1 }, .{ tg, 1, 1 });
+    const launch = metal_units.planMlxElemContigLaunch(total, dt.byteSize(), pso.max_tg_threads);
+    std.debug.assert(launch.wide == wide);
+    try enc.launchThreads(ticket, .{ launch.nthreads, 1, 1 }, .{ launch.tg, 1, 1 });
 }
 
 pub fn encodeBinaryContig(

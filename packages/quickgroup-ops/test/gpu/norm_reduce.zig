@@ -4013,3 +4013,113 @@ test "gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-
 
     try case.finish();
 }
+
+test "gpu: #504 ops.layerNorm 0-ULP parity vs mlx_fast_layer_norm (bf16/f16/f32, D=1152 + looped D=7000, opt w/b, in-place)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = quickmlx.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x504_1a0e });
+    defer case.deinit();
+
+    const LS = test_operands.LayoutSpec;
+    const checkCase = struct {
+        fn run(
+            c: *qs.Context,
+            ca: *test_operands.Case,
+            comptime dt: qs.DType,
+            comptime Elem: type,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            has_w: bool,
+            has_b: bool,
+            in_place: bool,
+            stream: m.mlx_stream,
+            empty_arr: m.mlx_array,
+        ) !void {
+            const route: ops_host.ops.LayerNormRoute = switch (dt) {
+                .bfloat16 => .metal_bf16,
+                .float16 => .metal_f16,
+                .float32 => .metal_f32,
+                else => unreachable,
+            };
+            const x = try ca.mlxInput("x", dt, &.{ rows, dim }, .{
+                .layout = LS.fromContract(ops_host.ops.layer_norm_contract, .x, route),
+            });
+            const w_op = if (has_w) try ca.mlxInput("w", dt, &.{dim}, .{
+                .layout = LS.fromContract(ops_host.ops.layer_norm_contract, .weight, route),
+            }) else null;
+            const b_op = if (has_b) try ca.mlxInput("b", dt, &.{dim}, .{
+                .layout = LS.fromContract(ops_host.ops.layer_norm_contract, .bias, route),
+            }) else null;
+            const out_op = if (!in_place) try ca.output("out", dt, &.{ rows, dim }, .{
+                .layout = LS.fromContract(ops_host.ops.layer_norm_contract, .out, route),
+            }) else null;
+            const io_op = if (in_place) try ca.inout("io", dt, &.{ rows, dim }, .{
+                .layout = LS.fromContract(ops_host.ops.layer_norm_contract, .x, route),
+                .set = switch (Elem) {
+                    u16 => .{ .literal_u16 = try x.logical(u16) },
+                    f32 => .{ .literal_f32 = try x.logical(f32) },
+                    else => unreachable,
+                },
+            }) else null;
+
+            var cb = try c.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try ops_host.ops.layerNorm(
+                c.dev,
+                &c.pipelines,
+                &enc,
+                if (in_place) io_op.?.tensor else x.tensor,
+                if (w_op) |w| w.tensor else null,
+                if (b_op) |b| b.tensor else null,
+                if (in_place) io_op.?.tensor else out_op.?.tensor,
+                eps,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            var ref = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ref);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(
+                &ref,
+                x.mlx_arr.?,
+                if (w_op) |w| w.mlx_arr.? else empty_arr,
+                if (b_op) |b| b.mlx_arr.? else empty_arr,
+                eps,
+                stream,
+            ));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref));
+            const n: usize = @intCast(rows * dim);
+            const want: []const Elem = switch (dt) {
+                .bfloat16 => @as([*]const u16, @ptrCast(m.mlx_array_data_bfloat16(ref).?))[0..n],
+                .float16 => @as([*]const u16, @ptrCast(m.mlx_array_data_float16(ref).?))[0..n],
+                .float32 => m.mlx_array_data_float32(ref).?[0..n],
+                else => unreachable,
+            };
+            if (in_place) {
+                try io_op.?.expectEqual(Elem, want);
+            } else {
+                try out_op.?.expectEqual(Elem, want);
+            }
+        }
+    }.run;
+
+    // Qwen4 ViT exact width D=1152 (eps=1e-6): w+b, w-only, b-only, neither, in-place.
+    try checkCase(&ctx, &case, .bfloat16, u16, 16, 1152, 1e-6, true, true, false, s, empty);
+    try checkCase(&ctx, &case, .bfloat16, u16, 8, 1152, 1e-6, true, false, false, s, empty);
+    try checkCase(&ctx, &case, .bfloat16, u16, 8, 1152, 1e-6, false, true, false, s, empty);
+    try checkCase(&ctx, &case, .bfloat16, u16, 8, 1152, 1e-6, false, false, false, s, empty);
+    try checkCase(&ctx, &case, .bfloat16, u16, 8, 1152, 1e-6, true, true, true, s, empty);
+    // f16 looped (> 6656) and f32 normal.
+    try checkCase(&ctx, &case, .float16, u16, 4, 7000, 1e-5, true, true, false, s, empty);
+    try checkCase(&ctx, &case, .float32, f32, 8, 1152, 1e-6, true, true, false, s, empty);
+
+    try case.finish();
+}
