@@ -12,7 +12,8 @@ Use it to serve a model on your own machine. You need two things:
 Do not use it in these cases:
 
 - You have a weight pack but no engine for it. `qsrv` contains no model code of its own.
-- You need several models in one process, images or audio.
+- You need several models in one process, or audio.
+- You need images, and your engine does not support them. The start line of `qsrv` then has no `images` in `caps=`.
 
 `qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
 
