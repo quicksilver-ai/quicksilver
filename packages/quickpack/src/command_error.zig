@@ -530,6 +530,11 @@ const rows = [_]Row{
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
     },
     .{
+        .names = &.{"UnconfirmedLockEntries"},
+        .what = "quickpack.lock has entries that nothing confirms, and this command would keep them as they are",
+        .next = &.{.{ .id = .install }},
+    },
+    .{
         .names = &.{ "PackageNotInstalled", "StoreMismatch" },
         .what = "the installed packages are not those of quickpack.lock",
         .next = &.{.{ .id = .install }},

@@ -12318,7 +12318,7 @@ pub fn installTransactional(
         std.debug.print("qpk approve: {s} has entries that qpk cannot confirm; run {f} first, which compares them\n", .{
             manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}),
         });
-        return error.IncompleteResolution;
+        return error.UnconfirmedLockEntries;
     }
     var may_seal = !keeps_entries or proven;
     // Every other command walks all entries, so it can compare those that nothing confirms. An update looks up

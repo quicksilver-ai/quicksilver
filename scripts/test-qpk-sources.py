@@ -1722,23 +1722,44 @@ sys.exit(rc)
         text = lock.read_text()
         wrong = text.replace(good, git("rev-parse", "HEAD"))
         lock.write_text(wrong)
+        unconfirmed = ("qpk approve: quickpack.lock has entries that qpk cannot confirm; run `qpk install` first, which compares them\n",
+                       "\nerror: UnconfirmedLockEntries\n")
         # Named, it keeps the other entries, so it stops before the compare and says where the compare is.
-        for args, error in ((["approve"], "LockedCommitMismatch"), (["approve", "dep"], "IncompleteResolution")):
+        for args in (["approve"], ["approve", "dep"], ["approve", "--update", "dep"]):
             with self.subTest(args=args):
                 r = self.call(*args, reject=True)
-                self.assertTrue(r.stderr.endswith(f"\nerror: {error}\n"), r.stderr[-600:])
+                if args == ["approve"]:
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                else:
+                    self.assertIn(unconfirmed[0], r.stderr)
+                    self.assertTrue(r.stderr.endswith(unconfirmed[1]), r.stderr[-600:])
                 self.assertNotIn("approved", r.stderr)
                 self.assertEqual(lock.read_text(), wrong)
+        # The step that the refusal prints compares the commits.
+        r = self.call("install", reject=True)
+        self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+        self.assertEqual(lock.read_text(), wrong)
         # A new package is approved with the other entries as they are, so they must be confirmed.
         self.package("extra", self.declared("  kind: lib\n", "extra", self.BUILD))
         r = self.call("approve", "../extra", reject=True)
-        self.assertIn("has entries that qpk cannot confirm", r.stderr)
-        self.assertTrue(r.stderr.endswith("\nerror: IncompleteResolution\n"), r.stderr[-600:])
+        self.assertIn(unconfirmed[0], r.stderr)
+        self.assertTrue(r.stderr.endswith(unconfirmed[1]), r.stderr[-600:])
         self.assertEqual(lock.read_text(), wrong)
+        # No refused run left a permit: the build of dep still asks for one.
         lock.write_text(text)
+        r = self.call("install", reject=True)
+        self.assertTrue(r.stderr.endswith("\nerror: BuildApprovalRequired\n"), r.stderr[-600:])
         r = self.call("approve")
         self.assertIn("\nqpk: dep build ", r.stderr)
         self.assertIn("\nqpk: approved the builds above.", r.stderr)
+        self.call("install")
+        # A right lock that nothing confirms: version 4 holds no proof. The printed `qpk install` confirms it.
+        v4 = re.sub(r"(?m)^ +(build_mode|built): .*\n", "", lock.read_text().replace("version: 5\n", "version: 4\n"))
+        v4 = re.sub(r"(?m)^( +)prepared_sha256: (.*)\n", r"\1sha256: \2\n\1prepared_sha256: \2\n", v4)
+        lock.write_text(v4)
+        r = self.call("approve", "../extra", reject=True)
+        self.assertIn(unconfirmed[0], r.stderr)
+        self.assertTrue(r.stderr.endswith(unconfirmed[1]), r.stderr[-600:])
         self.call("install")
         self.assertIn("approved extra", self.call("approve", "../extra").stderr)
 
