@@ -82,7 +82,7 @@ To take a commit in place of a release, write the full commit after the `@`, as 
 | mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickgrammar, quickllm, quickmlx, quickquant, quickweights, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
-| qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
+| qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. To build it yourself, use [a copy of the repository](quickserve/README.md#build-from-source). |
 | quickgroup-nax-bf16-host, quickgroup-nax-int8-host | Refused, because they do not build outside this repository yet. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
