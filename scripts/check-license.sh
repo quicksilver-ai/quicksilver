@@ -7,6 +7,8 @@
 # A quickpack.yaml at the top of the repository gets only a check of its `license:` line and of LICENSE, because
 # here the top holds all the packages. So for a repository that is one package itself, this does not show what
 # `qpk publish --check` refuses.
+# It is stricter than `qpk publish` in one point: it does not read the license waivers of a manifest. No package
+# here needs one.
 # Needs Zig 0.17.1.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
