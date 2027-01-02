@@ -1292,6 +1292,8 @@ sys.exit(rc)
 
     def test_notices_refuse_a_lock_that_nothing_confirms(self):
         """Notices and citations are published, so they come only from a lock that qpk wrote."""
+        # `qpk licenses` checks the project too, so it needs a license of its own.
+        (self.project/"LICENSE").write_text(self.MIT)
         self.call("install", self.git_package("dep", self.declared("  kind: lib\n", "dep")))
         lock = self.project/"quickpack.lock"
         good, address = lock.read_text(), "git+https://fixture.local/dep.git"
