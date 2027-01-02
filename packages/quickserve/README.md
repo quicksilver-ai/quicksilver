@@ -32,7 +32,7 @@ A `qpk` built from `main` can also download the source of one commit into your p
 
 ```sh
 qpk add github:quicksilver-ai/quicksilver//packages/quickserve@<commit>
-cd .quickpack/libs/quickserve/packages/quickserve
+cd .quickpack/libs/quickserve
 zig build -Doptimize=ReleaseFast
 ```
 
