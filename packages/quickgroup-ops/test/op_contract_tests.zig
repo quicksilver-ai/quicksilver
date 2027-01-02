@@ -2810,3 +2810,113 @@ test "op_contract #504: layerNorm, gelu, geluApprox, placeLastDimU16 & full_nax_
         try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
     }
 }
+
+test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-built mismatched bq/bk/wm/wn" {
+    const stock = ops_host.mlx_sdpa_stock;
+
+    // 1. Every resolved kernel's tile constants must match the literal geometry encoded in its name.
+    const TileCase = struct { is_nax: bool, dt: qs.DType, D: u32, V_D: u32, bq: u32, bk: u32, wm: u32, wn: u32 };
+    const valid_cases = [_]TileCase{
+        .{ .is_nax = true, .dt = .bfloat16, .D = 64, .V_D = 64, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .float16, .D = 96, .V_D = 64, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .float32, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .bfloat16, .D = 128, .V_D = 128, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .float16, .D = 256, .V_D = 256, .bq = 64, .bk = 32, .wm = 4, .wn = 2 },
+        .{ .is_nax = true, .dt = .bfloat16, .D = 512, .V_D = 512, .bq = 32, .bk = 32, .wm = 2, .wn = 4 },
+        .{ .is_nax = false, .dt = .bfloat16, .D = 64, .V_D = 64, .bq = 32, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .float16, .D = 72, .V_D = 72, .bq = 32, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .float32, .D = 80, .V_D = 80, .bq = 32, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .bfloat16, .D = 96, .V_D = 64, .bq = 32, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .float16, .D = 96, .V_D = 96, .bq = 32, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .bfloat16, .D = 128, .V_D = 128, .bq = 32, .bk = 16, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .float32, .D = 192, .V_D = 192, .bq = 32, .bk = 16, .wm = 4, .wn = 1 },
+        .{ .is_nax = false, .dt = .bfloat16, .D = 256, .V_D = 256, .bq = 32, .bk = 16, .wm = 4, .wn = 2 },
+        .{ .is_nax = false, .dt = .bfloat16, .D = 256, .V_D = 256, .bq = 32, .bk = 32, .wm = 4, .wn = 2 },
+        .{ .is_nax = false, .dt = .float16, .D = 256, .V_D = 256, .bq = 32, .bk = 32, .wm = 4, .wn = 2 },
+        .{ .is_nax = false, .dt = .float32, .D = 256, .V_D = 256, .bq = 32, .bk = 16, .wm = 4, .wn = 2 },
+    };
+    for (valid_cases) |tc| {
+        for ([_]bool{ false, true }) |bm| {
+            const name = try stock.resolveFullKernel(tc.is_nax, tc.dt, tc.D, tc.V_D, bm, tc.bq, tc.bk, tc.wm, tc.wn);
+            var want_buf: [64]u8 = undefined;
+            const want = std.fmt.bufPrint(&want_buf, "_bq{d}_bk{d}_bd{d}_bv{d}_wm{d}_wn{d}_", .{
+                tc.bq, tc.bk, tc.D, tc.V_D, tc.wm, tc.wn,
+            }) catch unreachable;
+            try std.testing.expect(std.mem.indexOf(u8, name, want) != null);
+        }
+    }
+
+    // 2. End-to-end dispatchFused refusal of hand-built mismatched plans (0 dispatches).
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+        .env = try qs.config.snapshot(),
+    };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // `.full_nax` D=128 requires (bq=64, bk=32, wm=4, wn=1).
+    {
+        const q = makeBufTensor(0x10000, 0, &.{ 1, 8, 64, 128 }, .bfloat16);
+        const k = makeBufTensor(0x20000, 0, &.{ 1, 8, 64, 128 }, .bfloat16);
+        const v = makeBufTensor(0x30000, 0, &.{ 1, 8, 64, 128 }, .bfloat16);
+        const o = makeBufTensor(0x40000, 0, &.{ 1, 8, 64, 128 }, .bfloat16);
+        const bad_nax = [_]stock.StockSdpaPlan{
+            .{ .full_nax = .{ .bq = 32, .bk = 32, .wm = 4, .wn = 1, .dsplit = false } },
+            .{ .full_nax = .{ .bq = 64, .bk = 16, .wm = 4, .wn = 1, .dsplit = false } },
+            .{ .full_nax = .{ .bq = 64, .bk = 32, .wm = 2, .wn = 1, .dsplit = false } },
+            .{ .full_nax = .{ .bq = 64, .bk = 32, .wm = 4, .wn = 2, .dsplit = false } },
+            .{ .full_nax = .{ .bq = 0, .bk = 0, .wm = 0, .wn = 0, .dsplit = false } },
+        };
+        CountingMock.resetCounts();
+        for (bad_nax) |bp| {
+            try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, bp, q, k, v, o, 0.088, .{}));
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        try stock.dispatchFused(dev, &cache, &enc, .{ .full_nax = .{ .bq = 64, .bk = 32, .wm = 4, .wn = 1, .dsplit = false } }, q, k, v, o, 0.088, .{});
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+
+    // `.full_steel` D=256: bf16 accepts bk in {16, 32} (rejects 64/0); f32 accepts only bk=16 (rejects 32).
+    {
+        const q_bf = makeBufTensor(0x50000, 0, &.{ 1, 4, 32, 256 }, .bfloat16);
+        const k_bf = makeBufTensor(0x60000, 0, &.{ 1, 4, 32, 256 }, .bfloat16);
+        const v_bf = makeBufTensor(0x70000, 0, &.{ 1, 4, 32, 256 }, .bfloat16);
+        const o_bf = makeBufTensor(0x80000, 0, &.{ 1, 4, 32, 256 }, .bfloat16);
+        const bad_steel_bf = [_]stock.StockSdpaPlan{
+            .{ .full_steel = .{ .bq = 64, .bk = 32, .wm = 4, .wn = 2 } },
+            .{ .full_steel = .{ .bq = 32, .bk = 64, .wm = 4, .wn = 2 } },
+            .{ .full_steel = .{ .bq = 32, .bk = 32, .wm = 2, .wn = 2 } },
+            .{ .full_steel = .{ .bq = 32, .bk = 32, .wm = 4, .wn = 1 } },
+            .{ .full_steel = .{ .bq = 0, .bk = 0, .wm = 4, .wn = 2 } },
+        };
+        CountingMock.resetCounts();
+        for (bad_steel_bf) |bp| {
+            try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, bp, q_bf, k_bf, v_bf, o_bf, 0.0625, .{}));
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 16, .wm = 4, .wn = 2 } }, q_bf, k_bf, v_bf, o_bf, 0.0625, .{});
+        try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 32, .wm = 4, .wn = 2 } }, q_bf, k_bf, v_bf, o_bf, 0.0625, .{});
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+
+        const q_f32 = makeBufTensor(0x90000, 0, &.{ 1, 4, 32, 256 }, .float32);
+        const k_f32 = makeBufTensor(0xa0000, 0, &.{ 1, 4, 32, 256 }, .float32);
+        const v_f32 = makeBufTensor(0xb0000, 0, &.{ 1, 4, 32, 256 }, .float32);
+        const o_f32 = makeBufTensor(0xc0000, 0, &.{ 1, 4, 32, 256 }, .float32);
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 32, .wm = 4, .wn = 2 } }, q_f32, k_f32, v_f32, o_f32, 0.0625, .{}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 16, .wm = 4, .wn = 2 } }, q_f32, k_f32, v_f32, o_f32, 0.0625, .{});
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+}
