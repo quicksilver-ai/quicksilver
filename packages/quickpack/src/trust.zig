@@ -35,7 +35,7 @@ pub const isValidSshSha256Fingerprint = ssh_key.isValidSshSha256Fingerprint;
 
 pub const ALLOWED_SIGNERS_FILE_NAME: []const u8 = "allowed_signers";
 pub const REVOKED_KEYS_FILE_NAME: []const u8 = "revoked_keys";
-const MAX_ALLOWED_SIGNERS_BYTES = 512 * 1024;
+pub const MAX_ALLOWED_SIGNERS_BYTES = 512 * 1024;
 pub const SSH_SIGN_NAMESPACE: []const u8 = "qpk-release";
 
 pub const Error = error{
@@ -47,8 +47,10 @@ pub const Error = error{
     InvalidSshKey,
     KeyFileReadableByOthers,
     InvalidAllowedSigners,
+    AllowedSignersFull,
     InvalidTrustOverride,
     InvalidRevokedKeys,
+    RevokedKeysFull,
     RevokedKey,
     KeyNotAllowed,
     SshKeygenNotFound,
@@ -350,6 +352,44 @@ fn rewriteAllowedSignersAlloc(a: Allocator, raw: []const u8, removed: []const bo
     return try buf.toOwnedSlice(a);
 }
 
+/// The entries that a file must have after `rewriteAllowedSignersAlloc`.
+const RewrittenSigners = struct {
+    existing: []const AllowedSignerEntry,
+    removed: []const bool,
+    added: ?AllowedSignerEntry,
+
+    pub fn verify(self: RewrittenSigners, a: Allocator, text: []const u8) user_file.CheckError!void {
+        const got = parseAllowedSigners(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ReadsDifferently;
+        defer freeEntries(a, got);
+        var n: usize = 0;
+        for (self.existing, 0..) |want, i| {
+            if (i < self.removed.len and self.removed[i]) continue;
+            if (n == got.len or !sameEntry(want, got[n])) return error.ReadsDifferently;
+            n += 1;
+        }
+        if (self.added) |want| {
+            if (n == got.len or !sameEntry(want, got[n])) return error.ReadsDifferently;
+            n += 1;
+        }
+        if (n != got.len) return error.ReadsDifferently;
+    }
+};
+
+fn sameEntry(x: AllowedSignerEntry, y: AllowedSignerEntry) bool {
+    return std.mem.eql(u8, x.owner, y.owner) and std.mem.eql(u8, x.key_type, y.key_type) and std.mem.eql(u8, x.key_blob, y.key_blob);
+}
+
+fn writeAllowedSigners(a: Allocator, update: *const user_file.Update, raw: []const u8, want: RewrittenSigners) Error!void {
+    const text = try rewriteAllowedSignersAlloc(a, raw, want.removed, want.added);
+    defer a.free(text);
+    update.write(a, text, want) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
+        error.ReadsDifferently => error.InvalidAllowedSigners,
+        error.TooLarge => error.AllowedSignersFull,
+    };
+}
+
 pub fn parseTrustPublisherOverridesAlloc(a: Allocator, raw_vals: []const []const u8) Error![]TrustPublisherOverride {
     if (raw_vals.len == 0) return &.{};
     var out: std.ArrayListUnmanaged(TrustPublisherOverride) = .empty;
@@ -428,14 +468,28 @@ fn holdsKey(keys: []const Fingerprint, fp: *const Fingerprint) bool {
     return false;
 }
 
+/// The keys that `revoked_keys` must have after `revokeKey`.
+const MoreRevoked = struct {
+    old: []const Fingerprint,
+    added: *const Fingerprint,
+
+    pub fn verify(self: MoreRevoked, a: Allocator, text: []const u8) user_file.CheckError!void {
+        const got = parseRevokedKeys(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ReadsDifferently;
+        defer a.free(got);
+        if (got.len != self.old.len + 1) return error.ReadsDifferently;
+        for (self.old, got[0..self.old.len]) |*want, *key| if (!std.mem.eql(u8, want, key)) return error.ReadsDifferently;
+        if (!std.mem.eql(u8, self.added, &got[self.old.len])) return error.ReadsDifferently;
+    }
+};
+
 /// Adds a key to `revoked_keys`. Returns false if it was there.
 pub fn revokeKey(a: Allocator, home_env: home_env_mod.HomeEnv, fingerprint: []const u8) Error!bool {
     const fp = toFingerprint(fingerprint) catch return error.InvalidTrustOverride;
     const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
     defer a.free(cfg_dir);
-    var update = try user_file.Update.begin(a, cfg_dir, REVOKED_KEYS_FILE_NAME);
+    var update = try user_file.Update.begin(a, cfg_dir, REVOKED_KEYS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     const old = raw orelse "";
     const keys = try parseRevokedKeys(a, old);
@@ -444,7 +498,12 @@ pub fn revokeKey(a: Allocator, home_env: home_env_mod.HomeEnv, fingerprint: []co
     const gap: []const u8 = if (old.len == 0 or old[old.len - 1] == '\n') "" else "\n";
     const text = try std.mem.concat(a, u8, &.{ old, gap, &fp, "\n" });
     defer a.free(text);
-    try update.write(a, text);
+    update.write(a, text, MoreRevoked{ .old = keys, .added = &fp }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
+        error.ReadsDifferently => error.InvalidRevokedKeys,
+        error.TooLarge => error.RevokedKeysFull,
+    };
     return true;
 }
 
@@ -896,18 +955,16 @@ pub fn addTrustedPublisher(
 
     const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
     defer a.free(cfg_dir);
-    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME);
+    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
 
+    const new: AllowedSignerEntry = .{ .owner = owner, .key_type = info.key_type, .key_blob = info.key_blob };
     for (existing) |e| {
-        if (std.mem.eql(u8, e.owner, owner) and
-            std.mem.eql(u8, e.key_type, info.key_type) and
-            std.mem.eql(u8, e.key_blob, info.key_blob))
-        {
+        if (sameEntry(e, new)) {
             const kt = try a.dupe(u8, info.key_type);
             errdefer a.free(kt);
             const fp = try a.dupe(u8, info.fingerprint);
@@ -920,13 +977,7 @@ pub fn addTrustedPublisher(
         }
     }
 
-    const text = try rewriteAllowedSignersAlloc(a, raw orelse "", &.{}, .{
-        .owner = owner,
-        .key_type = info.key_type,
-        .key_blob = info.key_blob,
-    });
-    defer a.free(text);
-    try update.write(a, text);
+    try writeAllowedSigners(a, &update, raw orelse "", .{ .existing = existing, .removed = &.{}, .added = new });
 
     const kt = try a.dupe(u8, info.key_type);
     errdefer a.free(kt);
@@ -985,9 +1036,9 @@ pub fn removeTrustedPublisher(
 
     const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
     defer a.free(cfg_dir);
-    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME);
+    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
@@ -1012,11 +1063,7 @@ pub fn removeTrustedPublisher(
     if (fingerprint_opt != null and removed == 0) {
         return error.TrustedKeyNotFound;
     }
-    if (removed > 0) {
-        const text = try rewriteAllowedSignersAlloc(a, raw orelse "", drop, null);
-        defer a.free(text);
-        try update.write(a, text);
-    }
+    if (removed > 0) try writeAllowedSigners(a, &update, raw orelse "", .{ .existing = existing, .removed = drop, .added = null });
     return removed;
 }
 
@@ -1508,7 +1555,7 @@ test "error-path: nameTrustedKeys, KeyLine.init, keyInfo, toFingerprint" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: revokeKey, loadRevokedKeys, parseRevokedKeys" {
+test "error-path: revokeKey, loadRevokedKeys, parseRevokedKeys, MoreRevoked.verify" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1528,9 +1575,31 @@ test "error-path: revokeKey, loadRevokedKeys, parseRevokedKeys" {
             const noted = try parseRevokedKeys(alloc, "# mine\n\n" ++ one ++ "  stolen 2026\r\n");
             defer alloc.free(noted);
             try std.testing.expectEqual(@as(usize, 1), noted.len);
+
+            const want: MoreRevoked = .{ .old = noted, .added = two[0..50] };
+            try want.verify(alloc, "# mine\n" ++ one ++ "\n" ++ two ++ "\n");
+            for ([_][]const u8{ "", one, two ++ "\n" ++ one, one ++ "\n" ++ one, one ++ "\n" ++ two ++ "\n" ++ two, one ++ "\nbob" }) |other| {
+                if (want.verify(alloc, other)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.ReadsDifferently) return err;
+            }
         }
     }.body, .{home_env_mod.HomeEnv{ .home = home }});
     try std.testing.expect(runs >= 2);
+
+    // A key that makes the file too large for its reader is refused, and the old file stays (#2362).
+    const cfg = try home_env_mod.qpkConfigDir(a, .{ .home = home });
+    defer a.free(cfg);
+    var dir = try fsopen.openDir(a, fsopen.CWD, cfg, .{ .source = .home_config, .max_bytes = 0 });
+    defer dir.close();
+    const full = try a.alloc(u8, MAX_ALLOWED_SIGNERS_BYTES);
+    defer a.free(full);
+    @memset(full, '#');
+    try fsopen.replaceFile(a, dir.fd, REVOKED_KEYS_FILE_NAME, full, .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(error.RevokedKeysFull, revokeKey(a, .{ .home = home }, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    const kept = try loadRevokedKeys(a, .{ .home = home });
+    defer a.free(kept);
+    try std.testing.expectEqual(@as(usize, 0), kept.len);
     try std.testing.expectError(error.InvalidRevokedKeys, parseRevokedKeys(a, "bob ssh-ed25519 AAAA\n"));
     try std.testing.expectError(error.InvalidTrustOverride, revokeKey(a, .{ .home = home }, "SHA256:short"));
 }
@@ -1847,6 +1916,17 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
         const want = try std.fmt.allocPrint(a, "# my keys\n\n  # rotated in 2026\nbob {s}\n", .{pub2.canonical_line});
         defer a.free(want);
         try std.testing.expectEqualStrings(want, after);
+
+        // A key that makes the file too large for its reader is refused, and a publisher can still be removed (#2362).
+        const comment = try a.alloc(u8, MAX_ALLOWED_SIGNERS_BYTES - want.len);
+        defer a.free(comment);
+        @memset(comment, '#');
+        comment[comment.len - 1] = '\n';
+        const full = try std.mem.concat(a, u8, &.{ comment, want });
+        defer a.free(full);
+        try fsopen.replaceFile(a, kdir.fd, ALLOWED_SIGNERS_FILE_NAME, full, .{ .source = .project, .max_bytes = 0 });
+        try std.testing.expectError(error.AllowedSignersFull, addTrustedPublisher(a, io, keep_he, "alice", pub1.canonical_line, tool_env));
+        try std.testing.expectEqual(@as(usize, 1), try removeTrustedPublisher(a, io, keep_he, "bob", null, tool_env));
     }
 
     // #1865 item 2: pure-Zig wire validation & fingerprint parity with `ssh-keygen -lf`,
@@ -2096,6 +2176,31 @@ test "error-path: rewriteAllowedSignersAlloc" {
             try std.testing.expectEqualStrings(raw ++ "\n", same);
         }
     }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: RewrittenSigners.verify, writeAllowedSigners" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer std.testing.allocator.free(dir);
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir_path: []const u8) !void {
+            const blob = "AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u";
+            const alice: AllowedSignerEntry = .{ .owner = @constCast("alice"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(blob) };
+            const bob: AllowedSignerEntry = .{ .owner = @constCast("bob"), .key_type = alice.key_type, .key_blob = alice.key_blob };
+            const want: RewrittenSigners = .{ .existing = &.{alice}, .removed = &.{true}, .added = bob };
+            try RewrittenSigners.verify(want, a, "bob ssh-ed25519 " ++ blob ++ "\n");
+            for ([_][]const u8{ "", "alice ssh-ed25519 " ++ blob, "bob ssh-ed25519 " ++ blob ++ "\nalice ssh-ed25519 " ++ blob }) |other| {
+                if (RewrittenSigners.verify(want, a, other)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.ReadsDifferently) return err;
+            }
+            var update = try user_file.Update.begin(a, dir_path, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
+            defer update.end();
+            try writeAllowedSigners(a, &update, "# keys\nalice ssh-ed25519 " ++ blob ++ "\n", want);
+        }
+    }.body, .{dir});
     try std.testing.expect(runs >= 2);
 }
 

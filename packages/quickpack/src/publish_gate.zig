@@ -646,7 +646,7 @@ pub fn publishLicenseGate(
         gate.notices_checked = true;
         if (fsopen.readOptional(allocator, opts.project_dir.fd, license.NOTICES_FILE, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         })) |committed_opt| {
             defer if (committed_opt) |c| allocator.free(c);
 
@@ -695,7 +695,7 @@ pub fn publishLicenseGate(
         gate.citations_checked = true;
         if (fsopen.readOptional(allocator, opts.project_dir.fd, license.CITATIONS_FILE, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         })) |committed_cit_opt| {
             defer if (committed_cit_opt) |c| allocator.free(c);
 

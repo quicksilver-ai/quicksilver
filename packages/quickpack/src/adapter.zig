@@ -1610,10 +1610,10 @@ pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
-    try fsopen.replaceFile(allocator, d.fd, ADAPTED_MANIFEST_FILE, data, .{
+    try fsopen.replaceVerifiedFile(allocator, d.fd, ADAPTED_MANIFEST_FILE, data, .{
         .source = .project,
-        .max_bytes = 0,
-    });
+        .max_bytes = manifest.manifest_max_bytes,
+    }, manifest.GeneratedCheck{ .package = adapted.manifest.?.name });
 }
 
 /// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Returns false and changes
@@ -1660,6 +1660,32 @@ test "ADAPTER_REVISION: a change of what an adapter writes needs a new revision"
     all.final(&digest);
     try std.testing.expectEqual(@as(u32, 1), ADAPTER_REVISION);
     try std.testing.expectEqualStrings("a68d33d5d73df8622cb4e33f9474dec59d3bcfa4583851cb4097c25d04e6f84a", &std.fmt.bytesToHex(digest, .lower));
+}
+
+test "an adapter whose manifest qpk could not read back is refused before the file is written (#2362)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Makefile", .data = "all:\n" });
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(dir);
+    const near = "kind: make\nbuild: make\nlibrary: l.so\nextra_deps:\n  a-b: {kind: lib, source: github, repo: acme/x, version: \"^1.0.0\"}\n";
+    for ([_]struct { []const u8, bool }{
+        .{ "kind: make\nbuild: \"\"\nlibrary: l.so\n", false },
+        // Two names with the same `QPK_*` variables.
+        .{ near ++ "  a_b: {kind: lib, source: github, repo: acme/y, version: \"^1.0.0\"}\n", false },
+        .{ near, true },
+    }) |case| {
+        var overlay = try AdapterOverlay.parseFromYaml(a, case[0]);
+        defer overlay.deinit(a);
+        var adapted = try detectAndSynthesize(a, io, dir, "pkg", .lib, &overlay);
+        defer adapted.deinit(a);
+        const written = writeAdaptedManifest(a, io, dir, &adapted);
+        if (case[1]) try written else try std.testing.expectError(error.ManifestNotReadBack, written);
+        const found = try fsopen.statAnyOptional(a, tmp.dir.handle, ADAPTED_MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 });
+        try std.testing.expectEqual(case[1], found != null);
+    }
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {
