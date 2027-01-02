@@ -605,13 +605,13 @@ const ReleaseJsonCheck = struct {
 
     fn sameAsset(want: *const AssetSpec, got: *const release_fetch.MetadataAsset) bool {
         // A new field that an install reads must be compared here; then raise the number.
-        comptime std.debug.assert(@typeInfo(release_fetch.MetadataAsset).@"struct".field_names.len == 14);
+        comptime std.debug.assert(@typeInfo(release_fetch.MetadataAsset).@"struct".field_names.len == 15);
         if (got.has_unknown_constraint or got.is_prebuilt != (want.kind == .prebuilt) or !std.mem.eql(u8, &want.sha256, &got.sha256)) return false;
         const same = manifest_edit.same;
         if (!same(want.os, got.os) or !same(want.arch, got.arch) or !same(want.min_os, got.min_os) or !same(want.backend, got.backend)) return false;
         if (!same(want.gpu_families, got.gpu_families) or !same(want.min_metal, got.min_metal)) return false;
         if (!same(want.required_features, got.required_features) or !same(want.abi, got.abi)) return false;
-        if (want.library_default != got.library_default) return false;
+        if (want.library_default != got.library_default or want.min_cpu != got.min_cpu) return false;
         if (want.binaries.len != got.binaries.len) return false;
         for (want.binaries) |w| {
             for (got.binaries) |g| {
@@ -3387,9 +3387,12 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
     {
         const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, &assets);
         defer a.free(json);
-        var other = assets;
-        other[1].library_default = true;
-        try std.testing.expectError(error.NotReadBack, ReleaseJsonCheck.verify(.{ .plan = &plan, .source_name = assets[0].name, .assets = &other }, a, json));
+        var others: [2][assets.len]AssetSpec = @splat(assets);
+        others[0][1].library_default = true;
+        others[1][1].min_cpu = .x86_64_v3;
+        for (&others) |*other| {
+            try std.testing.expectError(error.NotReadBack, ReleaseJsonCheck.verify(.{ .plan = &plan, .source_name = assets[0].name, .assets = other }, a, json));
+        }
     }
     var twice = assets;
     twice[2].name = twice[1].name;
