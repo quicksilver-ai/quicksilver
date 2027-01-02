@@ -10256,11 +10256,31 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     shared.gate_cond.broadcast(io);
     shared.gate_mu.unlock(io);
 
+    // What was done at the end of each 10 s, for a failure: a count that stands still is a lost wake-up, and one that
+    // grows is a slow machine (#2458).
+    const Progress = struct { finished: u32 = 0, answered: usize = 0 };
+    var progress: [ANSWER_LIMIT_MS / 10_000 + 1]Progress = @splat(.{});
+    var progress_len: usize = 0;
+    const burst_start_ms = testNowMs();
+    while (true) : (testSleepMs(50)) {
+        const answered = shared.ok_count.load(.acquire) + shared.status_503.load(.acquire) + shared.other_status.load(.acquire) +
+            shared.send_errors.load(.acquire) + shared.read_errors.load(.acquire) + shared.read_timeouts.load(.acquire);
+        const slot: usize = @intCast(@divFloor(testNowMs() - burst_start_ms, 10_000));
+        if (slot < progress.len) {
+            progress[slot] = .{ .finished = server.fake.finished_count.load(.acquire), .answered = answered };
+            progress_len = slot + 1;
+        }
+        if (answered == N) break;
+    }
+
     for (threads[0..spawned]) |t| t.join();
     spawned = 0;
     for (clients[0..opened]) |c| c.close();
     opened = 0;
 
+    errdefer for (progress[0..progress_len], 1..) |p, i| {
+        std.debug.print("  after {d} s: {d} finished in the engine, {d} clients done\n", .{ i * 10, p.finished, p.answered });
+    };
     errdefer std.debug.print(
         "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} timeouts={d} submits={d} slowest={d} ms first_unexpected=\"{s}\"\n",
         .{
