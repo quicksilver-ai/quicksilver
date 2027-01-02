@@ -167,7 +167,45 @@ pub fn saveBackendChoice(
     try qsyaml.writeScalar(w, canon);
     try w.writeByte('\n');
 
-    try fsopen.replaceFile(allocator, fsopen.CWD, path, aw.written(), .{ .source = .home_config, .max_bytes = 0 });
+    try fsopen.replaceVerifiedFile(allocator, fsopen.CWD, path, aw.written(), .{
+        .source = .home_config,
+        .max_bytes = MAX_CHOICE_FILE_BYTES,
+    }, ChoiceCheck{ .project_dir = canon_proj, .device_id = device_id, .backend = canon });
+}
+
+const ChoiceCheck = struct {
+    project_dir: []const u8,
+    device_id: []const u8,
+    backend: []const u8,
+
+    pub fn verify(self: ChoiceCheck, allocator: Allocator, text: []const u8) error{ OutOfMemory, ChoiceNotReadBack }!void {
+        var got = try parseBackendChoice(allocator, text, "", "", false) orelse return error.ChoiceNotReadBack;
+        defer got.deinit(allocator);
+        if (!std.mem.eql(u8, got.project_dir, self.project_dir) or
+            !std.mem.eql(u8, got.device_id, self.device_id) or
+            !std.mem.eql(u8, got.backend, self.backend)) return error.ChoiceNotReadBack;
+    }
+};
+
+test "error-path: parseBackendChoice, ChoiceCheck.verify" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            const text = "schema_version: 1\nproject_dir: /p\ndevice_id: \"0000:03:00.0\"\nbackend: hip\n";
+            var got = (try parseBackendChoice(a, text, "", "", false)).?;
+            defer got.deinit(a);
+            try ChoiceCheck.verify(.{ .project_dir = "/p", .device_id = "0000:03:00.0", .backend = "hip" }, a, text);
+            for ([_]ChoiceCheck{
+                .{ .project_dir = "/q", .device_id = "0000:03:00.0", .backend = "hip" },
+                .{ .project_dir = "/p", .device_id = "0000:04:00.0", .backend = "hip" },
+                .{ .project_dir = "/p", .device_id = "0000:03:00.0", .backend = "cuda" },
+            }) |other| {
+                if (ChoiceCheck.verify(other, a, text)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.ChoiceNotReadBack) return err;
+            }
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 /// Loads and validates a saved choice for `project_dir` under `home_dir`.
@@ -195,8 +233,13 @@ pub fn loadBackendChoice(
         },
     };
     defer allocator.free(raw);
+    return parseBackendChoice(allocator, raw, project_dir, path, warn_malformed);
+}
 
-    var doc = qsyaml.parse(allocator, raw, .{}) catch {
+/// `path` is the file that `raw` comes from, for the warnings.
+fn parseBackendChoice(allocator: Allocator, raw: []const u8, project_dir: []const u8, path: []const u8, warn_malformed: bool) Allocator.Error!?SavedChoice {
+    var doc = qsyaml.parse(allocator, raw, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         if (warn_malformed) std.debug.print("quickdevice: ignoring malformed saved choice '{s}'\n", .{path});
         return null;
     };

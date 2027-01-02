@@ -12803,7 +12803,7 @@ pub fn installTransactional(
         "qpk: {s} had addresses with a login; they are written without it now, and {d} section(s) are not complete; to complete one, run {f} on a computer of its kind\n",
         .{ manifest.LOCK_FILE, cleaned, process_scope.here(&.{.{ .id = .install }}) },
     );
-    const lock = try lf.serialize(a);
+    const lock = try lf.fileTextAlloc(a);
     if (options.lock_only) {
         // `qpk lock` writes `quickpack.lock` durably under `LOCK_EX` and deletes staging
         // without touching `.quickpack/` or user command links (#1624 row 8).
@@ -13046,7 +13046,7 @@ fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *man
         changed = true;
     }
     if (!changed) return;
-    try gen.writeLockOnly(try lf.serialize(a));
+    try gen.writeLockOnly(try lf.fileTextAlloc(a));
     std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
         manifest.LOCK_FILE, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}),
     });

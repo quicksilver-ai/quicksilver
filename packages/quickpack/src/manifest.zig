@@ -5817,6 +5817,25 @@ pub const Lockfile = struct {
         return aw.toOwnedSlice();
     }
 
+    /// The text that a command writes into `quickpack.lock`. A command gets it before it changes the
+    /// installed files. It is an error if qpk cannot read this text back as the same lock.
+    pub fn fileTextAlloc(self: *const Lockfile, allocator: Allocator) ![]u8 {
+        const text = try self.serialize(allocator);
+        errdefer allocator.free(text);
+        var where: LockDiagnostic = .{ .scope = null };
+        var back = decodeForReaderPolicy(allocator, text, false, &where) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s}, at '{f}')\n", .{ LOCK_FILE, @errorName(err), ScreenText{ .text = where.package() orelse "" } });
+            return error.InvalidLockfile;
+        };
+        defer back.deinit();
+        const again = try back.serialize(allocator);
+        defer allocator.free(again);
+        if (std.mem.eql(u8, text, again)) return text;
+        std.debug.print("qpk: nothing changed: the new {s} would not mean the same\n", .{LOCK_FILE});
+        return error.InvalidLockfile;
+    }
+
     pub fn generateNotices(
         self: *const Lockfile,
         allocator: Allocator,
@@ -6097,6 +6116,29 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         try std.testing.expectEqualStrings(bad, where.at.keyName().?);
         try std.testing.expectEqualStrings("demo", where.package().?);
         try std.testing.expect(where.at.line > 0);
+    }
+}
+
+test "error-path: Lockfile.fileTextAlloc" {
+    const text = "version: 5\nsections:\n  cpu/linux/x86_64:\n    backend: cpu\n    os: linux\n    arch: x86_64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+        "      demo:\n        kind: libs\n        install_path: .quickpack/libs/demo\n        base_identity_sha256: \"" ++ test_oom_base_id ++ "\"\n        prepared_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n" ++
+        "        source: github\n        resolved: \"git+https://github.com/acme/demo.git\"\n        commit: 0123456789abcdef0123456789abcdef01234567\n        tag: v1.0.0\n        edges:\n          - from: \"root:app\"\n            want: head\n";
+    const gpa = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(gpa, text);
+    defer lf.deinit();
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, one: *const Lockfile) !void {
+            a.free(try Lockfile.fileTextAlloc(one, a));
+        }
+    }.body, .{&lf});
+    try std.testing.expect(runs >= 2);
+
+    // Tags that the writer takes and the reader refuses (#2362).
+    const long: [257]u8 = @splat('v');
+    for ([_][]const u8{ &long, "v1 0" }) |tag| {
+        try setOptDup(gpa, &lf.sections.items[0].entries.items[0].tag, tag);
+        gpa.free(try lf.serialize(gpa));
+        try std.testing.expectError(error.InvalidLockfile, lf.fileTextAlloc(gpa));
     }
 }
 
