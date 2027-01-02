@@ -37,6 +37,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
       statuses: read
     outputs:
       docs_only: ${{ steps.plan.outputs.docs_only }}
@@ -68,14 +69,11 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_HEAD_REF: ${{ github.head_ref }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           python3 -I scripts/ci/ci-path-router.py \
             --base-ref "$PR_BASE_REF" \
             --head-ref "$PR_HEAD_REF" \
-            --draft "$PR_DRAFT" \
-            --labels "$PR_LABELS" \
+            --pr-number "${{ github.event.pull_request.number }}" \
             --event "${{ github.event_name }}" \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" \
