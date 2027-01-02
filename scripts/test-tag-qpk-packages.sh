@@ -1046,5 +1046,33 @@ else
   fail "T17d --folder tag" "rc=$rc_17 tags=$(git -C "$R_DIR" tag -l) out=$out_17"
 fi
 
+# T18 (#2090): a package that --package leaves out is not called `publish: false`, an unknown name is named, and
+# the push line names the remote of --remote.
+R_SEL="$TMP/select"
+make_monorepo "$R_SEL"
+rc_18=0; out_18="$(cd "$R_SEL" && "$QPK_BIN" publish --check --package pkg-a 2>&1)" || rc_18=$?
+if [ "$rc_18" -eq 0 ] && grep -Fq "ok pkg-a-v0.1.0 (packages/pkg-a)" <<< "$out_18" \
+   && grep -Fq "skip packages/backends/pkg-b (not selected by --package)" <<< "$out_18" \
+   && grep -Fq "skip . (not selected by --package)" <<< "$out_18" \
+   && ! grep -Fq "(publish: false)" <<< "$out_18"; then
+  pass "T18a --package says why the other packages are skipped"
+else
+  fail "T18a --package skip reason" "rc=$rc_18 out=$out_18"
+fi
+rc_18=0; out_18="$(cd "$R_SEL" && "$QPK_BIN" publish --check --package pkg-x 2>&1)" || rc_18=$?
+if [ "$rc_18" -ne 0 ] && grep -Fq "qpk publish: --package 'pkg-x' names no package of commit" <<< "$out_18" \
+   && grep -Fq "its packages are: demo-root pkg-b pkg-a" <<< "$out_18"; then
+  pass "T18b an unknown --package is named, with the packages of the commit"
+else
+  fail "T18b unknown --package" "rc=$rc_18 out=$out_18"
+fi
+rc_18=0; out_18="$(cd "$R_SEL" && "$QPK_BIN" publish --apply --tag-only --remote upstream 2>&1)" || rc_18=$?
+if [ "$rc_18" -eq 0 ] && grep -Fxq "git push upstream pkg-b-v0.2.0 pkg-a-v0.1.0" <<< "$out_18" \
+   && ! grep -Fq "git push origin" <<< "$out_18"; then
+  pass "T18c --tag-only --remote prints the push to that remote"
+else
+  fail "T18c --tag-only --remote" "rc=$rc_18 out=$out_18"
+fi
+
 echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

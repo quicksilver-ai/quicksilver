@@ -111,8 +111,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "rollback" },
                 .name = "NoPreviousInstallation",
-                .count = 2,
-                .reason = "emits domain NoPreviousInstallation when live store, rollback slot, or lockfile is absent",
+                .count = 3,
+                .reason = "emits domain NoPreviousInstallation when live store, rollback slot, or lockfile is absent, or the slot predates qpk 0.7.0",
                 .remover = "none: domain absent error producer",
             },
             .{

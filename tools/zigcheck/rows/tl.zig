@@ -321,6 +321,13 @@ pub const rows = [_]Row{
                 .remover = "none: qsrv delegates weight installs to qpk",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "readQpkVersion" },
+                .name = "argv",
+                .count = 1,
+                .reason = "reads qpk --version of the qpk that installs a weight pack, and refuses one older than qsrv needs (#2090)",
+                .remover = "none: qsrv delegates weight installs to qpk",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/quicktok_tests.zig", .decl = "thinkSubmit" },
                 .name = "spawn",
                 .count = 1,
