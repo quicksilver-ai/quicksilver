@@ -8884,10 +8884,10 @@ test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reas
 
 // ── The life of a connection (#1969) ────────────────────────────────────────
 
-/// The memory of each `ConnServer`. The run under TSan does not look for leaks, the normal run of the same tests does:
-/// threads that wait for memory in `std.testing.allocator` try again without a pause, and with 256 connections under TSan
-/// that takes all processors for minutes (#2458).
-const conn_server_gpa = if (builtin.sanitize_thread) std.heap.c_allocator else std.testing.allocator;
+/// The memory of each `ConnServer` and of the 256 client threads. The run under TSan does not look for leaks, the normal run
+/// of the same tests does: threads that wait for memory in `std.testing.allocator` try again without a pause, and with 256
+/// connections under TSan that takes all processors for minutes (#2458).
+const conn_gpa =if (builtin.sanitize_thread) std.heap.c_allocator else std.testing.allocator;
 
 /// A server with the fake engine, for tests of slow, stopped and normal clients.
 const ConnServer = struct {
@@ -8903,7 +8903,7 @@ const ConnServer = struct {
 
     /// Every event of a stream repeats the model name, so a long name makes a large stream.
     fn startNamed(self: *ConnServer, model_name: []const u8, mode: FakeEngineMode, config: qs.ServerConfig) !void {
-        const gpa = conn_server_gpa;
+        const gpa = conn_gpa;
         const io = std.testing.io;
         self.fake = .{ .gpa = gpa, .io = io, .initial_mode = mode };
         g_fake_state = &self.fake;
@@ -9017,9 +9017,10 @@ const ConnClient = struct {
         timed_out: []u8,
     };
 
-    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors.
+    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors. The caller frees the
+    /// text with `conn_gpa`.
     fn readAllDetailed(self: ConnClient, timeout_ms: i32) !ReadOutcome {
-        const gpa = std.testing.allocator;
+        const gpa = conn_gpa;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         var buf: [2048]u8 = undefined;
@@ -10219,14 +10220,14 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
             const raw = switch (outcome) {
                 .eof => |buf| buf,
                 .timed_out => |buf| {
-                    defer std.testing.allocator.free(buf);
+                    defer conn_gpa.free(buf);
                     _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
                     _ = s.read_timeouts.fetchAdd(1, .acq_rel);
                     s.recordUnexpected(Shared.firstLine(buf, "<timed out, 0 bytes>"));
                     return;
                 },
             };
-            defer std.testing.allocator.free(raw);
+            defer conn_gpa.free(raw);
             _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
             if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
                 _ = s.ok_count.fetchAdd(1, .acq_rel);
