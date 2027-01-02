@@ -104,13 +104,6 @@ fn isLowerHex64(s: []const u8) bool {
     return true;
 }
 
-/// Every build leaves a receipt, so a missing one means that no build ran. This reads no files;
-/// `fetcher.verifyLockedDigest` also checks them.
-pub fn lacksBuild(entry: *const manifest.LockEntry, receipt_opt: ?*const Receipt) bool {
-    const rec = receipt_opt orelse return entry.built;
-    return entry.built and rec.find(entry.kind, entry.name) == null;
-}
-
 pub const Receipt = struct {
     allocator: Allocator,
     entries: std.ArrayListUnmanaged(Entry) = .empty,

@@ -24,7 +24,6 @@ const command_text = @import("command_text.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
-const receipt = @import("receipt.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1324,6 +1323,7 @@ pub fn extractRootEntriesAlloc(a: Allocator, entries: []const manifest.LockEntry
 
 /// Pre-validates ALL root packages in a staged user-global generation (`stage_root`) BEFORE
 /// `.quickpack/` and `quickpack.lock` are published (#1624). Never filters to a subset of roots.
+/// `unbuilt` names the roots whose build did not run in this stage.
 pub fn validateStagedGlobalBins(
     a: Allocator,
     _: std.Io,
@@ -1331,6 +1331,7 @@ pub fn validateStagedGlobalBins(
     global_dir: []const u8,
     stage_root: []const u8,
     root_entries: []const RootBinTarget,
+    unbuilt: []const []const u8,
 ) !void {
     const store_root = try store.storeRootPath(a, global_dir);
     defer a.free(store_root);
@@ -1399,16 +1400,15 @@ pub fn validateStagedGlobalBins(
         ) catch |err| {
             if (err != error.BinTargetNotFound) return err;
             // The package is fine: this command ran no build, so the file that the build makes is missing.
-            var stage_dir = try store.Dir.openPath(a, stage_root);
-            defer stage_dir.close();
-            var staged = try receipt.Receipt.readOptionalFromStoreFd(a, stage_dir.fd);
-            defer staged.deinit();
-            if (!receipt.lacksBuild(re, &staged)) return err;
-            std.debug.print("qpk: {s} is not built, and this command runs no builds; run {f}, which builds it\n", .{
-                re.name,
-                command_text.text(.user, &.{.{ .id = .update, .args = &.{re.name} }}),
-            });
-            return error.CommandNotBuilt;
+            for (unbuilt) |name| {
+                if (!std.mem.eql(u8, name, re.name)) continue;
+                std.debug.print("qpk: {s} is not built, and this command runs no builds; run {f}, which builds it\n", .{
+                    re.name,
+                    command_text.text(.user, &.{.{ .id = .update, .args = &.{re.name} }}),
+                });
+                return error.CommandNotBuilt;
+            }
+            return err;
         };
     }
 }
@@ -2026,7 +2026,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
             if (try detectUserScopeGlobalDir(alloc, env_arg, gdir)) |dg| alloc.free(dg);
             const roots = try extractRootEntriesAlloc(alloc, &.{});
             alloc.free(roots);
-            try validateStagedGlobalBins(alloc, io_arg, env_arg, gdir, gdir, &.{});
+            try validateStagedGlobalBins(alloc, io_arg, env_arg, gdir, gdir, &.{}, &.{});
             _ = try reconcileGlobalBins(alloc, io_arg, env_arg, gdir, &.{});
             if (try detectDualInstall(alloc, env_arg, p_env)) |*info| {
                 var mut = info.*;
