@@ -2566,7 +2566,10 @@ pub fn checkOwnPackage(
     defer if (zon) |*z| z.deinit(a);
     if (try readOwnFile(a, dir, "build.zig.zon", MANIFEST_MAX_BYTES)) |text| {
         defer a.free(text);
-        zon = try adapter.parseZigZon(a, text);
+        zon = adapter.parseZigZon(a, text) catch |err| {
+            if (err != error.OutOfMemory) std.debug.print("qpk: {s}: build.zig.zon is not valid\n", .{package_name});
+            return err;
+        };
     }
 
     var declared: OwnSet = 0;
