@@ -1466,6 +1466,67 @@ pub fn fullSteelName(dt: types.DType, bk: u32, D: u32, V_D: u32, bool_mask: bool
     };
 }
 
+pub const FullKernelSpec = struct {
+    name: [:0]const u8,
+    bq: u32,
+    bk: u32,
+    wm: u32,
+    wn: u32,
+};
+
+fn fullNaxSpec(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error!FullKernelSpec {
+    const name = try fullNaxName(dt, D, V_D, bool_mask);
+    if (D == 96 and V_D == 64) return .{ .name = name, .bq = 64, .bk = 32, .wm = 4, .wn = 1 };
+    return switch (D) {
+        64, 96, 128 => .{ .name = name, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        256 => .{ .name = name, .bq = 64, .bk = 32, .wm = 4, .wn = 2 },
+        512 => .{ .name = name, .bq = 32, .bk = 32, .wm = 2, .wn = 4 },
+        else => Error.UnsupportedOperation,
+    };
+}
+
+fn fullSteelSpec(dt: types.DType, bk: u32, D: u32, V_D: u32, bool_mask: bool) Error!FullKernelSpec {
+    const name = try fullSteelName(dt, bk, D, V_D, bool_mask);
+    if (D == 96 and V_D == 64) return .{ .name = name, .bq = 32, .bk = 32, .wm = 4, .wn = 1 };
+    return switch (D) {
+        64, 72, 80, 96 => .{ .name = name, .bq = 32, .bk = 32, .wm = 4, .wn = 1 },
+        128, 192 => .{ .name = name, .bq = 32, .bk = 16, .wm = 4, .wn = 1 },
+        256 => switch (dt) {
+            .bfloat16, .float16 => if (bk == 32)
+                .{ .name = name, .bq = 32, .bk = 32, .wm = 4, .wn = 2 }
+            else
+                .{ .name = name, .bq = 32, .bk = 16, .wm = 4, .wn = 2 },
+            .float32 => .{ .name = name, .bq = 32, .bk = 16, .wm = 4, .wn = 2 },
+            else => Error.UnsupportedDType,
+        },
+        else => Error.UnsupportedOperation,
+    };
+}
+
+/// Single-owner full-attention kernel resolver (#2489): selects the compiled `fullNaxName` /
+/// `fullSteelName` kernel and refuses (`Error.InvalidShape`) any caller `bq`/`bk`/`wm`/`wn`
+/// that disagrees with the compiled tile geometry.
+pub fn resolveFullKernel(
+    is_nax: bool,
+    dt: types.DType,
+    D: u32,
+    V_D: u32,
+    bool_mask: bool,
+    bq: u32,
+    bk: u32,
+    wm: u32,
+    wn: u32,
+) Error![:0]const u8 {
+    const spec = if (is_nax)
+        try fullNaxSpec(dt, D, V_D, bool_mask)
+    else
+        try fullSteelSpec(dt, bk, D, V_D, bool_mask);
+    if (bq != spec.bq or bk != spec.bk or wm != spec.wm or wn != spec.wn) {
+        return Error.InvalidShape;
+    }
+    return spec.name;
+}
+
 // ── op_contract definitions ───────────────────────────────────────────────────
 
 pub const StockVec1PArg = enum(u8) { q, k, v, mask, sinks, o };
@@ -2498,12 +2559,14 @@ pub fn dispatchFullWithBacking(
     });
     const val = try op_contract.validate(&sdpa_stock_full_contract, route, &facts, {});
     const d = val.dims;
-    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
     const has_mask = (mask_opt != null);
     const bool_mask = if (mask_opt) |m| (m.dtype == .bool_) else false;
     if (has_mask and !bool_mask and mask_opt.?.dtype != q.dtype) return Error.InvalidDType;
     const has_sinks = (sinks_opt != null);
+
+    const fn_name = try resolveFullKernel(is_nax, q.dtype, d.D, d.V_D, bool_mask, bq, bk, wm, wn);
+    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
     const nq: u32 = ceilDiv(d.SQ, bq);
     const nk: u32 = ceilDiv(d.SK, bk);
@@ -2553,10 +2616,6 @@ pub fn dispatchFullWithBacking(
     const fc = buildFullFc(ql_rem == 0, eff_kl_rem == 0, has_mask, is_causal, has_sinks, false, window_size);
 
     const unit_id = try steelUnitId(q.dtype, is_nax);
-    const fn_name = if (is_nax)
-        try fullNaxName(q.dtype, d.D, d.V_D, bool_mask)
-    else
-        try fullSteelName(q.dtype, bk, d.D, d.V_D, bool_mask);
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
 
     const ticket = val.ticket();
@@ -2721,6 +2780,7 @@ fn dispatchFullPad96WithParams(
     if (window_size == 0 or window_size < -1) return Error.InvalidShape;
     if (q.dtype != .bfloat16 and q.dtype != .float16) return Error.InvalidDType;
     if (k.dtype != q.dtype or v.dtype != q.dtype or o.dtype != q.dtype) return Error.InvalidDType;
+    _ = try resolveFullKernel(true, q.dtype, p96.pad_to, p96.pad_to, false, p96.bq, p96.bk, p96.wm, p96.wn);
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or o.ndim != 4) return Error.InvalidShape;
 
     const B = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
