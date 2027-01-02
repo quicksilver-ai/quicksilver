@@ -52,6 +52,7 @@ entrypoints:
 ```
 
 Key conventions:
+- Name the `kind:` of your package. `qpk` puts a package from GitHub or Git without one under `kernels:`. A project that also needs it under `libs:` then gets it twice. `qpk publish` warns about such a package.
 - Always use `{ext}` in `library:` so `qpk` resolves `.dylib` on macOS and `.so` on Linux.
 - Declare `package.header` pointing to your umbrella C header (local `#include "..."` files are followed automatically by `qpk inspect`).
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).

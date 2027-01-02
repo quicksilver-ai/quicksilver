@@ -2942,6 +2942,10 @@ fn validatePublishPackage(
             .tag = null,
         };
     }
+    if (m.package_kind_text == null) std.debug.print(
+        "qpk publish: warning: '{s}' names no kind, so a project that needs it under `libs:` can get it twice; write `kind: kernel` under `package:` in {s} to keep its place under `kernels:`, or the kind that it is\n",
+        .{ m.name, manifest.MANIFEST_FILE },
+    );
 
     for (m.deps.items) |*dep| {
         if (fetcher.releaseInputError(allocator, dep)) |why| {
