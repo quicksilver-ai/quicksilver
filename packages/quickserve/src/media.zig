@@ -260,11 +260,16 @@ pub fn decodeDataUriImageWithOptionsAlloc(
             else => b64_len += 1,
         }
     }
-    if (b64_len == 0 or (b64_len % 4) != 0) {
+    if (b64_len == 0 or (b64_len % 4) == 1) {
         setDiag(diag, "invalid base64 image payload length");
         return error.InvalidImageData;
     }
-    const max_possible_decoded = (b64_len / 4) * 3;
+    const rem_bytes: usize = switch (b64_len % 4) {
+        2 => 1,
+        3 => 2,
+        else => 0,
+    };
+    const max_possible_decoded = (b64_len / 4) * 3 + rem_bytes;
     if (max_possible_decoded > MAX_ENCODED_IMAGE_BYTES + 2) {
         setDiagFmt(diag, "base64 image payload exceeds {d} byte limit", .{MAX_ENCODED_IMAGE_BYTES});
         return error.ImageTooLarge;
@@ -288,7 +293,11 @@ pub fn decodeDataUriImageWithOptionsAlloc(
         break :blk buf;
     } else payload;
 
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(clean_b64) catch {
+    const use_no_pad = (clean_b64.len % 4) != 0;
+    const decoded_len = (if (use_no_pad)
+        std.base64.standard_no_pad.Decoder.calcSizeForSlice(clean_b64)
+    else
+        std.base64.standard.Decoder.calcSizeForSlice(clean_b64)) catch {
         setDiag(diag, "invalid base64 encoding in image data URI");
         return error.InvalidImageData;
     };
@@ -303,7 +312,10 @@ pub fn decodeDataUriImageWithOptionsAlloc(
 
     const encoded = try allocator.alloc(u8, decoded_len);
     defer allocator.free(encoded);
-    std.base64.standard.Decoder.decode(encoded, clean_b64) catch {
+    (if (use_no_pad)
+        std.base64.standard_no_pad.Decoder.decode(encoded, clean_b64)
+    else
+        std.base64.standard.Decoder.decode(encoded, clean_b64)) catch {
         setDiag(diag, "invalid base64 encoding in image data URI");
         return error.InvalidImageData;
     };
@@ -2207,4 +2219,102 @@ test "media: broken-file truncation and fixed-seed PRNG mutation resilience (bud
             try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
         }
     }
+}
+
+test "media: unpadded base64 data URIs decode identically and malformed lengths are refused" {
+    const gpa = std.testing.allocator;
+
+    // 1. Padded with '=' (len % 4 == 3 once '=' is stripped).
+    const png_padded = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAMAAADD/I+4AAAABlBMVEULFiEsN0IBDNx5AAAAC0lEQVR4nGNgZAAAAAUAAtFmM3gAAAAASUVORK5CYII=";
+    try std.testing.expect(std.mem.endsWith(u8, png_padded, "="));
+    const png_unpadded = std.mem.trimEnd(u8, png_padded, "=");
+    try std.testing.expectEqual(@as(usize, 3), png_unpadded.len % 4);
+
+    const uri_padded = "data:image/png;base64," ++ png_padded;
+    const uri_unpadded = try std.fmt.allocPrint(gpa, "data:image/png;base64,{s}", .{png_unpadded});
+    defer gpa.free(uri_unpadded);
+
+    var diag1: Diagnostic = .{};
+    var img_padded = try decodeDataUriImageAlloc(gpa, uri_padded, &diag1);
+    defer img_padded.deinit(gpa);
+    var diag2: Diagnostic = .{};
+    var img_unpadded = try decodeDataUriImageAlloc(gpa, uri_unpadded, &diag2);
+    defer img_unpadded.deinit(gpa);
+
+    try std.testing.expectEqual(img_padded.width, img_unpadded.width);
+    try std.testing.expectEqual(img_padded.height, img_unpadded.height);
+    try std.testing.expectEqual(img_padded.hash64, img_unpadded.hash64);
+    try std.testing.expectEqualSlices(u8, img_padded.rgb, img_unpadded.rgb);
+
+    // 2. Unpadded JPEG fixtures and explicit len % 4 == 2 coverage (bytes % 3 == 1).
+    const all_b64 = [_]struct { mime: []const u8, b64: []const u8 }{
+        .{ .mime = "image/jpeg", .b64 = PILLOW_JPG_444_17X17_B64 },
+        .{ .mime = "image/jpeg", .b64 = PILLOW_JPG_422_17X17_B64 },
+        .{ .mime = "image/jpeg", .b64 = PILLOW_JPG_420_17X17_B64 },
+        .{ .mime = "image/jpeg", .b64 = PILLOW_JPG_GRAY_17X17_B64 },
+    };
+    var saw_mod2 = false;
+    for (all_b64) |fx| {
+        const unpad = std.mem.trimEnd(u8, fx.b64, "=");
+        if (unpad.len % 4 == 2) saw_mod2 = true;
+        const u_pad = try std.fmt.allocPrint(gpa, "data:{s};base64,{s}", .{ fx.mime, fx.b64 });
+        defer gpa.free(u_pad);
+        const u_unpad = try std.fmt.allocPrint(gpa, "data:{s};base64,{s}", .{ fx.mime, unpad });
+        defer gpa.free(u_unpad);
+
+        var dp: Diagnostic = .{};
+        var ip = try decodeDataUriImageAlloc(gpa, u_pad, &dp);
+        defer ip.deinit(gpa);
+        var du: Diagnostic = .{};
+        var iu = try decodeDataUriImageAlloc(gpa, u_unpad, &du);
+        defer iu.deinit(gpa);
+        try std.testing.expectEqual(ip.hash64, iu.hash64);
+        try std.testing.expectEqualSlices(u8, ip.rgb, iu.rgb);
+    }
+    if (!saw_mod2) {
+        // Insert a valid COM marker after SOI so total byte length % 3 == 1 (unpadded base64 len % 4 == 2).
+        const jpg_raw_len = try std.base64.standard.Decoder.calcSizeForSlice(PILLOW_JPG_GRAY_17X17_B64);
+        const jpg_raw = try gpa.alloc(u8, jpg_raw_len);
+        defer gpa.free(jpg_raw);
+        try std.base64.standard.Decoder.decode(jpg_raw, PILLOW_JPG_GRAY_17X17_B64);
+        // Add COM marker(s) so total_len % 3 == 1 (base64 ends in "==" -> unpadded len % 4 == 2).
+        const extra_data: usize = switch ((jpg_raw.len + 4) % 3) {
+            1 => 0,
+            0 => 1,
+            2 => 2,
+            else => unreachable,
+        };
+        const com_len: usize = 4 + extra_data;
+        const mod_jpg = try gpa.alloc(u8, jpg_raw.len + com_len);
+        defer gpa.free(mod_jpg);
+        @memcpy(mod_jpg[0..2], jpg_raw[0..2]); // SOI
+        mod_jpg[2] = 0xFF;
+        mod_jpg[3] = 0xFE; // COM
+        const seg_len: u16 = @intCast(2 + extra_data);
+        mod_jpg[4] = @intCast(seg_len >> 8);
+        mod_jpg[5] = @intCast(seg_len & 0xFF);
+        @memset(mod_jpg[6 .. 6 + extra_data], 'x');
+        @memcpy(mod_jpg[2 + com_len ..], jpg_raw[2..]);
+        try std.testing.expectEqual(@as(usize, 1), mod_jpg.len % 3);
+
+        const b64_enc = try gpa.alloc(u8, std.base64.standard_no_pad.Encoder.calcSize(mod_jpg.len));
+        defer gpa.free(b64_enc);
+        _ = std.base64.standard_no_pad.Encoder.encode(b64_enc, mod_jpg);
+        try std.testing.expectEqual(@as(usize, 2), b64_enc.len % 4);
+
+        const u_mod2 = try std.fmt.allocPrint(gpa, "data:image/jpeg;base64,{s}", .{b64_enc});
+        defer gpa.free(u_mod2);
+        var d2: Diagnostic = .{};
+        var img_mod2 = try decodeDataUriImageAlloc(gpa, u_mod2, &d2);
+        defer img_mod2.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 17), img_mod2.width);
+        try std.testing.expectEqual(@as(u32, 17), img_mod2.height);
+    }
+
+    // 3. Invalid base64 length (len % 4 == 1) and partial '=' padding on unpadded length must fail.
+    var bad_diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidImageData, decodeDataUriImageAlloc(gpa, "data:image/png;base64,A", &bad_diag));
+    const partial_pad = try std.fmt.allocPrint(gpa, "data:image/png;base64,{s}=", .{png_unpadded[0 .. png_unpadded.len - 1]});
+    defer gpa.free(partial_pad);
+    try std.testing.expectError(error.InvalidImageData, decodeDataUriImageAlloc(gpa, partial_pad, &bad_diag));
 }

@@ -264,6 +264,7 @@ typedef struct QsToolGate {
     uint32_t think_end;
 } QsToolGate;
 
+/* Valid only during `submit`: copy any media bytes (`data`) that the engine keeps. */
 typedef struct QsMedia {
     uint8_t kind; /* QsMediaKind */
     uint32_t at;
@@ -285,6 +286,7 @@ typedef struct QsCacheHint {
     bool cold;
 } QsCacheHint;
 
+/* Valid only during `submit`: the engine must copy any prompt, media, or option data it keeps. */
 typedef struct QsRequest {
     uint32_t size;
     QsSpanU32 prompt;
