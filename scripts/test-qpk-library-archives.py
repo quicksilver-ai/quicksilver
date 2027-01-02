@@ -32,7 +32,6 @@ import re
 import shutil
 import tempfile
 
-LIBRARIES = ("quickdevice", "quickengine", "quickbatch", "quickdraft")
 OFFICIAL, OTHER = "quicksilver-ai/quicksilver", "acme/tools"
 
 
@@ -107,6 +106,7 @@ def main():
         key = str(work / "key")
         h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
         packages = {p.name: p for p in other.read_packages(h)}
+        libraries = h.run_cmd(["bash", f"{args.packages}/scripts/package-library.sh", "--list"]).stdout.split() if args.archives else []
         offline = " ".join(f"'{word}'" for word in other.without_network())
 
         def publish(name, slug, drop=()):
@@ -115,7 +115,7 @@ def main():
             source = work / f"{name}-source.git"
             h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(other.ROOT), str(source)])
             bare, releases = other.make_releases(h, work / name, source, list(packages.values()))
-            folders = {packages[library].tag: packages[library].folder for library in LIBRARIES} if args.archives else {}
+            folders = {packages[library].tag: packages[library].folder for library in libraries}
             for release in releases:
                 if folder := folders.get(release["tag"]):
                     manifest = Path(other.ROOT, folder, "quickpack.yaml")
@@ -164,7 +164,7 @@ def main():
                        "--prefix", str(work / "qpk")], cwd=args.qpk_source)
         if tests & set("ab"):
             place = publish("official", OFFICIAL)
-            for name in LIBRARIES:
+            for name in libraries:
                 if "a" in tests:
                     a = user(f"a-{name}", name, place, **new)
                     if a.check("qpk lock") and a.install("qpk install", name):
@@ -172,7 +172,7 @@ def main():
                         a.use(name)
                 if "b" in tests:
                     b = user(f"b-{name}", name, place, zig=args.zig, **new)
-                    also = ["qpk: quickdevice: ready-built for "] if name in ("quickbatch", "quickdraft") else []
+                    also = ["qpk: quickdevice: ready-built for "] if "\n  quickdevice:\n" in packages[name].text else []
                     compiles(b, [f"qpk: {name}: ready-built for ", *also])
             if "b" in tests:
                 b = user("b-quickgroup-common", "quickgroup-common", place, zig=args.zig, **new)
@@ -196,7 +196,7 @@ def main():
                 found = user(name, package, where, zig=args.zig, **how)
                 return found if found.ready and found.check(trust) else None
 
-            for name in LIBRARIES if "c" in tests else ():
+            for name in libraries if "c" in tests else ():
                 if c := acme(f"c-{name}", name, **old):
                     compiles(c, from_source(name), [f"qpk: {name}: ready-built for "])
             if "d" in tests and (d := acme("d-quickengine", "quickengine", publish("without-key", OTHER, drop=("library",)), **old)):

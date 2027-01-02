@@ -103,7 +103,10 @@ jobs:
           if [ -n "$TESTS" ]; then read -ra parts <<< "$TESTS"; fi
           pids=() red=0
           for part in "${parts[@]}"; do
-            python3 scripts/test-qpk-library-archives.py "${args[@]}" --tests "$part" > "$RUNNER_TEMP/$part.log" 2>&1 &
+            # The tests of the packages' own commit, if it has them: then this is also a trial of the release run.
+            tests=.
+            if [ -f packages-source/scripts/test-qpk-library-archives.py ]; then tests=packages-source; fi
+            "$tests/scripts/ci/run-test" "$tests/scripts/test-qpk-library-archives.py" "${args[@]}" --tests "$part" > "$RUNNER_TEMP/$part.log" 2>&1 &
             pids+=($!)
           done
           for i in "${!parts[@]}"; do
