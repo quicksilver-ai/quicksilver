@@ -5002,7 +5002,7 @@ fn cmdConfigSet(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     config.setKey(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", scope, key_name, val, ctx.cli_env.toolEnv()) catch |err| {
         switch (err) {
             config.Error.UnknownConfigKey => std.debug.print("qpk config: unknown key '{s}' (supported: publish.signing_key, publish.sign)\n", .{key_name}),
-            config.Error.InvalidConfigValue => std.debug.print("qpk config: invalid value '{s}' for '{s}'\n", .{ val, key_name }),
+            config.Error.InvalidConfigValue => std.debug.print("qpk config: invalid value '{s}' for '{s}' (publish.sign is true or false; publish.signing_key is a path in UTF-8 without line breaks or control characters)\n", .{ val, key_name }),
             config.Error.NotInGitRepo => std.debug.print("qpk config: --local requires running inside a git repository\n", .{}),
             config.Error.HomeNotSet => std.debug.print("qpk config: HOME is not set\n", .{}),
             else => std.debug.print("qpk config: failed to write config ({s})\n", .{@errorName(err)}),
@@ -5049,6 +5049,7 @@ fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}' (wildcards, patterns, and whitespace are forbidden)\n", .{publisher}),
             trust.Error.SshKeygenNotFound => std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
             trust.Error.InvalidSshKey => std.debug.print("qpk trust: invalid SSH public key '{s}'\n", .{key_arg}),
+            trust.Error.AllowedSignersFull => std.debug.print("qpk trust: allowed_signers would be larger than {d} KiB, and qpk could not read it again; remove a publisher first\n", .{trust.MAX_ALLOWED_SIGNERS_BYTES / 1024}),
             else => std.debug.print("qpk trust: failed to add publisher '{s}' ({s})\n", .{ publisher, @errorName(err) }),
         }
         return err;
@@ -5110,6 +5111,7 @@ fn printKeyError(spec: []const u8, err: publisher_keys.Error) void {
         error.InvalidSshKey => std.debug.print("qpk key: '{s}' is not an OpenSSH key\n", .{spec}),
         error.KeyFileReadableByOthers => std.debug.print("qpk key: other users can read the signing key '{s}'; run `chmod 600` on it first\n", .{spec}),
         error.SshKeygenNotFound => std.debug.print("qpk key: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
+        error.InvalidConfigValue => std.debug.print("qpk key: the path '{s}' cannot be saved: it must be UTF-8 without line breaks or control characters\n", .{spec}),
         error.NotInGitRepo => std.debug.print("qpk key: --local requires running inside a git repository\n", .{}),
         error.HomeNotSet => std.debug.print("qpk key: HOME is not set\n", .{}),
         else => std.debug.print("qpk key: cannot use the key '{s}' ({s})\n", .{ spec, @errorName(err) }),
