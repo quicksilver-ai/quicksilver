@@ -601,8 +601,6 @@ pub const quickserve = [_]root.Site{
     .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineLibrary.load" },
     .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineLibrary.readOptionsSchema" },
     .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.bind" },
-    .{ .path = "packages/quickserve/src/http_server.zig", .decl = "readBodyBounded" },
-    .{ .path = "packages/quickserve/src/http_server.zig", .decl = "readChunkedBodyBounded" },
     .{ .path = "packages/quickserve/src/main.zig", .decl = "readQpkVersion" },
     .{ .path = "packages/quickserve/src/main.zig", .decl = "runQpkInstallWeight" },
     .{ .path = "packages/quickserve/src/openai.zig", .decl = "HeldLogprobs.push" },

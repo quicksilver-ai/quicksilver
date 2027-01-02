@@ -41,6 +41,10 @@ pub const NormalizeOptions = struct {
     /// arrays as `{"type":"text","text":...}` / `{"type":"image"}` for VLM templates, and
     /// return the extracted image URIs in message order.
     allow_images: bool = false,
+    /// When `true`, rewrite message role `"developer"` to `"system"` (`canonicalRole`).
+    /// Disabled by default so `quicktok` preserves `"developer"` as transformers does;
+    /// callers such as `quickserve` enable it when a template does not name `"developer"`.
+    developer_as_system: bool = false,
 };
 
 pub const NormalizedChatRequest = struct {
@@ -461,37 +465,28 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     return res.json;
 }
 
-pub fn normalizeChatRequestWithOptionsAlloc(
-    allocator: Allocator,
-    raw_json: []const u8,
+pub const ChatRawSlices = struct {
+    messages: ?[]const u8 = null,
+    tools: ?[]const u8 = null,
+    tool_choice: ?[]const u8 = null,
+    chat_template_kwargs: ?[]const u8 = null,
+    continue_final_message: ?[]const u8 = null,
+    documents: ?[]const u8 = null,
+    add_generation_prompt: ?[]const u8 = null,
+    enable_thinking: ?[]const u8 = null,
+    reasoning_effort: ?[]const u8 = null,
+};
+
+/// Normalizes a parsed top-level chat request object directly inside `aa` (without stringifying
+/// and re-parsing), optionally rewriting `role: "developer"` -> `"system"` when
+/// `options.developer_as_system` is set. Unknown fields inside `messages`, `tools`, and
+/// `chat_template_kwargs` are preserved intact.
+pub fn normalizeChatObjectInto(
+    aa: Allocator,
+    root: std.json.ObjectMap,
     options: NormalizeOptions,
-) NormalizeError!NormalizedChatRequest {
-    diag.clear();
-    if (!std.unicode.utf8ValidateSlice(raw_json)) {
-        diag.set("request JSON is not valid UTF-8");
-        return error.InvalidUtf8;
-    }
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-
-    const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NestingTooDeep => {
-            diag.set("request JSON exceeds maximum nesting depth (128)");
-            return error.InvalidArg;
-        },
-        else => {
-            diag.set("malformed JSON request");
-            return error.InvalidArg;
-        },
-    };
-    if (parsed != .object) {
-        diag.set("request body must be a JSON object");
-        return error.InvalidArg;
-    }
-    const root = parsed.object;
-
+    image_urls_aa: *std.ArrayList([]const u8),
+) NormalizeError!std.json.ObjectMap {
     if (root.get("continue_final_message")) |cfm| {
         try checkContinueFinalMessage(cfm);
     }
@@ -524,11 +519,17 @@ pub fn normalizeChatRequestWithOptionsAlloc(
         return error.InvalidArg;
     }
 
-    var image_urls_aa: std.ArrayList([]const u8) = .empty;
+    const rewrite_developer = options.developer_as_system;
     var norm_msgs = std.json.Array.init(aa);
     try norm_msgs.ensureTotalCapacity(msgs_val.array.items.len + 1);
     for (msgs_val.array.items) |m| {
-        norm_msgs.appendAssumeCapacity(try normalizeMessage(aa, m, options, &image_urls_aa));
+        var nm = try normalizeMessage(aa, m, options, image_urls_aa);
+        if (rewrite_developer and nm == .object) {
+            if (nm.object.getPtr("role")) |rv| {
+                if (rv.* == .string) rv.* = .{ .string = canonicalRole(rv.string) };
+            }
+        }
+        norm_msgs.appendAssumeCapacity(nm);
     }
 
     if (forced_tool) |ft| {
@@ -603,6 +604,82 @@ pub fn normalizeChatRequestWithOptionsAlloc(
             try out.put(aa, "chat_template_kwargs", kwargs);
         }
     }
+
+    return out;
+}
+
+fn parseSliceIntoRoot(aa: Allocator, root: *std.json.ObjectMap, key: []const u8, raw_opt: ?[]const u8) NormalizeError!void {
+    const raw = raw_opt orelse return;
+    if (!std.unicode.utf8ValidateSlice(raw)) {
+        diag.set("request JSON is not valid UTF-8");
+        return error.InvalidUtf8;
+    }
+    const val = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("request JSON exceeds maximum nesting depth (128)");
+            return error.InvalidArg;
+        },
+        else => {
+            diag.set("malformed JSON request");
+            return error.InvalidArg;
+        },
+    };
+    try root.put(aa, key, val);
+}
+
+/// Parses pre-sliced template-relevant fields once into `aa` and normalizes them in place.
+pub fn normalizeChatSlicesInto(
+    aa: Allocator,
+    slices: ChatRawSlices,
+    options: NormalizeOptions,
+    image_urls_aa: *std.ArrayList([]const u8),
+) NormalizeError!std.json.ObjectMap {
+    diag.clear();
+    var root: std.json.ObjectMap = .empty;
+    try parseSliceIntoRoot(aa, &root, "messages", slices.messages);
+    try parseSliceIntoRoot(aa, &root, "tools", slices.tools);
+    try parseSliceIntoRoot(aa, &root, "tool_choice", slices.tool_choice);
+    try parseSliceIntoRoot(aa, &root, "chat_template_kwargs", slices.chat_template_kwargs);
+    try parseSliceIntoRoot(aa, &root, "continue_final_message", slices.continue_final_message);
+    try parseSliceIntoRoot(aa, &root, "documents", slices.documents);
+    try parseSliceIntoRoot(aa, &root, "add_generation_prompt", slices.add_generation_prompt);
+    try parseSliceIntoRoot(aa, &root, "enable_thinking", slices.enable_thinking);
+    try parseSliceIntoRoot(aa, &root, "reasoning_effort", slices.reasoning_effort);
+    return normalizeChatObjectInto(aa, root, options, image_urls_aa);
+}
+
+pub fn normalizeChatRequestWithOptionsAlloc(
+    allocator: Allocator,
+    raw_json: []const u8,
+    options: NormalizeOptions,
+) NormalizeError!NormalizedChatRequest {
+    diag.clear();
+    if (!std.unicode.utf8ValidateSlice(raw_json)) {
+        diag.set("request JSON is not valid UTF-8");
+        return error.InvalidUtf8;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("request JSON exceeds maximum nesting depth (128)");
+            return error.InvalidArg;
+        },
+        else => {
+            diag.set("malformed JSON request");
+            return error.InvalidArg;
+        },
+    };
+    if (parsed != .object) {
+        diag.set("request body must be a JSON object");
+        return error.InvalidArg;
+    }
+    var image_urls_aa: std.ArrayList([]const u8) = .empty;
+    const out = try normalizeChatObjectInto(aa, parsed.object, options, &image_urls_aa);
 
     const out_json = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = out }, .{});
     errdefer allocator.free(out_json);
@@ -710,6 +787,39 @@ test "error-path: normalizeChatRequestWithOptionsAlloc" {
             try std.testing.expectEqual(@as(usize, 1), res.image_urls.len);
             try std.testing.expectEqualStrings("data:image/png;base64,AA==", res.image_urls[0]);
             try std.testing.expect(std.mem.indexOf(u8, res.json, "\"type\":\"image\"") != null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: parseSliceIntoRoot, normalizeChatSlicesInto" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            var raw_root: std.json.ObjectMap = .empty;
+            try parseSliceIntoRoot(aa, &raw_root, "k", "{\"a\":1}");
+            try std.testing.expect(raw_root.get("k") != null);
+
+            var imgs: std.ArrayList([]const u8) = .empty;
+            const kept_obj = try normalizeChatSlicesInto(aa, .{
+                .messages = "[{\"role\":\"developer\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\",\"extra_nested\":1}]",
+                .tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{}}}]",
+                .chat_template_kwargs = "{\"custom_flag\":true}",
+                .add_generation_prompt = "true",
+            }, .{}, &imgs);
+            const kept_msgs = kept_obj.get("messages").?.array.items;
+            try std.testing.expectEqualStrings("developer", kept_msgs[0].object.get("role").?.string);
+            try std.testing.expect(kept_msgs[1].object.get("extra_nested") != null);
+
+            const rewritten_obj = try normalizeChatSlicesInto(aa, .{
+                .messages = "[{\"role\":\"developer\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\"}]",
+                .add_generation_prompt = "true",
+            }, .{ .developer_as_system = true }, &imgs);
+            const rewritten_msgs = rewritten_obj.get("messages").?.array.items;
+            try std.testing.expectEqualStrings("system", rewritten_msgs[0].object.get("role").?.string);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const qe = @import("quickengine");
+const request_memory = @import("request_memory.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -28,8 +29,6 @@ pub const MAX_IMAGE_DIM: u32 = 4096;
 pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 /// Maximum total decoded pixels across all images in one request (48 MiB RGB888).
 pub const MAX_REQUEST_PIXELS: u64 = MAX_IMAGE_PIXELS;
-/// Process-wide concurrent budget for decoded RGB888 bytes held during decode + engine submit.
-pub const DEFAULT_GLOBAL_MEDIA_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_EXPANDED_PROMPT_TOKENS: usize = 1_048_576;
 
 pub const IMAGE_PLACEHOLDER_CANDIDATES = [_][]const u8{
@@ -45,46 +44,10 @@ pub const MediaError = error{
     UnsupportedImageFormat,
     ImageTooLarge,
     InvalidImageData,
-    MediaBudgetExhausted,
     OutOfMemory,
 };
 
-pub const MediaMemoryBudget = struct {
-    limit: usize,
-    used: std.atomic.Value(usize) = .init(0),
-
-    pub fn init(limit: usize) MediaMemoryBudget {
-        return .{ .limit = limit };
-    }
-
-    pub fn tryReserve(self: *MediaMemoryBudget, bytes: usize) bool {
-        if (bytes == 0) return true;
-        var cur = self.used.load(.acquire);
-        while (true) {
-            const next = std.math.add(usize, cur, bytes) catch return false;
-            if (next > self.limit) return false;
-            if (self.used.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
-                cur = actual;
-            } else {
-                return true;
-            }
-        }
-    }
-
-    pub fn release(self: *MediaMemoryBudget, bytes: usize) void {
-        if (bytes == 0) return;
-        _ = self.used.fetchSub(bytes, .release);
-    }
-
-    pub fn currentUsed(self: *const MediaMemoryBudget) usize {
-        return self.used.load(.acquire);
-    }
-};
-
-pub var global_budget: MediaMemoryBudget = MediaMemoryBudget.init(DEFAULT_GLOBAL_MEDIA_BUDGET_BYTES);
-
 pub const DecodeOptions = struct {
-    budget: ?*MediaMemoryBudget = null,
     max_remaining_pixels: u64 = MAX_REQUEST_PIXELS,
 };
 
@@ -135,13 +98,9 @@ pub const DecodedImage = struct {
     sha256: [32]u8,
     /// First 8 little-endian bytes of `sha256` for `quickengine.Media.hash`.
     hash64: u64,
-    /// Optional budget reservation released automatically on `deinit`.
-    budget: ?*MediaMemoryBudget = null,
-    reserved_bytes: usize = 0,
 
     pub fn deinit(self: *DecodedImage, allocator: Allocator) void {
         allocator.free(self.rgb);
-        if (self.budget) |b| b.release(self.reserved_bytes);
         self.* = undefined;
     }
 };
@@ -166,7 +125,7 @@ fn asciiEqlIgnoreCase(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
-fn validateAndReservePixels(
+fn validatePixelBounds(
     width: u32,
     height: u32,
     opts: DecodeOptions,
@@ -190,14 +149,7 @@ fn validateAndReservePixels(
         setDiagFmt(diag, "total request image pixels exceed maximum {d}", .{MAX_REQUEST_PIXELS});
         return error.ImageTooLarge;
     }
-    const rgb_bytes: usize = @intCast(pixels * 3);
-    if (opts.budget) |b| {
-        if (!b.tryReserve(rgb_bytes)) {
-            setDiag(diag, "decoded media memory budget exhausted; retry shortly");
-            return error.MediaBudgetExhausted;
-        }
-    }
-    return rgb_bytes;
+    return @intCast(pixels * 3);
 }
 
 /// Decode a `data:image/<png|jpeg>;base64,...` URI into contiguous RGB888 pixels.
@@ -624,8 +576,7 @@ pub fn decodePngWithOptionsAlloc(
         return error.InvalidImageData;
     }
 
-    const rgb_len = try validateAndReservePixels(width, height, opts, diag);
-    errdefer if (opts.budget) |b| b.release(rgb_len);
+    const rgb_len = try validatePixelBounds(width, height, opts, diag);
 
     const channels: usize = switch (color_type) {
         0, 3 => 1,
@@ -695,8 +646,6 @@ pub fn decodePngWithOptionsAlloc(
         .rgb = rgb,
         .sha256 = digest,
         .hash64 = sha256ToU64(digest),
-        .budget = opts.budget,
-        .reserved_bytes = if (opts.budget != null) rgb_len else 0,
     };
 }
 
@@ -1474,8 +1423,7 @@ pub fn decodeJpegWithOptionsAlloc(
                     }
                 }
 
-                const rgb_len = try validateAndReservePixels(width, height, opts, diag);
-                errdefer if (opts.budget) |b| b.release(rgb_len);
+                const rgb_len = try validatePixelBounds(width, height, opts, diag);
 
                 const rgb = try allocator.alloc(u8, rgb_len);
                 errdefer allocator.free(rgb);
@@ -1630,8 +1578,6 @@ pub fn decodeJpegWithOptionsAlloc(
                     .rgb = rgb,
                     .sha256 = digest,
                     .hash64 = sha256ToU64(digest),
-                    .budget = opts.budget,
-                    .reserved_bytes = if (opts.budget != null) rgb_len else 0,
                 };
             },
             else => {
@@ -1734,20 +1680,22 @@ test "error-path: decodeDataUriImageAlloc, decodePngAlloc, decodeJpegAlloc" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
             var d: Diagnostic = .{};
-            var budget = MediaMemoryBudget.init(1024);
-            var png_img = try decodeDataUriImageWithOptionsAlloc(a, TEST_1X1_RED_PNG_URI, .{ .budget = &budget }, &d);
-            defer png_img.deinit(a);
+            var budget = request_memory.RequestMemoryBudget.initBytes(256 * 1024, 512 * 1024, 256 * 1024);
+            var ra = request_memory.RequestAllocator.init(a, &budget);
+            const wa = ra.allocator();
+            var png_img = try decodeDataUriImageWithOptionsAlloc(wa, TEST_1X1_RED_PNG_URI, .{}, &d);
+            defer png_img.deinit(wa);
             try std.testing.expectEqual(@as(u32, 1), png_img.width);
             try std.testing.expectEqual(@as(u32, 1), png_img.height);
             try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, png_img.rgb);
-            try std.testing.expectEqual(@as(usize, 3), budget.currentUsed());
+            try std.testing.expectEqual(@as(usize, 3), budget.currentTotalUsed());
 
-            var jpeg_img = try decodeDataUriImageWithOptionsAlloc(a, TEST_1X1_WHITE_JPEG_URI, .{ .budget = &budget }, &d);
-            defer jpeg_img.deinit(a);
+            var jpeg_img = try decodeDataUriImageWithOptionsAlloc(wa, TEST_1X1_WHITE_JPEG_URI, .{}, &d);
+            defer jpeg_img.deinit(wa);
             try std.testing.expectEqual(@as(u32, 1), jpeg_img.width);
             try std.testing.expectEqual(@as(u32, 1), jpeg_img.height);
             try std.testing.expectEqual(@as(usize, 3), jpeg_img.rgb.len);
-            try std.testing.expectEqual(@as(usize, 6), budget.currentUsed());
+            try std.testing.expectEqual(@as(usize, 6), budget.currentTotalUsed());
 
             // Cover convenience wrappers for EP-1 as well.
             var png2 = try decodeDataUriImageAlloc(a, TEST_1X1_RED_PNG_URI, &d);
@@ -2000,24 +1948,30 @@ test "media: B1-B4 security fixes, S2 16-bit gray refusal, and negative format r
         try std.testing.expectEqual(@as(u8, 133), img.rgb[8 * 3]);
     }
 
-    // B4: MediaMemoryBudget exhaustion + release on deinit and on decode error + per-request pixel cap.
+    // RequestMemoryBudget enforcement through RequestAllocator + per-request pixel cap.
     {
-        var tight = MediaMemoryBudget.init(3);
-        var img1 = try decodeDataUriImageWithOptionsAlloc(gpa, TEST_1X1_RED_PNG_URI, .{ .budget = &tight }, &d);
-        try std.testing.expectEqual(@as(usize, 3), tight.currentUsed());
+        var budget = request_memory.RequestMemoryBudget.initBytes(128 * 1024, 128 * 1024, 64 * 1024);
+        var ra = request_memory.RequestAllocator.init(gpa, &budget);
+        var img1 = try decodeDataUriImageWithOptionsAlloc(ra.allocator(), TEST_1X1_RED_PNG_URI, .{}, &d);
+        try std.testing.expectEqual(@as(usize, 3), budget.currentTotalUsed());
+        img1.deinit(ra.allocator());
+        try std.testing.expectEqual(@as(usize, 0), budget.currentTotalUsed());
+
+        var tight_budget = request_memory.RequestMemoryBudget.initBytes(32, 32, 16);
+        var tight_ra = request_memory.RequestAllocator.init(gpa, &tight_budget);
         try std.testing.expectError(
-            error.MediaBudgetExhausted,
-            decodeDataUriImageWithOptionsAlloc(gpa, TEST_1X1_RED_PNG_URI, .{ .budget = &tight }, &d),
+            error.OutOfMemory,
+            decodeDataUriImageWithOptionsAlloc(tight_ra.allocator(), TEST_1X1_RED_PNG_URI, .{}, &d),
         );
-        img1.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 0), tight.currentUsed());
+        try std.testing.expectEqual(@as(?request_memory.LimitHit, .per_request), tight_ra.limitHit());
+        try std.testing.expectEqual(@as(usize, 0), tight_budget.currentTotalUsed());
 
         // Per-request remaining pixel cap enforced before allocation.
         try std.testing.expectError(
             error.ImageTooLarge,
-            decodeDataUriImageWithOptionsAlloc(gpa, TEST_1X1_RED_PNG_URI, .{ .budget = &tight, .max_remaining_pixels = 0 }, &d),
+            decodeDataUriImageWithOptionsAlloc(ra.allocator(), TEST_1X1_RED_PNG_URI, .{ .max_remaining_pixels = 0 }, &d),
         );
-        try std.testing.expectEqual(@as(usize, 0), tight.currentUsed());
+        try std.testing.expectEqual(@as(usize, 0), budget.currentTotalUsed());
     }
 
     // S2: 16-bit grayscale PNG refused cleanly.
@@ -2112,7 +2066,8 @@ test "media: Pillow 13.0.0 (libjpeg-turbo) 17x17 bit-exact parity (PNG RGBA, JPE
         .{ .prefix = "data:image/jpeg;base64,", .enc_b64 = PILLOW_JPG_GRAY_17X17_B64, .rgb_b64 = PILLOW_JPG_GRAY_17X17_RGB_B64 },
     };
 
-    var budget = MediaMemoryBudget.init(1024 * 1024);
+    var budget = request_memory.RequestMemoryBudget.initBytes(1024 * 1024, 1024 * 1024, 512 * 1024);
+    var ra = request_memory.RequestAllocator.init(gpa, &budget);
     for (cases) |c| {
         const uri = try std.mem.concat(gpa, u8, &.{ c.prefix, c.enc_b64 });
         defer gpa.free(uri);
@@ -2122,13 +2077,13 @@ test "media: Pillow 13.0.0 (libjpeg-turbo) 17x17 bit-exact parity (PNG RGBA, JPE
         try std.base64.standard.Decoder.decode(expected_rgb, c.rgb_b64);
 
         var d: Diagnostic = .{};
-        var img = try decodeDataUriImageWithOptionsAlloc(gpa, uri, .{ .budget = &budget }, &d);
-        defer img.deinit(gpa);
+        var img = try decodeDataUriImageWithOptionsAlloc(ra.allocator(), uri, .{}, &d);
+        defer img.deinit(ra.allocator());
         try std.testing.expectEqual(@as(u32, 17), img.width);
         try std.testing.expectEqual(@as(u32, 17), img.height);
         try std.testing.expectEqualSlices(u8, expected_rgb, img.rgb);
     }
-    try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
+    try std.testing.expectEqual(@as(usize, 0), budget.currentTotalUsed());
 }
 
 test "media: broken-file truncation and fixed-seed PRNG mutation resilience (budget returns to 0)" {
@@ -2146,7 +2101,8 @@ test "media: broken-file truncation and fixed-seed PRNG mutation resilience (bud
         .{ .is_png = false, .b64 = PILLOW_JPG_GRAY_17X17_B64 },
     };
 
-    var budget = MediaMemoryBudget.init(4 * 1024 * 1024);
+    var budget = request_memory.RequestMemoryBudget.initBytes(4 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024);
+    var ra = request_memory.RequestAllocator.init(gpa, &budget);
     var prng = std.Random.DefaultPrng.init(0x5EED_2424);
     const rng = prng.random();
 
@@ -2161,23 +2117,22 @@ test "media: broken-file truncation and fixed-seed PRNG mutation resilience (bud
         while (cut < raw.len) {
             var d: Diagnostic = .{};
             const res = if (fx.is_png)
-                decodePngWithOptionsAlloc(gpa, raw[0..cut], .{ .budget = &budget }, &d)
+                decodePngWithOptionsAlloc(ra.allocator(), raw[0..cut], .{}, &d)
             else
-                decodeJpegWithOptionsAlloc(gpa, raw[0..cut], .{ .budget = &budget }, &d);
+                decodeJpegWithOptionsAlloc(ra.allocator(), raw[0..cut], .{}, &d);
             if (res) |*img_val| {
                 var img = img_val.*;
                 try std.testing.expectEqual(@as(usize, img.width) * @as(usize, img.height) * 3, img.rgb.len);
-                img.deinit(gpa);
+                img.deinit(ra.allocator());
             } else |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.UnsupportedImageUri,
                 error.UnsupportedImageFormat,
                 error.ImageTooLarge,
                 error.InvalidImageData,
-                error.MediaBudgetExhausted,
                 => {},
             }
-            try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
+            try std.testing.expectEqual(@as(usize, 0), budget.currentTotalUsed());
             cut += if (cut < 64) 1 else @max(@as(usize, 1), raw.len / 32);
         }
 
@@ -2198,25 +2153,24 @@ test "media: broken-file truncation and fixed-seed PRNG mutation resilience (bud
             }
             var d: Diagnostic = .{};
             const res = if (fx.is_png)
-                decodePngWithOptionsAlloc(gpa, mutated, .{ .budget = &budget }, &d)
+                decodePngWithOptionsAlloc(ra.allocator(), mutated, .{}, &d)
             else
-                decodeJpegWithOptionsAlloc(gpa, mutated, .{ .budget = &budget }, &d);
+                decodeJpegWithOptionsAlloc(ra.allocator(), mutated, .{}, &d);
             if (res) |*img_val| {
                 var img = img_val.*;
                 try std.testing.expect(img.width >= 1 and img.width <= MAX_IMAGE_DIM);
                 try std.testing.expect(img.height >= 1 and img.height <= MAX_IMAGE_DIM);
                 try std.testing.expectEqual(@as(usize, img.width) * @as(usize, img.height) * 3, img.rgb.len);
-                img.deinit(gpa);
+                img.deinit(ra.allocator());
             } else |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.UnsupportedImageUri,
                 error.UnsupportedImageFormat,
                 error.ImageTooLarge,
                 error.InvalidImageData,
-                error.MediaBudgetExhausted,
                 => {},
             }
-            try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
+            try std.testing.expectEqual(@as(usize, 0), budget.currentTotalUsed());
         }
     }
 }
@@ -2317,4 +2271,54 @@ test "media: unpadded base64 data URIs decode identically and malformed lengths 
     const partial_pad = try std.fmt.allocPrint(gpa, "data:image/png;base64,{s}=", .{png_unpadded[0 .. png_unpadded.len - 1]});
     defer gpa.free(partial_pad);
     try std.testing.expectError(error.InvalidImageData, decodeDataUriImageAlloc(gpa, partial_pad, &bad_diag));
+}
+
+test "media: PNG zlib stream truncated before Adler-32 trailer is refused" {
+    const gpa = std.testing.allocator;
+    const b64 = TEST_1X1_RED_PNG_URI["data:image/png;base64,".len..];
+    const raw_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+    const raw = try gpa.alloc(u8, raw_len);
+    defer gpa.free(raw);
+    try std.base64.standard.Decoder.decode(raw, b64);
+
+    // Strip 1, 2, 3, and 4 bytes from the end of the IDAT zlib payload (inside/before the 4-byte
+    // Adler-32 trailer) while keeping valid PNG chunk framing and recomputed chunk CRCs.
+    for ([_]usize{ 1, 2, 3, 4 }) |drop| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try out.appendSlice(gpa, raw[0..8]);
+        var pos: usize = 8;
+        var saw_idat = false;
+        while (pos + 12 <= raw.len) {
+            const chunk_len = std.mem.readInt(u32, raw[pos..][0..4], .big);
+            const chunk_type = raw[pos + 4 ..][0..4];
+            const chunk_data = raw[pos + 8 ..][0..chunk_len];
+            if (std.mem.eql(u8, chunk_type, "IDAT")) {
+                saw_idat = true;
+                try std.testing.expect(chunk_data.len > drop);
+                const trunc = chunk_data[0 .. chunk_data.len - drop];
+                var len_be: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_be, @intCast(trunc.len), .big);
+                try out.appendSlice(gpa, &len_be);
+                try out.appendSlice(gpa, chunk_type);
+                try out.appendSlice(gpa, trunc);
+                var crc = std.hash.Crc32.init();
+                crc.update(chunk_type);
+                crc.update(trunc);
+                var crc_be: [4]u8 = undefined;
+                std.mem.writeInt(u32, &crc_be, crc.final(), .big);
+                try out.appendSlice(gpa, &crc_be);
+            } else {
+                try out.appendSlice(gpa, raw[pos .. pos + 12 + chunk_len]);
+            }
+            pos += 12 + chunk_len;
+        }
+        try std.testing.expect(saw_idat);
+
+        var budget = request_memory.RequestMemoryBudget.initBytes(256 * 1024, 512 * 1024, 256 * 1024);
+        var ra = request_memory.RequestAllocator.init(gpa, &budget);
+        var d: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidImageData, decodePngWithOptionsAlloc(ra.allocator(), out.items, .{}, &d));
+        try std.testing.expectEqual(@as(usize, 0), budget.currentTotalUsed());
+    }
 }

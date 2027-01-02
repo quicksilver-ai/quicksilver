@@ -156,6 +156,7 @@ fn ensureUpstreamLogSilenced(io: std.Io) void {
 
 pub const NormalizeOptions = normalize.NormalizeOptions;
 pub const NormalizedChatRequest = normalize.NormalizedChatRequest;
+pub const ChatRawSlices = normalize.ChatRawSlices;
 
 /// Normalize an OpenAI `/v1/chat/completions` JSON request body into canonical
 /// template input JSON (D10 single-owner normalizer).
@@ -1528,6 +1529,8 @@ pub const RenderOptions = struct {
     /// Accept `image_url` / `image` content parts during D10 normalization and populate
     /// `RenderedSpans.image_urls`.
     allow_images: bool = false,
+    /// Rewrite message role `"developer"` to `"system"` during normalization.
+    developer_as_system: bool = false,
 };
 
 fn isAllAsciiWhitespace(bytes: []const u8) bool {
@@ -2779,6 +2782,36 @@ pub const Template = struct {
         return self.renderSpansOptionsAlloc(allocator, raw_or_normalized_json, now_unix_secs, .{});
     }
 
+    /// Single-pass normalize + render from pre-sliced top-level chat fields.
+    /// Temporary parse and Jinja buffers allocate from `work_alloc` (and are freed before
+    /// returning); only the returned `RenderedSpans` allocates from `out_alloc`.
+    pub fn renderSlicesOptionsAlloc(
+        self: *const Template,
+        work_alloc: Allocator,
+        out_alloc: Allocator,
+        slices: ChatRawSlices,
+        now_unix_secs: ?i64,
+        options: RenderOptions,
+    ) (Error || Allocator.Error)!RenderedSpans {
+        diag.clear();
+
+        var arena = std.heap.ArenaAllocator.init(work_alloc);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var image_urls_aa: std.ArrayList([]const u8) = .empty;
+        var req_obj = try normalize.normalizeChatSlicesInto(
+            aa,
+            slices,
+            .{
+                .allow_images = options.allow_images,
+                .developer_as_system = options.developer_as_system,
+            },
+            &image_urls_aa,
+        );
+        return self.renderNormalizedObjectAlloc(aa, out_alloc, &req_obj, image_urls_aa.items, now_unix_secs, options);
+    }
+
     /// `renderSpansAlloc` with options.
     pub fn renderSpansOptionsAlloc(
         self: *const Template,
@@ -2789,38 +2822,53 @@ pub const Template = struct {
     ) (Error || Allocator.Error)!RenderedSpans {
         diag.clear();
 
-        // Mandatory D10 normalization (idempotent on already-normalized JSON).
-        const normalized = try normalizeChatRequestWithOptionsAlloc(allocator, raw_or_normalized_json, .{
-            .allow_images = options.allow_images,
-        });
-        defer allocator.free(normalized.json);
-        errdefer {
-            for (normalized.image_urls) |u| allocator.free(u);
-            if (normalized.image_urls.len > 0) allocator.free(normalized.image_urls);
+        if (!std.unicode.utf8ValidateSlice(raw_or_normalized_json)) {
+            diag.set("request JSON is not valid UTF-8");
+            return error.InvalidUtf8;
         }
-        const normalized_json = normalized.json;
-
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const aa = arena.allocator();
 
-        const req_val = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, normalized_json, .{}) catch |err| switch (err) {
+        const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw_or_normalized_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NestingTooDeep => {
-                diag.set("render input JSON exceeds maximum nesting depth (128)");
+                diag.set("request JSON exceeds maximum nesting depth (128)");
                 return error.InvalidArg;
             },
             else => {
-                diag.set("invalid normalized render input JSON");
+                diag.set("malformed JSON request");
                 return error.InvalidArg;
             },
         };
-        if (req_val != .object) {
-            diag.set("render input must be a JSON object");
+        if (parsed != .object) {
+            diag.set("request body must be a JSON object");
             return error.InvalidArg;
         }
-        var req_obj = req_val.object;
-        try normalize.fitTemplate(aa, &req_obj, self.source_bytes);
+
+        var image_urls_aa: std.ArrayList([]const u8) = .empty;
+        var req_obj = try normalize.normalizeChatObjectInto(
+            aa,
+            parsed.object,
+            .{
+                .allow_images = options.allow_images,
+                .developer_as_system = options.developer_as_system,
+            },
+            &image_urls_aa,
+        );
+        return self.renderNormalizedObjectAlloc(aa, allocator, &req_obj, image_urls_aa.items, now_unix_secs, options);
+    }
+
+    fn renderNormalizedObjectAlloc(
+        self: *const Template,
+        aa: Allocator,
+        out_alloc: Allocator,
+        req_obj: *std.json.ObjectMap,
+        image_urls_aa: []const []const u8,
+        now_unix_secs: ?i64,
+        options: RenderOptions,
+    ) (Error || Allocator.Error)!RenderedSpans {
+        try normalize.fitTemplate(aa, req_obj, self.source_bytes);
 
         const messages_val = req_obj.get("messages") orelse {
             diag.set("normalized request missing 'messages'");
@@ -2910,19 +2958,34 @@ pub const Template = struct {
             }
         }
 
-        const out_bytes = try allocator.dupe(u8, rendered.bytes);
-        errdefer allocator.free(out_bytes);
+        const out_bytes = try out_alloc.dupe(u8, rendered.bytes);
+        errdefer out_alloc.free(out_bytes);
         const out_runs: []SpanRun = if (rendered.runs.len > 0)
-            try allocator.dupe(SpanRun, rendered.runs)
+            try out_alloc.dupe(SpanRun, rendered.runs)
         else
             &.{};
+        errdefer if (out_runs.len > 0) out_alloc.free(out_runs);
+
+        var out_urls: [][]u8 = &.{};
+        if (image_urls_aa.len > 0) {
+            out_urls = try out_alloc.alloc([]u8, image_urls_aa.len);
+            var duped: usize = 0;
+            errdefer {
+                for (out_urls[0..duped]) |u| out_alloc.free(u);
+                out_alloc.free(out_urls);
+            }
+            for (image_urls_aa, 0..) |u, idx| {
+                out_urls[idx] = try out_alloc.dupe(u8, u);
+                duped = idx + 1;
+            }
+        }
 
         return .{
             .bytes = out_bytes,
             .origin = rendered.origin,
             .runs = out_runs,
             .generation_prompt_at = generation_prompt_at,
-            .image_urls = normalized.image_urls,
+            .image_urls = out_urls,
         };
     }
 
@@ -2995,5 +3058,48 @@ test "error-path: normalizeChatRequestWithOptionsAlloc" {
             try std.testing.expectEqual(@as(usize, 1), norm.image_urls.len);
         }
     }.go, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Template.renderSlicesOptionsAlloc, Template.renderNormalizedObjectAlloc" {
+    const qsgate = @import("qsgate");
+    const tpl_src = "{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning_content %}[R:{{ m.reasoning_content }}]{% endif %}{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    var tpl = try Template.open(std.testing.allocator, tpl_src, null);
+    defer tpl.deinit();
+
+    const slices: ChatRawSlices = .{
+        .messages = "[{\"role\":\"developer\",\"content\":\"sys\"},{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"thought\",\"custom_nested\":\"keep\"},{\"role\":\"user\",\"content\":\"hi\"}]",
+        .add_generation_prompt = "true",
+    };
+
+    // Verify rendered text and span parity with `renderSpansOptionsAlloc` when `developer_as_system` is set.
+    var ref_sp = try tpl.renderSpansOptionsAlloc(
+        std.testing.allocator,
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"thought\",\"custom_nested\":\"keep\"},{\"role\":\"user\",\"content\":\"hi\"}],\"add_generation_prompt\":true}",
+        1700000000,
+        .{ .find_generation_prompt = true },
+    );
+    defer ref_sp.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator, t: *const Template, sl: ChatRawSlices, expected_bytes: []const u8, expected_gen_at: usize) !void {
+            var sp = try t.renderSlicesOptionsAlloc(a, a, sl, 1700000000, .{ .find_generation_prompt = true, .developer_as_system = true });
+            defer sp.deinit(a);
+            try std.testing.expectEqualStrings(expected_bytes, sp.bytes);
+            try std.testing.expectEqual(expected_gen_at, sp.generation_prompt_at);
+
+            var sp_keep = try t.renderSlicesOptionsAlloc(a, a, sl, 1700000000, .{ .find_generation_prompt = true, .developer_as_system = false });
+            defer sp_keep.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, sp_keep.bytes, "<|im_start|>developer\nsys") != null);
+
+            var tmp = std.heap.ArenaAllocator.init(a);
+            defer tmp.deinit();
+            var imgs: std.ArrayList([]const u8) = .empty;
+            var norm = try normalize.normalizeChatSlicesInto(tmp.allocator(), sl, .{ .developer_as_system = true }, &imgs);
+            var sp2 = try t.renderNormalizedObjectAlloc(tmp.allocator(), a, &norm, imgs.items, 1700000000, .{ .find_generation_prompt = true });
+            defer sp2.deinit(a);
+            try std.testing.expectEqualStrings(expected_bytes, sp2.bytes);
+        }
+    }.go, .{ &tpl, slices, ref_sp.bytes, ref_sp.generation_prompt_at });
     try std.testing.expect(runs >= 2);
 }
