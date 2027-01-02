@@ -22,6 +22,78 @@ const COMMAND_TEXTS = blk: {
     break :blk texts[0..texts.len].*;
 };
 
+/// The calls that write a file without `fsopen.replaceVerifiedFile`, for `QPK-READBACK-1`.
+const READBACK_NAMES = [_]root.NameMatcher{
+    .{ .exact = "replaceFile" },
+    .{ .exact = "replaceFileTracked" },
+    .{ .exact = "replaceFileChunks" },
+    .{ .exact = "createNewFile" },
+    .{ .exact = "writeFileDurable" },
+    .{ .exact = "writeLockOnly" },
+    .{ .exact = "appendChunks" },
+    .{ .exact = "writePidLine" },
+};
+
+fn unchecked(comptime file: []const u8, comptime decl: []const u8, comptime name: []const u8, comptime count: u32, comptime reason: []const u8) root.Allow {
+    return .{
+        .site = .{ .path = "packages/quickpack/src/" ++ file, .decl = decl },
+        .name = name,
+        .count = count,
+        .reason = reason,
+        .remover = "a reader in qpk that can refuse this text: then `replaceVerifiedFile`",
+    };
+}
+
+const READBACK_LOCKS = [_]root.Allow{
+    unchecked("fetcher.zig", "installTransactional", "writeLockOnly", 1, "`Lockfile.fileTextAlloc` has read the text back"),
+    unchecked("fetcher.zig", "unsealAfterRollback", "writeLockOnly", 1, "`Lockfile.fileTextAlloc` has read the text back"),
+    unchecked("fetcher.zig", "installTransactional", "writeFileDurable", 1, "the receipt, which is read from the staged store before it is published"),
+    unchecked("fetcher.zig", "publishStage", "writeFileDurable", 2, "the lock, which its callers have read or `Lockfile.fileTextAlloc` has read back; the old lock, byte for byte"),
+    unchecked("fetcher.zig", "rollback", "writeFileDurable", 1, "the present lock, byte for byte"),
+    unchecked("project_lock.zig", "acquireWrite", "writePidLine", 1, "a process number, which only a message shows"),
+    unchecked("history.zig", "displaced", "writeFileDurable", 1, "a digest in hex"),
+    unchecked("history.zig", "passOn", "writeFileDurable", 1, "only whether the file is there counts"),
+    unchecked("history.zig", "writePointer", "writeFileDurable", 1, "the name of a folder that qpk made, or that `validId` has accepted"),
+    unchecked("history.zig", "drop", "writeFileDurable", 1, "the name of a folder that `validId` has accepted"),
+    unchecked("history.zig", "movePointerFirst", "writeFileDurable", 1, "the name of a folder that `validId` has accepted"),
+};
+
+const READBACK_TEXTS = [_]root.Allow{
+    unchecked("adapter.zig", "writeStandaloneManifest", "createNewFile", 1, "`Manifest.fileTextAlloc` has read the text back"),
+    unchecked("project_init.zig", "writeProjectFile", "replaceFile", 1, "fixed texts with a checked name; `Manifest.fileTextAlloc` has read the manifest back"),
+    unchecked("project_init.zig", "writeProjectFile", "createNewFile", 1, "fixed texts with a checked name; `Manifest.fileTextAlloc` has read the manifest back"),
+    unchecked("project_init.zig", "commitGitignore", "createNewFile", 1, "a fixed text"),
+    unchecked("project_init.zig", "commitGitignore", "replaceFile", 2, "`prepareGitignore` has checked the size, which is all that its reader can refuse"),
+    unchecked("global_store.zig", "ensureGlobalProjectDir", "createNewFile", 1, "a fixed text"),
+    unchecked("global_store.zig", "GlobalStore.publish", "replaceFile", 2, "digests in hex; a marker that differs only makes qpk get the package again"),
+    unchecked("global_store.zig", "GlobalStore.refreshBuilt", "replaceFile", 1, "digests in hex; a marker that differs only makes qpk build the package again"),
+    unchecked("approval.zig", "check", "replaceFile", 1, "the file is read and compared right after"),
+    unchecked("bin_links.zig", "markBinsDirty", "replaceFile", 1, "only whether the file is there counts"),
+    unchecked("bin_links.zig", "ensureOptionalEnvFileImpl", "replaceFile", 1, "for the shell; qpk only compares the bytes"),
+    unchecked("bin_links.zig", "ensureLineInRcFileImpl", "replaceFile", 2, "a start file of the user; `refuseControlBytes` keeps the line of qpk in one line"),
+    unchecked("fetcher.zig", "writeNoticesFile", "replaceFile", 2, "Markdown, which qpk only compares; `LargestShare.checkTotal` has checked the size"),
+    unchecked("publish_release.zig", "publishPackageRelease", "replaceFile", 1, "release.pub: a key line from `ssh-keygen`, and the signature is checked with it"),
+    unchecked("release_sums_cli.zig", "main", "replaceFile", 1, "not shipped: names of Python wheels may have a `+`, and qpk does not read these releases"),
+    unchecked("trust.zig", "tryParseAndFingerprintSshPubKeyAlloc", "replaceFile", 1, "a temporary file for `ssh-keygen` in the same call"),
+    unchecked("trust.zig", "signAndSelfVerifySumsSsh", "replaceFile", 2, "`ssh-keygen` checks both in the same call"),
+    unchecked("trust.zig", "verifyWithSingleOwnerAllowedSigners", "replaceFile", 2, "temporary files for `ssh-keygen` in the same call"),
+    unchecked("trust.zig", "checkNovalidateFingerprintAlloc", "replaceFile", 1, "a temporary file for `ssh-keygen` in the same call"),
+};
+
+const READBACK_COPIES = [_]root.Allow{
+    unchecked("fetcher.zig", "installDepWithOptions", "replaceFile", 1, "a copy of the shim in the project"),
+    unchecked("license.zig", "preserveMonorepoAttribution", "replaceFile", 1, "a copy of a licence file of the package"),
+    unchecked("main.zig", "cmdSkillInstall", "replaceFile", 2, "skills for other programs; qpk never reads them"),
+    unchecked("patch_command.zig", "capture", "replaceFile", 1, "a copy of a file of the package, with the size limit of `patchsrc`"),
+    unchecked("patcher.zig", "writePlan", "replaceFile", 1, "a file of the package, which has no format of qpk"),
+    unchecked("patcher.zig", "applyPatchBytes", "replaceFile", 1, "a file of the package, which has no format of qpk"),
+};
+
+const READBACK_TEST_HELPERS = [_]root.Allow{
+    unchecked("binary_inspect.zig", "TestBuilders.writeAndInspect", "replaceFile", 1, "only tests call it"),
+    unchecked("global_store.zig", "damageBuiltForTest", "replaceFile", 1, "only tests call it"),
+};
+
 pub const rows = [_]Row{
     .{
         .id = "QPK-1",
@@ -67,6 +139,8 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/lock_reader.zig" },
             .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReader" },
             .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReaderPolicy" },
+            // It reads its own new text back before the text becomes `quickpack.lock` (#2362).
+            .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.fileTextAlloc" },
         },
         .include_tests = false,
         .rule = .{
@@ -822,6 +896,20 @@ pub const rows = [_]Row{
         },
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProject" }} } },
     },
+    // #2362: a file that qpk or quickdevice reads again passes its own reader before it replaces the old
+    // one (`fsopen.replaceVerifiedFile`). Each other writer has a row that says why it needs no such check.
+    .{
+        .id = "QPK-READBACK-1",
+        .added_by = "read-back-2362",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickdevice/src/" },
+        .include_tests = false,
+        .owners = &.{
+            // It writes what its callers give it. They have rows here, or `QPK-MANIFEST-2`.
+            .{ .path = "packages/quickpack/src/activation.zig" },
+        },
+        .allow = &(READBACK_LOCKS ++ READBACK_TEXTS ++ READBACK_COPIES ++ READBACK_TEST_HELPERS),
+        .rule = .{ .names_only_in_owners = .{ .names = &READBACK_NAMES } },
+    },
     // The build key covers `BuildShell`, so a build gets the user's environment only from there. One read
     // more in `buildEnv` would be a value that changes a build without a new approval. The scope is one
     // file, because only `tools.zig` makes the environment of a program.
@@ -1245,6 +1333,9 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
         \\        _ = bytes;
         \\        _ = rewrite;
         \\    }
+        \\    pub fn fileTextAlloc(a: anytype, bytes: []const u8) !void {
+        \\        return decodeForReaderPolicy(a, bytes, false);
+        \\    }
         \\};
         \\
     ;
@@ -1316,6 +1407,7 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
             \\    pub fn sneaky(a: anytype, bytes: []const u8) !void {
             \\        _ = try Lockfile.decodeForReader(a, bytes);
             \\    }
+            \\    pub fn fileTextAlloc() void {}
             \\};
             \\
         ;
@@ -1585,6 +1677,35 @@ test "QPK-MANIFEST-4: only qpk init writes whole project files" {
         var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(case[2], th.countFindings(&r, row.id));
+    }
+}
+
+test "live row QPK-READBACK-1 (#2362): a new writer needs a check or a row with its reason" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = [_]zc.Row{th.findLiveRow("QPK-READBACK-1") orelse return error.MissingRow};
+    for ([_]struct { path: []const u8, decl: []const u8, call: []const u8, findings: usize }{
+        .{ .path = "packages/quickpack/src/config.zig", .decl = "writeConfig", .call = "replaceFile", .findings = 1 },
+        .{ .path = "packages/quickdevice/src/resolve.zig", .decl = "saveBackendChoice", .call = "replaceFile", .findings = 1 },
+        .{ .path = "packages/quickpack/src/receipt.zig", .decl = "write", .call = "createNewFile", .findings = 1 },
+        .{ .path = "packages/quickpack/src/receipt.zig", .decl = "write", .call = "writeFileDurable", .findings = 1 },
+        .{ .path = "packages/quickpack/src/receipt.zig", .decl = "write", .call = "appendChunks", .findings = 1 },
+        .{ .path = "packages/quickpack/src/config.zig", .decl = "writeConfig", .call = "replaceVerifiedFile", .findings = 0 },
+        .{ .path = "packages/quickpack/src/approval.zig", .decl = "check", .call = "replaceFile", .findings = 0 },
+        .{ .path = "packages/quickserve/src/bench.zig", .decl = "write", .call = "replaceFile", .findings = 0 },
+    }) |case| {
+        errdefer std.debug.print("{s} {s} {s}\n", .{ case.path, case.decl, case.call });
+        const planted = try std.fmt.allocPrint(a, "pub fn {s}(a: anytype) !void {{ try fsopen.{s}(a); }}\n", .{ case.decl, case.call });
+        defer a.free(planted);
+        try th.expectCleanParse(a, planted);
+        var r = try zc.checkSource(a, case.path, planted, &row, th.NO_ALLOW);
+        defer r.deinit(a);
+        // Without the other writers in the planted file, the check also reports their rows as stale.
+        var found: usize = 0;
+        for (r.findings.items) |f| found += @intFromBool(std.mem.eql(u8, f.row_id, "QPK-READBACK-1"));
+        try std.testing.expectEqual(case.findings, found);
     }
 }
 

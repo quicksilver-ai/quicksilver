@@ -2409,7 +2409,7 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     if (path[0] != '/') {
         return fsopen.readOptional(allocator, fsopen.CWD, path, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         });
     }
     var segs = std.mem.splitScalar(u8, path[1..], '/');
@@ -2425,7 +2425,7 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     defer pdir.close();
     return fsopen.readOptional(allocator, pdir.fd, leaf, .{
         .source = .project,
-        .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
     });
 }
 
@@ -3045,6 +3045,7 @@ pub fn writeClosureManifest(
     errdefer adapted.deinit(allocator);
     adapter.writeAdaptedManifest(allocator, io, tree, &adapted) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
+        error.ManifestNotReadBack => return FetchError.InvalidAdapter,
         else => return FetchError.IoFailed,
     };
     return adapted;
@@ -6203,7 +6204,7 @@ pub fn installDepWithOptions(
         }
 
         if (adapted.kind != .native_quickpack) {
-            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return ioErr(err);
+            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return if (err == error.ManifestNotReadBack) FetchError.InvalidAdapter else ioErr(err);
             wrote_adapter_files = true;
             resolved_adapter = adapted.kind.asString();
         }
@@ -12932,7 +12933,7 @@ pub fn installTransactional(
         "qpk: {s} had addresses with a login; they are written without it now, and {d} section(s) are not complete; to complete one, run {f} on a computer of its kind\n",
         .{ manifest.LOCK_FILE, cleaned, process_scope.here(&.{.{ .id = .install }}) },
     );
-    const lock = try lf.serialize(a);
+    const lock = try lf.fileTextAlloc(a);
     if (options.lock_only) {
         // `qpk lock` writes `quickpack.lock` durably under `LOCK_EX` and deletes staging
         // without touching `.quickpack/` or user command links (#1624 row 8).
@@ -13267,7 +13268,7 @@ fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *man
         if (try lacksCommit(a, sec, &m)) lacks = true;
     }
     if (!changed) return;
-    try gen.writeLockOnly(try lf.serialize(a));
+    try gen.writeLockOnly(try lf.fileTextAlloc(a));
     std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
         manifest.LOCK_FILE,
         manifest.MANIFEST_FILE,
@@ -17079,6 +17080,14 @@ test "error-path: readNoticesFileOptional, joinProjectRootFileAlloc, syncProject
     const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
     defer gpa.free(out_file);
 
+    // Larger than any single licence file that qpk reads (#2362).
+    const long = try gpa.alloc(u8, license.LICENSE_FILE_MAX_BYTES + 1);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try writeNoticesFile(gpa, out_file, long);
+    const long_back = (try readNoticesFileOptional(gpa, out_file)).?;
+    defer gpa.free(long_back);
+    try std.testing.expect(std.mem.eql(u8, long, long_back));
     try writeNoticesFile(gpa, out_file, "updated\n");
     const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
     defer gpa.free(read_back);
