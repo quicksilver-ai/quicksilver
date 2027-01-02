@@ -1284,6 +1284,8 @@ pub const InstallOptions = struct {
     /// Explicit user-global directory (when invoked with `-g` or auto-global). Even when null,
     /// `publishGeneration` detects user scope from the working directory (#1624 D2).
     explicit_global_dir: ?[]const u8 = null,
+    /// Internal: the packages are those of the user, so qpk links the commands of each one that they named.
+    user_scope: bool = false,
     /// Suppress automatic shell profile edits after linking commands (`--no-modify-path`).
     no_modify_path: bool = false,
     /// Internal: first clone mode observed during this install (reported once).
@@ -3857,6 +3859,8 @@ pub const SlotFacts = struct {
     verified_release: bool = false,
     /// The package is not made to be used on its own.
     internal: bool = false,
+    /// It has a build here only because qpk can link its commands.
+    builds_only_commands: bool = false,
 };
 
 /// What a dependency asks of files that it did not fetch itself.
@@ -6265,16 +6269,23 @@ pub fn installDepWithOptions(
         try scanPackage(allocator, install_rel, dep.name, &.{}, &last_scan);
     }
 
-    // Another dependency can want the same package built, so the walk decides about `source_only` at its end.
+    // Another dependency can want the same package built, and only the finished walk knows if the user named it.
+    // So the walk decides at its end about `source_only`, and about a build that only makes commands.
     var build_dep = dep.*;
     if (options.pending_builds != null) build_dep.source_only = false;
-    const effective_build = manifest.resolveBuildCommand(.{
+    var build_input: manifest.BuildResolveInput = .{
         .mode = .install,
         .dep = &build_dep,
         .pkg = effective_pkg_manifest,
         .endpoint = active_endpoint,
         .target_os = options.target_triple.os,
-    });
+    };
+    const build_without_commands = manifest.resolveBuildCommand(build_input);
+    build_input.links_commands = options.user_scope;
+    const effective_build = manifest.resolveBuildCommand(build_input);
+    const builds_only_commands = effective_build != null and build_without_commands == null;
+    if (options.facts) |out| out.builds_only_commands = builds_only_commands;
+    const build_can_drop = dep.source_only or (builds_only_commands and options.declared_by_package);
     if (identity_opt == null) {
         identity_opt = if (cloned_prepared_tree)
             (try LockIdentity.ofLockEntry(allocator, &options)) orelse return FetchError.StoreMiss
@@ -6419,6 +6430,7 @@ pub fn installDepWithOptions(
                 .pkg = effective_pkg_manifest,
                 .endpoint = active_endpoint,
                 .target_os = options.target_triple.os,
+                .links_commands = options.user_scope,
             });
             // Both are views, so they are equal only if the package's own command is the one in use.
             if (!std.meta.eql(package_build, effective_build)) std.debug.print(
@@ -6426,7 +6438,7 @@ pub fn installDepWithOptions(
                 .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
         }
-        if (!options.run_builds and !dep.source_only and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
+        if (!options.run_builds and !build_can_drop and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run {f} to build\n", .{ dep.name, process_scope.here(&.{.{ .id = .install }}) });
         }
     }
@@ -6457,7 +6469,7 @@ pub fn installDepWithOptions(
         .warnings_shown = &warnings_shown,
     } else null;
     // A question, or the scan after the build, says how many warnings there are.
-    const says_it_later = build != null and !dep.source_only and if (options.request) |request| build.?.isAskedBy(request) else options.run_builds;
+    const says_it_later = build != null and !build_can_drop and if (options.request) |request| build.?.isAskedBy(request) else options.run_builds;
     if (!says_it_later) {
         last_scan.printWarningCount(dep.name);
         warnings_shown = last_scan.warning_count;
@@ -6950,6 +6962,7 @@ fn runPackageBuild(
             .pkg = build.pkg,
             .endpoint = active_endpoint,
             .target_os = options.target_triple.os,
+            .links_commands = options.user_scope,
         });
         const own_build = if (own_command) |own| own.eql(build.command) else false;
         if (build.pkg) |pkg| if (own_build and pkg.bin.count() > 0) {
@@ -8209,6 +8222,7 @@ const GraphResolver = struct {
             .inputs_digest = self.options.inputs_digest,
             .tool_env = self.options.tool_env,
             .home_env = self.options.home_env,
+            .user_scope = self.options.user_scope,
             .build_path = self.options.build_path,
             .machine = self.options.machine,
             .git_listings = self.gitListings(),
@@ -8423,7 +8437,8 @@ const GraphResolver = struct {
                     defer if (kept_m) |*m| m.deinit();
                     if (kept_m) |*m| existing.facts.internal = !m.standalone;
                     // Only the full run knows everyone who uses the package, and so if it is built.
-                    const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
+                    const named = !is_transitive or kept_entry.rootEdge() != null;
+                    const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null, named) != null;
                     // An approval covers what the same command builds.
                     const mode: manifest.BuildMode = if (self.options.run_builds or self.options.request != null) .build else self.options.section_build_mode;
                     if (kept_entry.built != manifest.deriveEntryBuilt(mode, wants_build, false)) {
@@ -8723,6 +8738,7 @@ const GraphResolver = struct {
                     .inputs_digest = self.options.inputs_digest,
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
+                    .user_scope = self.options.user_scope,
                     .build_path = self.options.build_path,
                     .machine = self.options.machine,
                     .git_listings = self.gitListings(),
@@ -8824,7 +8840,7 @@ const GraphResolver = struct {
                 .source = dep.source,
                 .kept = false,
                 .source_only = dep.source_only,
-                .consumer_build = self.buildCommandFor(dep, null) != null,
+                .consumer_build = self.buildCommandFor(dep, null, false) != null,
                 .non_git_declared_version = non_git_ver,
                 .facts = facts,
             };
@@ -9223,19 +9239,21 @@ const GraphResolver = struct {
         return adapter.AdapterKind.fromString(kind) == .monorepo_closure;
     }
 
-    fn buildCommandFor(self: *const GraphResolver, dep: *const manifest.DepSpec, pkg: ?*const manifest.Manifest) ?manifest.BuildCommandView {
+    /// `named`: the user named the package. It is not here only because another one needs it.
+    fn buildCommandFor(self: *const GraphResolver, dep: *const manifest.DepSpec, pkg: ?*const manifest.Manifest, named: bool) ?manifest.BuildCommandView {
         return manifest.resolveBuildCommand(.{
             .mode = .install,
             .dep = dep,
             .pkg = pkg,
             .endpoint = self.active_endpoint,
             .target_os = self.options.target_triple.os,
+            .links_commands = self.options.user_scope and named,
         });
     }
 
-    /// Takes back the builds of packages that are only used as source. The finished walk is the first to
-    /// know everyone who uses a package. False: a package that stays as it is lost one of them, so the run
-    /// must cover the whole project.
+    /// Takes back the builds of packages that are only used as source, and those that only make the commands
+    /// of a package that the user did not name. The finished walk is the first to know everyone who uses a
+    /// package. False: a package that stays as it is lost one of them, so the run must cover the whole project.
     fn settleBuilds(self: *GraphResolver) FetchError!bool {
         for (self.walk_lock.entries.items) |*e| {
             const node = self.resolved_nodes.getPtr(e.name) orelse continue;
@@ -9245,7 +9263,8 @@ const GraphResolver = struct {
                 if (e.built and e.edges.items.len > 0 and e.edges.items.len < before.edges.items.len) return false;
                 continue;
             }
-            const unwanted = node.source_only and !node.consumer_build;
+            const unwanted = (node.source_only and !node.consumer_build) or
+                (node.facts.builds_only_commands and e.rootEdge() == null);
             if (unwanted) e.built = false;
             if (self.pending_builds.map.getPtr(node.slot_key)) |pending| {
                 pending.dep.source_only = node.source_only;
@@ -9491,7 +9510,7 @@ const GraphResolver = struct {
         };
         const tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name);
         // The fetch found a command in the same files.
-        const command = self.buildCommandFor(dep, pkg_ptr) orelse return FetchError.InvalidTransitiveManifest;
+        const command = self.buildCommandFor(dep, pkg_ptr, node.entry.rootEdge() != null) orelse return FetchError.InvalidTransitiveManifest;
         const id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest;
         node.build = .{
             .dep = dep,
@@ -12427,7 +12446,13 @@ pub fn installTransactional(
     const full_rewrite = lf.isLegacy() or was_v4_rewrite or lf.earlier_v4_dropped_sections > 0;
     const cross_section_store = (filter.len != 0 or options.remove_root != null or is_weight_install or is_weight_remove) and
         !try liveStoreMatchesTargetSection(a, working_lock.entries.items, triple.os);
-    const use_clean_remove = (options.remove_root != null or is_weight_remove) and cross_section_store;
+    const user_scope = try @import("bin_links.zig").detectUserScopeGlobalDir(a, options.home_env, options.explicit_global_dir) != null;
+    // A package that stays because another one needs it loses the build of its commands, so the files are made anew.
+    const drops_commands = user_scope and for (working_lock.entries.items) |*e| {
+        if (!std.mem.eql(u8, e.name, options.remove_root orelse break false)) continue;
+        break e.built and e.edges.items.len > 1;
+    } else false;
+    const use_clean_remove = (options.remove_root != null or is_weight_remove) and (cross_section_store or drops_commands);
     const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null and !is_weight_remove) &.{} else filter;
     const is_partial = (effective_filter.len != 0 or (is_weight_install and !full_rewrite and !cross_section_store)) and options.remove_root == null and !is_weight_remove;
 
@@ -12515,6 +12540,7 @@ pub fn installTransactional(
     var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
+    opts.user_scope = user_scope;
     var compared: ComparedFiles = .{ .allocator = a };
     if (compare_lock) opts.compare_lock = &compared;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
@@ -12536,9 +12562,7 @@ pub fn installTransactional(
     }
     // A removal in a project runs no build of the packages that stay; like `add` and `update` it
     // reuses them. In user scope it does build, because the linked commands need the files.
-    if (use_clean_remove and section_mode == .build and
-        try @import("bin_links.zig").detectUserScopeGlobalDir(a, options.home_env, options.explicit_global_dir) != null)
-    {
+    if (use_clean_remove and section_mode == .build and user_scope) {
         opts.run_builds = true;
         opts.prompt_approval = false;
     }
@@ -12727,7 +12751,7 @@ pub fn installTransactional(
                 .build_mode = section_mode,
                 .entries = working_lock.entries,
             };
-            try @import("resolution.zig").recordBuildInputs(a, io, stage, &view, m, triple, &stage_receipt);
+            try @import("resolution.zig").recordBuildInputs(a, io, stage, &view, m, triple, user_scope, &stage_receipt);
             const rec_bytes = try stage_receipt.serialize(a);
             try activation.writeFileDurable(a, io, try childPath(a, stage, receipt_mod.RECEIPT_FILE), rec_bytes);
         } else {
@@ -12757,6 +12781,17 @@ pub fn installTransactional(
         try @import("resolution.zig").requireLibraries(allocator, io, stage, &view, m, triple);
     }
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
+    // A project gets no commands. Say it once, when the lock gets the package.
+    if (!user_scope) for (working_lock.entries.items) |*e| {
+        if (e.rootEdge() == null) continue;
+        if (prior_sec_opt) |was| if (was.findEntry(e.name)) |before| if (before.rootEdge() != null) continue;
+        if (if (m.findDepConst(e.name)) |dep| dep.source_only else true) continue;
+        var pkg = (try dep_manifest.installedManifestAt(allocator, try store.packagePath(a, stage, e.kind, e.name), e)) orelse continue;
+        defer pkg.deinit();
+        if (pkg.bin.count() > 0) std.debug.print("qpk: note: '{s}' is here without its command; its command is installed with {f}\n", .{
+            e.name, command_text.text(.user, &.{.{ .id = .install, .args = &.{e.name} }}),
+        });
+    };
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
     // carried over from an older store (attribution files live at the project root, never inside `.quickpack/`).

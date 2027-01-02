@@ -22,6 +22,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickmlx](quickmlx/README.md) | Runs the functions of the C interface of MLX on Quicksilver, with the same results as MLX. | Zig, C |
 | [quickdraft](quickdraft/README.md) | Guesses several tokens ahead and checks the guesses against the model. | Zig, C |
 | [quicktok](quicktok/README.md) | Turns text into tokens and back, and renders chat templates. | Zig |
+| [quickgrammar](quickgrammar/README.md) | Keeps the answer of a model inside a JSON Schema. | Zig |
 | [quickstream](quickstream/README.md) | Cleans up streamed text, and plans which weights to load next. | Zig |
 | [quickformats](quickformats/README.md) | Reads GGUF and Safetensors files and converts number formats on the CPU. | Zig |
 | [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
@@ -48,14 +49,18 @@ These small packages support the others:
 
 ## Install a package with qpk
 
-First [install `qpk`](quickpack/README.md#install).
+First [install `qpk`](quickpack/README.md#install) 0.7.5 or newer, and Zig 0.17.1.
 
-`qpk` downloads a package into your project and records the exact version, so you need no copy of this repository. Run this in the folder with your `quickpack.yaml`. It installs qsyaml and qsgate, which qsyaml needs:
+`qpk` downloads the signed release of a package into your project and records the exact version, so you need no copy of this repository. Run this in a new, empty folder for your program. It installs qsyaml, and qsgate, which qsyaml needs:
 
 ```sh
-qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
-qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
+qpk init
+qpk add --no-install --kind lib 'github:quicksilver-ai/quicksilver//packages/qsyaml@^0.1.0'
+qpk lock
+qpk install
 ```
+
+If you already have a `quickpack.yaml`, leave out `qpk init`. For more packages, run `qpk add` once for each, and then the last two commands. The [releases page](https://github.com/quicksilver-ai/quicksilver/releases) lists the versions.
 
 The packages are now in `.quickpack/libs/`. Keep `--kind lib`: it puts all of them in this folder, where they find each other.
 
@@ -65,15 +70,19 @@ The packages are now in `.quickpack/libs/`. Keep `--kind lib`: it puts all of th
 .qsyaml = .{ .path = ".quickpack/libs/qsyaml" },
 ```
 
-Without a version, `qpk` takes the commit that it was built from (`qpk --version` prints it). To choose another, add `@` and the full commit at the end, as in `…//packages/qsyaml@<commit>`. On another computer, run `qpk install --no-build`. `zig build` compiles the packages as part of your program, so `qpk` must not build them.
+If you use several packages, pass the same `.target` and `.optimize` to every `b.dependency`, as the example does. Otherwise Zig builds a shared package twice and stops with `file exists in modules`.
+
+`zig build` compiles the packages as part of your program. Some of them, such as quickdevice, also have a build of their own. `qpk install` asks before it runs one; in a script, run `qpk approve` first.
+
+To take a commit in place of a release, write the full commit after the `@`, as in `…//packages/qsyaml@<commit>`. Without an `@`, `qpk` takes the commit that it was built from (`qpk --version` prints it).
 
 | Package | With `qpk` today |
 | --- | --- |
-| fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
-| mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
+| fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickformats, quickplan, quickstream, quickterm, quicktok | Works, with the commands above. |
+| mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickgrammar, quickllm, quickmlx, quickquant, quickweights, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
-| qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
+| qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. To build it yourself, use [a copy of the repository](quickserve/README.md#build-from-source). |
 | quickgroup-nax-bf16-host, quickgroup-nax-int8-host | Refused, because they do not build outside this repository yet. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
@@ -200,6 +209,7 @@ flowchart LR
     quickserve --> qsgate
     quickserve --> quickterm
     quickserve --> quicktok
+    quickserve --> quickgrammar
     quickserve --> quickengine
     quickserve --> quickstream
     quickpack --> quickdevice
@@ -224,6 +234,7 @@ flowchart LR
     quickcache --> qslifecycle
     quickdraft --> quickdevice
     quickdraft --> qslifecycle
+    quickgrammar --> qsyaml
     quickstream --> fsopen
     quicktok --> fsopen
     quicktok --> qsyaml

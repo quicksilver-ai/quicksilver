@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Single-owner shell helpers for Quicksilver ready-built package scripts
-# (`scripts/package-qpk.sh`, `scripts/package-quickmetal.sh`, `scripts/package-qsrv.sh`).
+# (`scripts/package-qpk.sh`, `scripts/package-quickmetal.sh`, `scripts/package-qsrv.sh`, `scripts/package-library.sh`).
 #
 # Core binary header, Mach-O minos, and `.sha256` sidecar helpers use only POSIX shell +
 # `od` + `awk` + `shasum`/`sha256sum` (no `python3` or `file`) so minimal-PATH tests

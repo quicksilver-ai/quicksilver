@@ -293,7 +293,8 @@ fn reportSection(a: Allocator, sec: *const manifest.LockSection, entry: *const m
 }
 
 /// `approval.inputsDigest` of the build that the manifests ask for now, or null without a build
-/// command. `install` records it and `verify` compares it, both from the installed files.
+/// command. `install` records it and `verify` compares it, both from the installed files. In `user_scope`
+/// a package that the user named also has the build of its commands.
 fn buildInputs(
     a: Allocator,
     io: std.Io,
@@ -303,6 +304,7 @@ fn buildInputs(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
+    user_scope: bool,
 ) !?approval.Inputs {
     var pkg_m_opt = dep_manifest.installedManifest(a, pkg, e) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -366,6 +368,7 @@ fn buildInputs(
         .pkg = if (pkg_m_opt) |*pm| pm else null,
         .endpoint = triple.backend,
         .target_os = triple.os,
+        .links_commands = user_scope and e.rootEdge() != null,
     }) orelse return null;
     const dep = dep_opt orelse return approval.inputsDigest(command, @as(?*const adapter.AdapterOverlay, null));
     switch (dep.effectiveAdapter()) {
@@ -389,6 +392,7 @@ pub fn recordBuildInputs(
     sec: *const manifest.LockSection,
     m: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
+    user_scope: bool,
     receipt: *receipt_mod.Receipt,
 ) !void {
     var opened_st = try store.Store.openRoot(a, store_root);
@@ -400,7 +404,7 @@ pub fn recordBuildInputs(
         var opened_pkg = try opened_st.ok.openPackage(e.kind, e.name);
         defer opened_pkg.deinit(a);
         if (opened_pkg != .ok) return error.IoFailed;
-        const inputs = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple) orelse continue;
+        const inputs = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple, user_scope) orelse continue;
         re.build_inputs_sha256 = inputs.forEntry(re.machine != null).*;
     }
 }
@@ -609,8 +613,9 @@ pub fn checkEntryBuiltMatches(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
+    user_scope: bool,
 ) !?approval.Inputs {
-    const inputs =try buildInputs(a, io, st, sec, m_opt, e, pkg, triple);
+    const inputs = try buildInputs(a, io, st, sec, m_opt, e, pkg, triple, user_scope);
     const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), inputs != null, false);
     if (e.built != derived_built) {
         std.debug.print(
@@ -647,7 +652,8 @@ pub fn requireLibraries(
         if (opened_pkg != .ok) continue;
         const library = (try missingLibraryAlloc(a, &opened_pkg.ok, e, triple)) orelse continue;
         defer a.free(library);
-        _ = (try buildInputs(a, io, &opened.ok, sec, m, e, &opened_pkg.ok, triple)) orelse continue;
+        // A package with a library is never built only for its commands.
+        _ = (try buildInputs(a, io, &opened.ok, sec, m, e, &opened_pkg.ok, triple, false)) orelse continue;
         std.debug.print("qpk: '{s}' is installed without its library {s}: {s} allows no build, and there is no ready-built one for this machine\n", .{ e.name, library, manifest.LOCK_FILE });
         missing = true;
     }
@@ -815,6 +821,7 @@ pub fn preflight(
     expected: [64]u8,
     offline: bool,
     shared_store_home_opt: ?home_env_mod.HomeEnv,
+    user_scope: bool,
 ) !Replay {
     const a = lf.allocator;
     try preflightProject(lf, sec, m, triple, expected, fsopen.CWD);
@@ -871,7 +878,7 @@ pub fn preflight(
                 return error.IoFailed;
             },
         };
-        const inputs = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
+        const inputs = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple, user_scope);
         var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(a);
         if (digest_out == .match or digest_out == .not_built) {
@@ -1358,7 +1365,7 @@ test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
                 .sha256 = @constCast(""),
                 .built = true,
             };
-            const got = try checkEntryBuiltMatches(a, io_h, st, &sec, null, &ok_entry, pkg, triple);
+            const got = try checkEntryBuiltMatches(a, io_h, st, &sec, null, &ok_entry, pkg, triple, false);
             try std.testing.expect(got != null);
 
             // The receipt of a build with this command fits; one of another command does not.
@@ -1368,14 +1375,14 @@ test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
             try std.testing.expect(isBuiltFrom(&rec, &ok_entry, got));
             var entries = [_]manifest.LockEntry{ok_entry};
             sec.entries = .fromOwnedSlice(&entries);
-            try recordBuildInputs(a, io_h, sroot, &sec, null, triple, &rec);
+            try recordBuildInputs(a, io_h, sroot, &sec, null, triple, false, &rec);
             try std.testing.expect(isBuiltFrom(&rec, &ok_entry, got));
             rec.entries.items[0].build_inputs_sha256 = @splat('d');
             try std.testing.expect(!isBuiltFrom(&rec, &ok_entry, got));
 
             var stale_entry = ok_entry;
             stale_entry.built = false;
-            if (checkEntryBuiltMatches(a, io_h, st, &sec, null, &stale_entry, pkg, triple)) |_| {
+            if (checkEntryBuiltMatches(a, io_h, st, &sec, null, &stale_entry, pkg, triple, false)) |_| {
                 return error.TestUnexpectedResult;
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
