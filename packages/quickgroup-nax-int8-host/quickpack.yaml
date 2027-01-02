@@ -11,14 +11,19 @@ package:
 scripts:
   test: zig build quickgroup-nax-int8-host-test
 
-dependencies:
+libs:
+  quickgroup-catalog:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-catalog
+    version: "^0.1.0"
   quickgroup-fusion:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/fusion
+    subdir: packages/quickgroup-fusion
     version: "^0.1.0"
   quickgroup-nax-int8:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/nax_int8
+    subdir: packages/quickgroup-nax-int8
     version: "^0.1.0"

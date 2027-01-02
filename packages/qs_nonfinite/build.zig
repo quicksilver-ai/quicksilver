@@ -2,6 +2,8 @@
 
 const std = @import("std");
 
+pub const HEADER: []const u8 = @embedFile("qs_nonfinite.h");
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

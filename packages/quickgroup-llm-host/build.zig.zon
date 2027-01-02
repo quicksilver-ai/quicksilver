@@ -1,0 +1,13 @@
+.{
+    .name = .quickgroup_llm_host,
+    .version = "0.1.0",
+    .fingerprint = 0x5017e5dee99174e0,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .quickcache = .{ .path = "../quickcache" },
+        .quickgroup_catalog = .{ .path = "../quickgroup-catalog" },
+        .quickgroup_ops_host = .{ .path = "../quickgroup-ops-host" },
+        .quicksilver_core = .{ .path = "../quicksilver-core" },
+    },
+}

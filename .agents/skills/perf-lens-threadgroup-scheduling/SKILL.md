@@ -36,7 +36,7 @@ Before you ship a new kernel, refactor or optimization, build a **threadgroup sc
 
 1. **Record for every hot launch:**
    - `grid = (gx, gy, gz)`, so `TGs = gx * gy * gz`.
-   - `tg = (tx, ty, tz)`, so `NT = tx * ty * tz` and `SGs = NT / simd_width` (`Pipeline.threadExecutionWidth()` in `src/device.zig`).
+   - `tg = (tx, ty, tz)`, so `NT = tx * ty * tz` and `SGs = NT / simd_width` (`Pipeline.threadExecutionWidth()` in `packages/quicksilver-core/device.zig`).
    - `waves = ceil(TGs / N_cores)` and `wave_eff = TGs / (waves * N_cores)`.
    - The threadgroups per core that registers, threadgroup memory and threads allow (`perf-lens-occupancy`).
    - The barriers per K iteration, and the disjoint sibling dispatches in the same encoder.
@@ -56,7 +56,7 @@ Before you ship a new kernel, refactor or optimization, build a **threadgroup sc
    - Put the regime split in **one** dispatch and policy owner that drives the run-time launch, the load-time function-constant prewarm (`rt_jit == 0`, `AGENTS.md`) and the scratch sizing.
    - Example: a decode kernel uses a 1024-thread threadgroup only when `M == 1`, and a 512-thread one for `M >= 2`.
 3. **Co-schedule disjoint small-grid kernels in one concurrent encoder.**
-   - Put independent small dispatches between one producer barrier and one consumer barrier (`CommandBuffer.beginComputeConcurrent`, `Encoder.memoryBarrierBuffers()` in `src/encoder.zig`).
+   - Put independent small dispatches between one producer barrier and one consumer barrier (`CommandBuffer.beginComputeConcurrent`, `Encoder.memoryBarrierBuffers()` in `packages/quicksilver-core/encoder.zig`).
    - Check that their write sets are disjoint (no write-after-read or write-after-write hazard) before you drop a barrier (`perf-lens-drains`).
 4. **Fuse tiny one-threadgroup kernels, or remove barriers between simdgroups.**
    - Prefer a one-simdgroup register shuffle reduction to a threadgroup-memory reduction when each output row fits in 32 lanes.

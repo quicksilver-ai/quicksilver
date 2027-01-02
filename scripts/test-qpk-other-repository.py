@@ -4,13 +4,19 @@
 
 `qpk publish --check` looks at a package inside our repository, where its neighbours are always there. Here
 each library comes from a local release that a test key signs, with the files of the last commit and no
-ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`.
-Usage: test-qpk-other-repository.py [package ...]
-Needs Zig (also to build a qpk that knows the test key), git, and the network for the code that quicktok
-takes from another repository.
+ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`. The
+builds have no network.
+A package whose ranges also allow older public versions of our libraries is built a second time, with the
+lowest ones: if it needs something newer, its range must say so.
+Usage: test-qpk-other-repository.py [--all | package ...]
+Without a name it tests the packages that are published. --all, or a name, also tests one with `publish: false`:
+it must pass here before it gets its first release.
+Needs Zig (also to build a qpk that knows the test key), git, and the network for our public versions and for
+the code that quicktok takes from another repository.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import importlib.util
 import os
 from pathlib import Path
@@ -26,19 +32,17 @@ ROOT = Path(__file__).resolve().parent.parent
 SLUG = "quicksilver-ai/quicksilver"
 # The commands have install tests of their own: test-qpk-installer.sh and test-qsrv-install.py.
 COMMANDS = {"quickpack", "quickserve"}
-# The module of a package, if it does not have the name of the package.
+# The module of a package, if it is not the name of the package with `_` for `-`.
 MODULES = {
     "quicksilver-core": "quicksilver",
     "qs_nonfinite": "qs_nonfinite_lint",
     "quickgroup-common": "quickgroup_common_header",
 }
+# Packages that hold only kernel files. They hand out their folder `kernels`, and no module.
+KERNEL_FILES = {"quickgroup-gather"}
 # Packages that do not build there yet, with a part of the message of `zig build`. Such a package must fail
 # with this message: remove the row when it is repaired.
-BROKEN = {
-    "quicksilver-core": "no module named 'quickdevice'",
-    "quicktok": 'unable to find module "quicktok"',
-    "quickgroup-common": 'failed to open ".quickpack/qs_nonfinite"',
-}
+BROKEN: dict[str, str] = {}
 SECTIONS = {"lib": "libs", "kernel": "kernels"}
 
 MAIN = """const std = @import("std");
@@ -67,6 +71,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 }
 """
+FILES_MAIN = """const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    var dir = try std.Io.Dir.cwd().openDir(init.io, "zig-out/kernels", .{ .iterate = true });
+    defer dir.close(init.io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(init.io)) |_| count += 1;
+    if (count == 0) return error.NoKernels;
+    std.debug.print("{d} kernel files\\n", .{count});
+}
+"""
+FILES_LINE = 'b.installDirectory(.{ .source_dir = dep.namedLazyPath("kernels"), .install_dir = .prefix, .install_subdir = "kernels" });'
 
 
 def load_helpers():
@@ -75,6 +92,32 @@ def load_helpers():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+Version = tuple[int, int, int]
+
+
+def parse_version(text: str) -> Version:
+    major, minor, patch = text.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def fits(version: Version, lowest: Version) -> bool:
+    """Whether the range ^lowest allows the version."""
+    fixed = next((i for i, part in enumerate(lowest) if part), 2) + 1
+    return version >= lowest and version[:fixed] == lowest[:fixed]
+
+
+def read_ranges(text: str) -> dict[str, Version]:
+    """What a quickpack.yaml takes from our repository, with the lowest version of each range."""
+    found = {}
+    for name, body in re.findall(r"^  ([\w-]+):\n((?:    .*\n)+)", text, re.M):
+        if f"repo: {SLUG}\n" not in body:
+            continue
+        version = re.search(r'^    version: *"?\^(\d+\.\d+\.\d+)"? *$', body, re.M)
+        assert version, f"{name}: this test reads only ranges such as ^0.1.0"
+        found[name] = parse_version(version[1])
+    return found
 
 
 class Package:
@@ -86,43 +129,185 @@ class Package:
         self.kind = fields.get("kind", "lib")
         self.tag = f"{fields.get('tag_prefix', self.name)}-v{self.version}"
         self.published = fields.get("publish") != "false"
-        self.standalone = fields.get("standalone") != "false"
+        self.label = f"{self.name} {self.version}"
+        self.text, self.prefix = text, fields.get("tag_prefix", self.name)
+        # Of an older public version. Null: the last commit.
+        self.commit: "str | None" = None
+        # The name on GitHub and the folder of a repository other than ours.
+        self.repository: "tuple[str, str] | None" = None
+        # How a project asks for it. qpk gives a package with `standalone: false` only as source.
+        self.entry = f"    repo: {SLUG}\n    subdir: {folder}\n    version: \"^{self.version}\"\n"
+        if fields.get("standalone") == "false":
+            self.entry += "    source_only: true\n"
 
 
-def read_packages(h) -> list[Package]:
-    names = h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages", "src"], cwd=ROOT).stdout.splitlines()
+def zon(name: str, dependencies: str) -> str:
+    fingerprint = zlib.crc32(name.encode()) << 32 | 1
+    return (
+        f'.{{\n    .name = .{name},\n    .version = "0.1.0",\n    .fingerprint = 0x{fingerprint:x},\n    .minimum_zig_version = "0.17.1",\n'
+        f'    .paths = .{{""}},\n    .dependencies = .{{ {dependencies} }},\n}}\n'
+    )
+
+
+TOP_BUILD = """const std = @import("std");
+
+/// The dependencies lie beside this package in a project, and below it when it is built itself.
+fn beside(b: *std.Build) bool {
+    const file = b.root.join(b.allocator, "../qsyaml/build.zig") catch return false;
+    _ = file.root_dir.handle.statFile(b.graph.io, file.sub_path, .{}) catch return false;
+    return true;
+}
+
+pub fn build(b: *std.Build) void {
+    const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
+    const qsyaml = b.dependency(if (beside(b)) "qsyaml" else "own_qsyaml", args).module("qsyaml");
+    const mod = b.addModule("top", .{ .root_source_file = b.path("root.zig"), .target = args.target, .optimize = args.optimize });
+    mod.addImport("qsyaml", qsyaml);
+    b.getInstallStep().dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+}
+"""
+
+
+def packages_at_the_top(h, work: Path, qsyaml: Package) -> list[Package]:
+    """A package at the top of a third repository that uses one of ours: once as source, once with a build by qpk."""
+    folder = work / "top"
+    folder.mkdir()
+    manifest = f"package:\n  name: top\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\nlibs:\n  qsyaml:\n    source: github\n{qsyaml.entry}"
+    (folder / "quickpack.yaml").write_text(manifest)
+    (folder / "build.zig.zon").write_text(zon("top", '.qsyaml = .{ .path = "../qsyaml" }, .own_qsyaml = .{ .path = ".quickpack/libs/qsyaml" }'))
+    (folder / "build.zig").write_text(TOP_BUILD)
+    (folder / "root.zig").write_text('pub const yaml = @import("qsyaml");\n\ntest {\n    _ = yaml;\n}\n')
+    shutil.copy(ROOT / "LICENSE", folder / "LICENSE")
+    ident = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
+    h.run_cmd(["git", "init", "-q", "-b", "main"], cwd=folder)
+    h.run_cmd(["git", "add", "-A"], cwd=folder)
+    h.run_cmd(["git", *ident, "commit", "-qm", "one"], cwd=folder)
+    commit = h.run_cmd(["git", "rev-parse", "HEAD"], cwd=folder).stdout.strip()
     found = []
-    for name in names:
-        if name.endswith("/quickpack.yaml"):
-            package = Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, name.rsplit("/", 1)[0])
-            if package.published and package.name not in COMMANDS:
-                found.append(package)
+    for how, line in (("as source", "source_only: true"), ("built by qpk", 'build: "zig build && rm -rf zig-out .zig-cache"')):
+        p = Package(manifest, "")
+        p.label, p.repository = f"a package at the top of its repository, {how}", ("acme/top", str(folder))
+        p.entry = f"    repo: acme/top\n    rev: {commit}\n    {line}\n"
+        found.append(p)
     return found
 
 
-def make_releases(h, work: Path, packages: list[Package]) -> tuple[Path, list[dict]]:
-    """A copy of this repository with a signed tag for each package, and the folders of the releases."""
-    key, bare = str(work / "key"), work / "quicksilver.git"
-    h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(ROOT), str(bare)])
-    commit = h.run_cmd(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
+def read_packages(h) -> list[Package]:
+    """The libraries that have a build of their own."""
+    names = set(h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages"], cwd=ROOT).stdout.splitlines())
+    found = []
+    for name in sorted(names):
+        folder = name.removesuffix("/quickpack.yaml")
+        if folder != name and f"{folder}/build.zig.zon" in names:
+            package = Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, folder)
+            if package.name not in COMMANDS:
+                found.append(package)
+        elif folder != name and Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, folder).published:
+            print(f"NOTE: {folder} is published and has no build of its own, so it is not tested")
+    return found
+
+
+def without_network() -> list[str]:
+    """What to write before a command so that it cannot reach a network."""
+    if platform.system() == "Darwin":
+        return ["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
+    command = ["unshare", "--map-root-user", "--net"]
+    if subprocess.run([*command, "true"], capture_output=True, check=False).returncode == 0:
+        return command
+    # Without this, a change of the CI machines could switch the check off and nobody would see it.
+    assert not os.environ.get("CI"), "this machine cannot take the network away from a build (unshare --map-root-user --net)"
+    print("NOTE: this machine cannot take the network away from a build, so that is not tested")
+    return []
+
+
+class Public:
+    """The public versions of our libraries."""
+
+    def __init__(self, h, source: Path):
+        self.h, self.source, self.url = h, source, f"https://github.com/{SLUG}.git"
+        self.tags = {line.split("refs/tags/")[1] for line in h.run_cmd(["git", "ls-remote", "--tags", "--refs", self.url]).stdout.splitlines()}
+
+    def versions(self, p: Package) -> list[Version]:
+        pattern = re.compile(re.escape(p.prefix) + r"-v(\d+\.\d+\.\d+)")
+        return [parse_version(m[1]) for m in map(pattern.fullmatch, self.tags) if m]
+
+    def package(self, p: Package, version: Version) -> Package:
+        """`p` as it was in this version."""
+        tag = f"{p.prefix}-v{'.'.join(map(str, version))}"
+        ref = f"refs/public/{tag}"
+        if self.h.run_cmd(["git", "for-each-ref", ref], cwd=self.source).stdout == "":
+            self.h.run_cmd(["git", "fetch", "-q", "--depth", "1", "--no-tags", self.url, f"refs/tags/{tag}:{ref}"], cwd=self.source)
+        commit = self.h.run_cmd(["git", "rev-parse", f"{ref}^{{commit}}"], cwd=self.source).stdout.strip()
+        old = Package(self.h.run_cmd(["git", "show", f"{commit}:{p.folder}/quickpack.yaml"], cwd=self.source).stdout, p.folder)
+        old.commit = commit
+        return old
+
+    def lowest(self, p: Package, packages: dict[str, Package]) -> list[Package]:
+        """Everything that `p` needs, each in the lowest version that all the others allow. One that is not
+        public yet comes from the last commit."""
+        ranges: dict[str, set[Version]] = {}
+        while True:
+            seen: dict[str, set[Version]] = {}
+            chosen: dict[str, Package] = {}
+            todo = [p]
+            while todo:
+                for name, lowest in read_ranges(todo.pop().text).items():
+                    seen.setdefault(name, set()).add(lowest)
+                    if name in chosen or name == p.name:
+                        continue
+                    local, known = packages[name], ranges.get(name, set()) | seen[name]
+                    own = parse_version(local.version)
+                    fitting = [v for v in {*self.versions(local), own} if all(fits(v, r) for r in known)]
+                    assert fitting, f"{p.name} needs {name}, but no version fits all of {sorted(known)}"
+                    chosen[name] = local if min(fitting) == own else self.package(local, min(fitting))
+                    todo.append(chosen[name])
+            if all(fits(parse_version(c.version), r) for name, c in chosen.items() for r in seen[name]):
+                return list(chosen.values())
+            # A range that was read later needs a newer version, so choose again and know it from the start.
+            for name, found in seen.items():
+                ranges.setdefault(name, set()).update(found)
+
+
+def with_lowest_versions(h, work: Path, source: Path, packages: list[Package], tested: list[Package]) -> list[tuple[Package, Path, list[dict]]]:
+    """The packages of `tested` that have another build with the lowest versions, each with its releases."""
+    public, by_name, found = Public(h, source), {p.name: p for p in packages}, []
+    for p in tested:
+        lowest = public.lowest(p, by_name)
+        older = [f"{q.name} {q.version}" for q in lowest if q is not by_name[q.name]]
+        if not older:
+            continue
+        again = copy.copy(p)
+        again.label += f" with {', '.join(sorted(older))}"
+        found.append((again, *make_releases(h, work / "lowest" / p.name, source, [p, *lowest])))
+    return found
+
+
+def make_releases(h, work: Path, source: Path, packages: list[Package]) -> tuple[Path, list[dict]]:
+    """A copy of the repository `source` with a signed tag for each package, and the folders of the releases."""
+    key, bare = str(source.parent / "key"), work / "quicksilver.git"
+    h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(source), str(bare)])
     for name, value in (("user.name", "fixture"), ("user.email", "fixture@example.invalid"), ("gpg.format", "ssh"), ("user.signingkey", key)):
         h.run_cmd(["git", "config", name, value], cwd=bare)
     releases = []
     for p in packages:
+        if p.commit:
+            ref = f"refs/public/{p.tag}"
+            h.run_cmd(["git", "fetch", "-q", "--depth", "1", "--no-tags", f"file://{source}", f"{ref}:{ref}"], cwd=bare)
+        commit = p.commit or h.run_cmd(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
         h.run_cmd(["git", "tag", "-s", "-m", p.tag, p.tag, commit], cwd=bare)
         # As `qpk publish` packs it: the folder of the package, with the license of the repository.
         stage, folder = work / "stage" / p.name, work / "releases" / p.tag
         stage.mkdir(parents=True)
         folder.mkdir(parents=True)
-        h.run_cmd(["git", "archive", "-o", f"{stage}.tar", f"HEAD:{p.folder}"], cwd=ROOT)
+        h.run_cmd(["git", "archive", "-o", f"{stage}.tar", f"{commit}:{p.folder}"], cwd=source)
         h.run_cmd(["tar", "-xf", f"{stage}.tar", "-C", str(stage)])
         shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
-        source = f"{p.name}-{p.version}-source.tar.gz"
-        h.pack_deterministic_tar_gz(str(stage), str(folder / source))
+        archive = f"{p.name}-{p.version}-source.tar.gz"
+        h.pack_deterministic_tar_gz(str(stage), str(folder / archive))
         h.sign_release_dir(str(folder), key, {
             "schema": 1, "package": p.name, "version": p.version, "tag": p.tag, "commit": commit,
-            "source_archive": source, "source_layout": "package_root",
-            "assets": [{"name": source, "sha256": h.sha256_file(str(folder / source)), "kind": "source"}],
+            "source_archive": archive, "source_layout": "package_root",
+            "assets": [{"name": archive, "sha256": h.sha256_file(str(folder / archive)), "kind": "source"}],
         })
         releases.append({"tag": p.tag, "commit": commit, "dir": str(folder)})
     return bare, releases
@@ -133,22 +318,21 @@ def write_project(app: Path, p: Package) -> None:
     section = SECTIONS[p.kind]
     shutil.copy(ROOT / "LICENSE", app / "LICENSE")
     (app / "quickpack.yaml").write_text(
-        f"package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n{section}:\n  {p.name}:\n    source: github\n    repo: {SLUG}\n"
-        f"    subdir: {p.folder}\n    version: \"^{p.version}\"\n"
-        # qpk gives a package with `standalone: false` only as source.
-        + ("" if p.standalone else "    source_only: true\n")
+        f"package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n{section}:\n  {p.name}:\n    source: github\n{p.entry}"
     )
-    fingerprint = zlib.crc32(b"app") << 32 | 1
-    (app / "build.zig.zon").write_text(
-        f'.{{\n    .name = .app,\n    .version = "0.1.0",\n    .fingerprint = 0x{fingerprint:x},\n    .minimum_zig_version = "0.17.1",\n'
-        f'    .paths = .{{""}},\n    .dependencies = .{{ .package = .{{ .path = ".quickpack/{section}/{p.name}" }} }},\n}}\n'
-    )
-    (app / "build.zig").write_text(BUILD.replace("MODULE", MODULES.get(p.name, p.name)))
-    (app / "main.zig").write_text(MAIN)
+    (app / "build.zig.zon").write_text(zon("app", f'.package = .{{ .path = ".quickpack/{section}/{p.name}" }}'))
+    build, program = BUILD.replace("MODULE", MODULES.get(p.name, p.name.replace("-", "_"))), MAIN
+    if p.name in KERNEL_FILES:
+        build = re.sub(r'exe\.root_module\.addImport\("package".*', FILES_LINE, build)
+        build = build.replace('b.dependency("package", .{ .target = target, .optimize = optimize })', 'b.dependency("package", .{})')
+        program = FILES_MAIN
+    (app / "build.zig").write_text(build)
+    (app / "main.zig").write_text(program)
 
 
-def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
-    app, home = work / "users" / p.name / "app", work / "users" / p.name / "home"
+def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
+    user = work / "users" / p.label.replace(" ", "-")
+    app, home = user / "app", user / "home"
     home.mkdir(parents=True)
     write_project(app, p)
     drop = ("QUICKSILVER_ENDPOINT", "QPK_ENDPOINT", "GH_TOKEN", "GITHUB_TOKEN")
@@ -158,10 +342,14 @@ def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool
         HOME=str(home), QUICKPACK_HOME=str(home), QPK_GITHUB_API_URL=f"http://127.0.0.1:{port}",
         GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{bare}.insteadOf", GIT_CONFIG_VALUE_0=f"https://github.com/{SLUG}.git",
     )
+    if p.repository:
+        slug, folder = p.repository
+        env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1=f"url.file://{folder}.insteadOf", GIT_CONFIG_VALUE_1=f"https://github.com/{slug}.git")
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
-    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
+    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install", "--offline"), ("install", "--frozen"))]
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
-        r = subprocess.run(cmd, cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        builds = cmd[0] == "zig" or "--offline" in cmd
+        r = subprocess.run([*(offline if builds else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
         if r.returncode == 0:
             continue
         text = (r.stdout + r.stderr).strip()
@@ -169,10 +357,11 @@ def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool
         if known and cmd[0] == "zig" and known in text:
             return True, f"KNOWN: {p.name} does not build in another repository yet: {known}"
         lines = "\n".join("    " + line for line in text.splitlines()[-30:])
-        return False, f"FAIL: {p.name}: {Path(cmd[0]).name} {' '.join(cmd[1:])}: exit {r.returncode}\n{lines}"
+        return False, f"FAIL: {p.label}: {Path(cmd[0]).name} {' '.join(cmd[1:])}: exit {r.returncode}\n{lines}"
     if p.name in BROKEN:
         return False, f"FAIL: {p.name} builds now. Remove its row in BROKEN"
-    return True, f"PASS: {p.name} {p.version}: {r.stderr.strip()}"
+    notes = ("" if p.published else " (publish: false)") + ("" if offline else " (the network was not taken away)")
+    return True, f"PASS: {p.label}: {r.stderr.strip()}{notes}"
 
 
 def main() -> int:
@@ -181,24 +370,39 @@ def main() -> int:
     os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     packages, wanted = read_packages(h), sys.argv[1:]
-    unknown = (set(wanted) | set(BROKEN) | set(MODULES)) - {p.name for p in packages}
-    assert not unknown, f"no published library has the name: {', '.join(sorted(unknown))}"
+    if wanted == ["--all"]:
+        wanted = [p.name for p in packages]
+    unknown = (set(wanted) | set(BROKEN) | set(MODULES) | KERNEL_FILES) - {p.name for p in packages}
+    assert not unknown, f"no library with a build of its own has the name: {', '.join(sorted(unknown))}"
+    print(f"test-qpk-other-repository: commit {h.run_cmd(['git', 'rev-parse', 'HEAD'], cwd=ROOT).stdout.strip()}", flush=True)
     work = Path(tempfile.mkdtemp(prefix="qpk-other-repository.")).resolve()
-    srv = None
+    servers = []
     try:
         h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(work / "key")])
         h.run_cmd(["zig", "build", "qpk", "-Dprecompile-metal=false", f"-Dtest-release-key={h.public_key(str(work / 'key'))}",
                    "--prefix", str(work / "tk")], cwd=ROOT)
-        bare, releases = make_releases(h, work, packages)
-        srv = h.start_local_release_server(str(work / "releases"), {SLUG: releases}, {SLUG: str(bare)})
+        source = work / "source.git"
+        h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(ROOT), str(source)])
+
+        def serve(folder: Path, bare: Path, releases: list[dict]) -> int:
+            servers.append(h.start_local_release_server(str(folder / "releases"), {SLUG: releases}, {SLUG: str(bare)}))
+            return servers[-1].server_port
+
+        bare, releases = make_releases(h, work, source, packages)
+        port = serve(work, bare, releases)
         # Metal kernels need a Mac.
-        tested = [p for p in packages if (not wanted or p.name in wanted) and (p.kind != "kernel" or platform.system() == "Darwin")]
+        tested = [p for p in packages if (p.name in wanted if wanted else p.published) and (p.kind != "kernel" or platform.system() == "Darwin")]
         assert tested, "no package to test"
+        runs = [(p, bare, port) for p in tested]
+        for p, its_bare, its_releases in with_lowest_versions(h, work, source, packages, tested):
+            runs.append((p, its_bare, serve(work / "lowest" / p.name, its_bare, its_releases)))
+        runs += [(p, bare, port) for p in packages_at_the_top(h, work, next(p for p in packages if p.name == "qsyaml"))]
         # At most three at a time, because each one starts a build.
+        offline = without_network()
         with ThreadPoolExecutor(3) as pool:
-            results = list(pool.map(lambda p: check(str(work / "tk/bin/qpk"), bare, srv.server_port, work, p), tested))
+            results = list(pool.map(lambda run: check(str(work / "tk/bin/qpk"), offline, run[1], run[2], work, run[0]), runs))
     finally:
-        if srv is not None:
+        for srv in servers:
             srv.shutdown()
             srv.server_close()
         subprocess.run(["chmod", "-R", "u+rwx", str(work)], check=False, stderr=subprocess.DEVNULL)
@@ -206,7 +410,7 @@ def main() -> int:
     for _, line in sorted(results, key=lambda result: not result[0]):
         print(line)
     failed = sum(not ok for ok, _ in results)
-    print(f"test-qpk-other-repository: {len(results)} packages, {failed} failed")
+    print(f"test-qpk-other-repository: {len(results)} builds, {failed} failed")
     return 1 if failed else 0
 
 

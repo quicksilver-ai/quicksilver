@@ -703,7 +703,7 @@ pub fn mintMlxCompatTicket() DispatchTicket {
     };
 }
 
-/// Exempt dispatch ticket for `src/replay.zig` (confined to `op_contract_internal` and `zigcheck`
+/// Exempt dispatch ticket for `packages/quicksilver-core/replay.zig` (confined to `op_contract_internal` and `zigcheck`
 /// row `OA-V1-TR`; never exposed on public `op_contract`).
 pub fn mintReplayTicket() DispatchTicket {
     return .{

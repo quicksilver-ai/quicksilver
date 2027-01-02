@@ -92,6 +92,8 @@ A slot holds the state of one running request. `alloc_slot` returns a 64-bit han
 
 [include/quickengine.h](include/quickengine.h) has the same types for C. This page shows only the Zig way.
 
+An engine with its own runtime takes the module `quickengine_abi` ([src/abi.zig](src/abi.zig)) in place of `quickengine`. It has the types of the interface, the option list and the sampler, but not the runtime. Do not use both in one program: they share their files, and Zig refuses that.
+
 ## How it works
 
 ```mermaid

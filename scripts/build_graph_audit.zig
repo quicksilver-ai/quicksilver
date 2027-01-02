@@ -369,6 +369,17 @@ fn pathIsInside(child: []const u8, parent: []const u8) bool {
     return child.len > parent.len and std.mem.startsWith(u8, child, parent) and child[parent.len] == '/';
 }
 
+fn pathIsInsideAny(child: []const u8, parents: []const []const u8) bool {
+    for (parents) |parent| {
+        if (pathIsInside(child, parent)) return true;
+    }
+    return false;
+}
+
+/// Folders of public C headers in the Quicksilver repository. `quicksilver_backend.h` lies in the folder
+/// of the core package.
+const PUBLIC_INCLUDE_DIRS = [_][]const u8{ "include", "packages/quicksilver-core/include" };
+
 fn dirIsQuicksilverPackage(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8) bool {
     const zon_path = std.fs.path.join(arena, &.{ dir_path, "build.zig.zon" }) catch return false;
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, zon_path, arena, .limited(64 * 1024)) catch return false;
@@ -399,7 +410,7 @@ fn dirHasQuicksilverZon(io: std.Io, arena: std.mem.Allocator, start_path: []cons
 /// Returns true if any ancestor directory strictly below `owner_root_real` (stopping BEFORE
 /// `owner_root_real` itself) contains a `build.zig.zon` declaring `.name = .quicksilver`.
 /// Walks through intermediate subpackage `.zon`s so vendored `deps/quicksilver/packages/qsenv/...`
-/// is caught just like `deps/quicksilver/src/root.zig`, while an in-tree consumer whose own
+/// is caught just like `deps/quicksilver/packages/quicksilver-core/root.zig`, while an in-tree consumer whose own
 /// `owner_root_real` lives under Quicksilver's repo root is never misclassified.
 fn hasNestedQuicksilverZonInsideRoot(
     io: std.Io,
@@ -705,7 +716,7 @@ fn collectTestReachManifest(
 }
 
 /// Audits the core Quicksilver build graph:
-/// - Every canonical core root (`src/root.zig`, `quickformats`,
+/// - Every canonical core root (`packages/quicksilver-core/root.zig`, `quickformats`,
 ///   `quickgroup_llm`, `qs_metal.m`, `qs_metal.h`) is compiled exclusively by `quicksilverModules`.
 /// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsgate`, `qsyaml`, `cabi_error`,
 ///   `devmatch`, `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively
@@ -826,15 +837,15 @@ pub fn addCoreGraphAudit(
         }
     }
 
-    // Positive canary: verify traversal found canonical `src/root.zig` (and `src/c/qs_metal.m` on macOS).
-    const expected_root_zig = col.canonicalizeCachePath(auth.core_builder.root, "src/root.zig");
+    // Positive canary: verify traversal found canonical `packages/quicksilver-core/root.zig` (and `packages/quicksilver-core/c/qs_metal.m` on macOS).
+    const expected_root_zig = col.canonicalizeCachePath(auth.core_builder.root, "packages/quicksilver-core/root.zig");
     if (col.modules.items.len == 0 or expected_root_zig == null or !all_core_zig_roots.contains(expected_root_zig.?)) {
-        col.failf("INCOMPLETE: MG-1 canary failed — canonical src/root.zig not observed in core build graph", .{});
+        col.failf("INCOMPLETE: MG-1 canary failed — canonical packages/quicksilver-core/root.zig not observed in core build graph", .{});
     }
     if (b.graph.host.result.os.tag == .macos) {
-        const expected_metal_m = col.canonicalizeCachePath(auth.core_builder.root, "src/c/qs_metal.m");
+        const expected_metal_m = col.canonicalizeCachePath(auth.core_builder.root, "packages/quicksilver-core/c/qs_metal.m");
         if (expected_metal_m == null or !root_owned_c.contains(expected_metal_m.?)) {
-            col.failf("INCOMPLETE: MG-1 canary failed — canonical src/c/qs_metal.m not observed on macOS", .{});
+            col.failf("INCOMPLETE: MG-1 canary failed — canonical packages/quicksilver-core/c/qs_metal.m not observed on macOS", .{});
         }
     }
 
@@ -854,8 +865,8 @@ pub fn addCoreGraphAudit(
 
     var non_core_zig_roots: std.StringHashMapUnmanaged(void) = .empty;
 
-    // `src/build.zig` is the one place that makes a core, also when a user takes the core as a package of its own.
-    const core_pkg_real = col.canonicalizeCachePath(auth.core_builder.root, "src") orelse {
+    // `packages/quicksilver-core/build.zig` is the one place that makes a core, also when a user takes the core as a package of its own.
+    const core_pkg_real = col.canonicalizeCachePath(auth.core_builder.root, "packages/quicksilver-core") orelse {
         col.failf("INCOMPLETE: cannot resolve the folder of the core package", .{});
         return formatErrorsAndFailStep(b, "MG-1 core graph audit failed:", col.errors.items);
     };
@@ -999,8 +1010,8 @@ fn flagsIncludePoisonHeader(col: *Collector, flags: []const []const u8, poison_r
 ///   consumer's own `b.root` or a declared non-Quicksilver `build.zig.zon` dependency (including
 ///   validated `override_dep_roots` that replace an already-declared non-Quicksilver dep and do
 ///   not point at Quicksilver).
-/// - `include_dirs` follow the same containment rule, except `<qs_root>/include` (public C `.h`
-///   headers only).
+/// - `include_dirs` follow the same containment rule, except the folders in `PUBLIC_INCLUDE_DIRS`
+///   (public C `.h` headers only).
 /// - When `qs_dep != null`, invokes `qs_dep.artifact("zigcheck") --resolved-graph <tsv>` to
 ///   verify no consumer module root transitively `@import`s any file in any core/leaf closure.
 /// - Fails closed (`INCOMPLETE`) on any unresolvable path, untraceable generated producer, or
@@ -1024,7 +1035,7 @@ pub fn addConsumerGraphAudit(
     };
 
     var qs_root_real: ?[]const u8 = null;
-    var qs_include_real: ?[]const u8 = null;
+    var qs_include_reals: std.ArrayListUnmanaged([]const u8) = .empty;
     var auth_qs_builders: std.AutoHashMapUnmanaged(*std.Build, void) = .empty;
     var all_core_zig_roots: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -1034,7 +1045,10 @@ pub fn addConsumerGraphAudit(
             break :blk null;
         };
         if (qs_root_real != null) {
-            qs_include_real = col.canonicalizeCachePath(qd.builder.root, "include");
+            for (PUBLIC_INCLUDE_DIRS) |rel| {
+                const real = col.canonicalizeCachePath(qd.builder.root, rel) orelse continue;
+                qs_include_reals.append(b.allocator, real) catch @panic("OOM");
+            }
         }
         auth_qs_builders.put(b.allocator, qd.builder, {}) catch @panic("OOM");
         // Collect every builder owned by quicksilver and its transitive leaf packages from all exported modules.
@@ -1102,14 +1116,14 @@ pub fn addConsumerGraphAudit(
         }
     }
 
-    // Positive canary: verify non-empty module traversal and (when `qs_dep != null`) canonical `src/root.zig`.
+    // Positive canary: verify non-empty module traversal and (when `qs_dep != null`) canonical `packages/quicksilver-core/root.zig`.
     if (col.modules.items.len == 0) {
         col.failf("INCOMPLETE: MG-1 consumer canary failed — zero modules observed in build graph", .{});
     }
     if (qs_dep) |qd| {
-        const expected_qs_root_zig = col.canonicalizeCachePath(qd.builder.root, "src/root.zig");
+        const expected_qs_root_zig = col.canonicalizeCachePath(qd.builder.root, "packages/quicksilver-core/root.zig");
         if (expected_qs_root_zig == null or !all_core_zig_roots.contains(expected_qs_root_zig.?)) {
-            col.failf("INCOMPLETE: MG-1 consumer canary failed — canonical quicksilver src/root.zig not observed", .{});
+            col.failf("INCOMPLETE: MG-1 consumer canary failed — canonical quicksilver packages/quicksilver-core/root.zig not observed", .{});
         }
     }
 
@@ -1146,7 +1160,7 @@ pub fn addConsumerGraphAudit(
                     o,
                     mod_owner_real,
                     qs_root_real,
-                    null,
+                    &.{},
                     &auth_qs_builders,
                     allowed_override_roots.items,
                     "module root_source_file",
@@ -1169,7 +1183,7 @@ pub fn addConsumerGraphAudit(
                             o,
                             mod_owner_real,
                             qs_root_real,
-                            null,
+                            &.{},
                             &auth_qs_builders,
                             allowed_override_roots.items,
                             "C/ObjC source",
@@ -1188,7 +1202,7 @@ pub fn addConsumerGraphAudit(
                                 o,
                                 mod_owner_real,
                                 qs_root_real,
-                                null,
+                                &.{},
                                 &auth_qs_builders,
                                 allowed_override_roots.items,
                                 "C/ObjC source",
@@ -1221,7 +1235,7 @@ pub fn addConsumerGraphAudit(
                         o,
                         mod_owner_real,
                         qs_root_real,
-                        qs_include_real,
+                        qs_include_reals.items,
                         &auth_qs_builders,
                         allowed_override_roots.items,
                         "include_dir",
@@ -1247,7 +1261,7 @@ pub fn addConsumerGraphAudit(
                     o,
                     tc_owner_real,
                     qs_root_real,
-                    qs_include_real,
+                    qs_include_reals.items,
                     &auth_qs_builders,
                     allowed_override_roots.items,
                     "TranslateC source",
@@ -1272,7 +1286,7 @@ pub fn addConsumerGraphAudit(
                         o,
                         tc_owner_real,
                         qs_root_real,
-                        qs_include_real,
+                        qs_include_reals.items,
                         &auth_qs_builders,
                         allowed_override_roots.items,
                         "TranslateC include_dir",
@@ -1302,7 +1316,7 @@ fn checkConsumerOrigin(
     origin: TracedOrigin,
     owner_root_real: []const u8,
     qs_root_real: ?[]const u8,
-    qs_include_real: ?[]const u8,
+    qs_include_reals: []const []const u8,
     auth_qs_builders: *const std.AutoHashMapUnmanaged(*std.Build, void),
     allowed_override_roots: []const []const u8,
     what: []const u8,
@@ -1310,18 +1324,14 @@ fn checkConsumerOrigin(
     // 1. Explicit non-Quicksilver zon dependency (`turbonax.path(...)`, `mlx_serve_kit.path(...)`).
     if (origin.via_dep_builder) |dep_b| {
         if (auth_qs_builders.contains(dep_b)) {
-            if (qs_include_real) |qi| {
-                if (pathIsInside(origin.path, qi)) return;
-            }
+            if (pathIsInsideAny(origin.path, qs_include_reals)) return;
             col.failf("MG-1: consumer {s} '{s}' reaches directly into Quicksilver dependency (use dep.module(\"quicksilver\") instead)", .{ what, origin.path });
             return;
         }
         // Check dep_b isn't itself a Quicksilver checkout.
         if (qs_root_real) |qr| {
             if (pathIsInside(origin.path, qr)) {
-                if (qs_include_real) |qi| {
-                    if (pathIsInside(origin.path, qi)) return;
-                }
+                if (pathIsInsideAny(origin.path, qs_include_reals)) return;
                 col.failf("MG-1: consumer {s} '{s}' resolves inside Quicksilver root", .{ what, origin.path });
                 return;
             }
@@ -1334,22 +1344,20 @@ fn checkConsumerOrigin(
     }
 
     // 2. Inside Quicksilver root? When `origin.path` lies inside `qs_root_real`, allow it ONLY if:
-    //    (a) `qs_include_real` is non-null (include_dir / TranslateC calls only) and `origin.path`
-    //        is under Quicksilver's public `include/`, OR
+    //    (a) `origin.path` is under one of `qs_include_reals`, the folders in `PUBLIC_INCLUDE_DIRS`
+    //        (empty except for include_dir / TranslateC calls), OR
     //    (b) `owner_root_real` is strictly inside `qs_root_real` (an in-tree consumer such as
     //        `tests/consumer/`) AND `origin.path` stays inside `owner_root_real` (still checked
     //        below for nested Quicksilver packages and by `zigcheck --resolved-graph` for alias roots).
     //    This refuses a vendored/submodule Quicksilver copy inside `owner_root_real` (e.g.
-    //    `deps/quicksilver/src/root.zig`) even when `origin.path` is inside both roots.
+    //    `deps/quicksilver/packages/quicksilver-core/root.zig`) even when `origin.path` is inside both roots.
     const owner_strictly_inside_qs = if (qs_root_real) |qr|
         (!std.mem.eql(u8, owner_root_real, qr) and pathIsInside(owner_root_real, qr))
     else
         false;
     if (qs_root_real) |qr| {
         if (pathIsInside(origin.path, qr)) {
-            if (qs_include_real) |qi| {
-                if (pathIsInside(origin.path, qi)) return;
-            }
+            if (pathIsInsideAny(origin.path, qs_include_reals)) return;
             if (!(owner_strictly_inside_qs and pathIsInside(origin.path, owner_root_real))) {
                 col.failf("MG-1: consumer {s} '{s}' resolves inside Quicksilver root '{s}'", .{ what, origin.path, qr });
                 return;
@@ -1719,7 +1727,7 @@ const QpkPathsCollector = struct {
                         else => {},
                     }
                 }
-                // Trace explicit `addFileInput` dependencies (e.g. `scripts/ci/pins.tsv`).
+                // Trace explicit `addFileInput` dependencies (e.g. `packages/quickgroup-common/metal_toolchain.tsv`).
                 for (run.file_inputs.items) |fi| {
                     self.traceLazyPath(fi, run.step.owner, "run.file_inputs", false, false);
                 }
@@ -1776,7 +1784,7 @@ const QpkPathsCollector = struct {
 
     fn processModule(self: *QpkPathsCollector, mod: *Module) void {
         if (mod.root_source_file) |rsf| {
-            // `scripts/*.zig` root modules (like `scripts/qs_aot.zig`) are traced file-by-file
+            // `scripts/*.zig` root modules are traced file-by-file
             // (recursively following relative `@import("*.zig")` and `@embedFile(...)`) so
             // sibling imports are captured without pulling in all of `scripts/`.
             const is_scripts_root = switch (rsf) {
@@ -2100,9 +2108,7 @@ fn collapseMetalEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {
     for (FIXED_METAL_ROOT_FILES) |fixed| {
         if (std.mem.eql(u8, rel, fixed)) return fixed;
     }
-    if (std.mem.eql(u8, rel, "src") or std.mem.startsWith(u8, rel, "src/")) return "src";
     if (std.mem.eql(u8, rel, "include") or std.mem.startsWith(u8, rel, "include/")) return "include";
-    if (std.mem.eql(u8, rel, "packages/groups") or std.mem.startsWith(u8, rel, "packages/groups/")) return "packages/groups";
     if (std.mem.startsWith(u8, rel, "packages/backends/")) {
         const rest = rel["packages/backends/".len..];
         const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
@@ -2124,7 +2130,7 @@ fn collapseMetalEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, rel, "scripts/") and rel.len > "scripts/".len) {
         return rel;
     }
-    col.failf("qpk-paths: traced repo path '{s}' is outside {{src, include, packages, scripts}}", .{rel});
+    col.failf("qpk-paths: traced repo path '{s}' is outside {{include, packages, scripts}}", .{rel});
     return null;
 }
 
@@ -2247,8 +2253,8 @@ fn collectBackendSection(
     const shared_canaries = [_][]const u8{
         "packages/quickformats/src/root.zig",
         spec.plugin_src,
-        "src/root.zig",
-        "include/quicksilver_backend.h",
+        "packages/quicksilver-core/root.zig",
+        "packages/quicksilver-core/include/quicksilver_backend.h",
     };
     for (shared_canaries) |canary| {
         if (!col.observed_files.contains(canary)) {
@@ -2260,10 +2266,10 @@ fn collectBackendSection(
     }
     if (spec.is_metal) {
         const metal_canaries = [_][]const u8{
-            "scripts/qs_aot.zig",
-            "scripts/ci/pins.tsv",
-            "scripts/ci/fetch-pinned.sh",
-            "src/c/qs_metal.m",
+            "packages/quickgroup-catalog/src/qs_aot.zig",
+            "packages/quickgroup-common/metal_toolchain.tsv",
+            "packages/quickgroup-common/metal_toolchain.sh",
+            "packages/quicksilver-core/c/qs_metal.m",
         };
         for (metal_canaries) |canary| {
             if (!col.observed_files.contains(canary)) {

@@ -55,14 +55,14 @@ pub const rows = [_]Row{
                 .remover = "none: GPU CI test harness",
             },
             .{
-                .site = .{ .path = "src/backend/metal.zig", .decl = "naxHiddenForTest" },
+                .site = .{ .path = "packages/quicksilver-core/backend/metal.zig", .decl = "naxHiddenForTest" },
                 .name = "get" ++ "env",
                 .count = 1,
                 .reason = "QS_TEST_HIDE_NAX, compiled into test builds only (comptime builtin.is_test)",
                 .remover = "none: GPU CI test harness",
             },
             .{
-                .site = .{ .path = "packages/groups/ops/test/gpu/device_nax.zig", .decl = "test:gpu: QS_REQUIRE_NAX env integration obeys process environment" },
+                .site = .{ .path = "packages/quickgroup-ops/test/gpu/device_nax.zig", .decl = "test:gpu: QS_REQUIRE_NAX env integration obeys process environment" },
                 .name = "get" ++ "env",
                 .count = 1,
                 .reason = "CI GPU test verifies QS_REQUIRE_NAX harness integration",
@@ -95,7 +95,7 @@ pub const rows = [_]Row{
         .added_by = "ENV-Z",
         .scope = &.{""},
         .except = &.{
-            .{ .path = "scripts/qs_aot.zig", .names = &.{ "Environ", "environ_map" }, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-catalog/src/qs_aot.zig", .names = &.{ "Environ", "environ_map" }, .reason = root.Except.build_program },
         },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },
@@ -106,42 +106,42 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "buildAllowListedEnv" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "buildAllowListedEnv" },
                 .name = "Environ",
                 .count = 2,
                 .reason = "single-owner Metal SDK/CLI helper builds strict allow-listed child-process env",
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "queryXcrun" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "queryXcrun" },
                 .name = "Environ",
                 .count = 1,
                 .reason = "single-owner Metal SDK resolver passes strict allow-listed child-process env to xcrun",
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
                 .name = "Environ",
                 .count = 1,
                 .reason = "single-owner Metal SDK resolver passes strict allow-listed child-process env to xcrun",
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
                 .name = "environ_map",
                 .count = 1,
                 .reason = "single-owner Metal SDK resolver passes strict allow-listed child-process env to xcrun",
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runMetalCompile" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "runMetalCompile" },
                 .name = "Environ",
                 .count = 1,
                 .reason = "single-owner Metal compiler runner accepts optional allow-listed child-process env",
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runMetalCompile" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "runMetalCompile" },
                 .name = "environ_map",
                 .count = 1,
                 .reason = "single-owner Metal compiler runner passes optional allow-listed child-process env",
@@ -276,16 +276,17 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .except = &.{
             .{ .path = "build.zig", .names = &.{"qsenv"}, .reason = "it exports the module" },
-            .{ .path = "src/build.zig", .names = &.{"qsenv"}, .reason = "it gives the module to the core" },
+            .{ .path = "packages/quickgroup-catalog/build.zig", .names = &.{"qsenv"}, .reason = "it hands out the module of the core" },
+            .{ .path = "packages/quicksilver-core/build.zig", .names = &.{"qsenv"}, .reason = "it gives the module to the core" },
             .{ .path = "tests/consumer/main.zig", .names = &.{"qsenv"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },
             .{ .path = "packages/qsenv/src/tests.zig" },
             .{ .path = "tools/qsenv_gen_docs.zig" },
-            .{ .path = "src/config.zig" },
+            .{ .path = "packages/quicksilver-core/config.zig" },
             .{ .path = "packages/quickgroup-ops-host/src/cuda_tuning.zig" },
-            .{ .path = "src/root.zig" },
+            .{ .path = "packages/quicksilver-core/root.zig" },
             .{ .path = "tools/zigcheck/rows/env.zig" },
             .{ .path = "packages/quickdevice/src/c_abi.zig" },
             .{ .path = "packages/quickdevice/src/devmatch.zig" },
@@ -310,7 +311,7 @@ pub const rows = [_]Row{
                 .remover = "none: unit test",
             },
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "test:ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, strict grammar, chip-independent CUDA formula, sticky error" },
+                .site = .{ .path = "packages/quicksilver-core/tests.zig", .decl = "test:ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, strict grammar, chip-independent CUDA formula, sticky error" },
                 .name = "qsenv",
                 .count = 10,
                 .reason = "core unit test exercises qsenv TABLE, defaultValue, and formatDocs byte-for-byte drift check",
@@ -439,7 +440,7 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     {
         const src = "const std = @import(\"std\");\npub fn f() ?[]const u8 { return std.posix." ++ "get" ++ "env" ++ "(\"FOO\"); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/pool.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "packages/quicksilver-core/pool.zig", src);
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
     }
@@ -448,11 +449,11 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     {
         const src = "const std = @import(\"std\");\npub fn f() ?[*:0]const u8 { return @field(std.c, \"" ++ "get" ++ "env" ++ "\")(\"FOO\"); }\n";
         try expectCleanParse(a, src);
-        var r1 = try checkWithEnvRows(a, &env1a_only, "src/types.zig", src);
+        var r1 = try checkWithEnvRows(a, &env1a_only, "packages/quicksilver-core/types.zig", src);
         defer r1.deinit(a);
         try std.testing.expect(hasFindingId(&r1, "ENV-1a"));
 
-        var r3 = try checkWithEnvRows(a, &env3_only, "src/types.zig", src);
+        var r3 = try checkWithEnvRows(a, &env3_only, "packages/quicksilver-core/types.zig", src);
         defer r3.deinit(a);
         try std.testing.expect(hasFindingId(&r3, "ENV-3"));
     }
@@ -524,11 +525,11 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
         try std.testing.expect(hasFindingId(&r_proc, "ENV-3"));
     }
 
-    // V6.9: qsenv forbidden in src/backend/ and packages/backends/, allowed in src/config.zig.
+    // V6.9: qsenv forbidden in packages/quicksilver-core/backend/ and packages/backends/, allowed in packages/quicksilver-core/config.zig.
     {
         const src_qsenv = "const e = @import(\"" ++ "qs" ++ "env" ++ "\");\npub fn f() void { _ = e; }\n";
         try expectCleanParse(a, src_qsenv);
-        var r_be = try checkWithEnvRows(a, &env2_only, "src/backend/metal.zig", src_qsenv);
+        var r_be = try checkWithEnvRows(a, &env2_only, "packages/quicksilver-core/backend/metal.zig", src_qsenv);
         defer r_be.deinit(a);
         try std.testing.expect(hasFindingId(&r_be, "ENV-2"));
 
@@ -536,28 +537,28 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
         defer r_pkg_be.deinit(a);
         try std.testing.expect(hasFindingId(&r_pkg_be, "ENV-2"));
 
-        var r_cfg = try checkWithEnvRows(a, &env2_only, "src/config.zig", src_qsenv);
+        var r_cfg = try checkWithEnvRows(a, &env2_only, "packages/quicksilver-core/config.zig", src_qsenv);
         defer r_cfg.deinit(a);
         try std.testing.expect(!hasFindingId(&r_cfg, "ENV-2"));
     }
 
-    // V6.10 (ENV-4): setBackendSearchPath and g_backend_search_path forbidden everywhere in src/.
+    // V6.10 (ENV-4): setBackendSearchPath and g_backend_search_path forbidden everywhere in packages/quicksilver-core/.
     {
         const src_setter = "pub fn f(r: anytype) void { r." ++ "setBackend" ++ "SearchPath" ++ "(null); }\n";
         try expectCleanParse(a, src_setter);
-        var r_reg = try checkWithEnvRows(a, &env4_only, "src/backend/registry.zig", src_setter);
+        var r_reg = try checkWithEnvRows(a, &env4_only, "packages/quicksilver-core/backend/registry.zig", src_setter);
         defer r_reg.deinit(a);
         try std.testing.expect(hasFindingId(&r_reg, "ENV-4"));
 
         const src_global = "var " ++ "g_backend_" ++ "search_path" ++ ": ?[]const u8 = null;\npub fn f() ?[]const u8 { return " ++ "g_backend_" ++ "search_path" ++ "; }\n";
         try expectCleanParse(a, src_global);
-        var r_cfg_g = try checkWithEnvRows(a, &env4_only, "src/config.zig", src_global);
+        var r_cfg_g = try checkWithEnvRows(a, &env4_only, "packages/quicksilver-core/config.zig", src_global);
         defer r_cfg_g.deinit(a);
         try std.testing.expect(hasFindingId(&r_cfg_g, "ENV-4"));
 
         const src_clean = "pub fn f(c: anytype) !?[]const u8 { return c.backendSearchPath(); }\n";
         try expectCleanParse(a, src_clean);
-        var r_ok = try checkWithEnvRows(a, &env4_only, "src/backend/registry.zig", src_clean);
+        var r_ok = try checkWithEnvRows(a, &env4_only, "packages/quicksilver-core/backend/registry.zig", src_clean);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "ENV-4"));
     }

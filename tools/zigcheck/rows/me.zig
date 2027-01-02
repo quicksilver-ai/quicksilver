@@ -138,7 +138,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
 
     // Direct @import of mlx.zig outside api.zig must be rejected (Row 8).
     const import_reds = [_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "src/root.zig", .src = "pub const mlx = @import(\"../packages/quickmlx/src/mlx.zig\");\n" },
+        .{ .path = "packages/quicksilver-core/root.zig", .src = "pub const mlx = @import(\"../quickmlx/src/mlx.zig\");\n" },
         .{ .path = "packages/quickmlx/src/other.zig", .src = "const raw = @import(\"mlx.zig\");\n" },
     };
     for (import_reds) |case| {

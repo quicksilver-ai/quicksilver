@@ -1,0 +1,11 @@
+.{
+    .name = .quickgroup_ops,
+    .version = "0.1.0",
+    .fingerprint = 0x6ba84decb655068e,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .quickgroup_common = .{ .path = "../quickgroup-common" },
+        .quickgroup_fusion = .{ .path = "../quickgroup-fusion" },
+    },
+}

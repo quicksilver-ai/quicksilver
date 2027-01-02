@@ -6,7 +6,7 @@ const Row = root.Row;
 
 pub const rows = [_]Row{
     .{
-        // Single-owner binding-location write fence (#1022): outside `src/replay.zig`,
+        // Single-owner binding-location write fence (#1022): outside `packages/quicksilver-core/replay.zig`,
         // `SlotBinding` location fields (`bind_buf`, `offset_or_len`, `host_lo`, `host_hi`,
         // `span_back`, `span_len`) may be read or declared on structs, never written directly
         // (`assign_lhs`, `assign_compound_lhs`, `struct_init_field_name`, `unary_address_of`).
@@ -14,7 +14,7 @@ pub const rows = [_]Row{
         .added_by = "binding-metadata-owner",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/replay.zig" },
+            .{ .path = "packages/quicksilver-core/replay.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -68,7 +68,7 @@ test "REP-LOC-1: single-owner binding-location write fence catches writes and al
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "REP-LOC-1"));
 
-        var r_owner = try zc.checkSource(a, "src/replay.zig", src, &single, NO_ALLOW);
+        var r_owner = try zc.checkSource(a, "packages/quicksilver-core/replay.zig", src, &single, NO_ALLOW);
         defer r_owner.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), r_owner.findings.items.len);
     }

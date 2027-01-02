@@ -13,11 +13,11 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-wave2b-hsa.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 SOURCES=(
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmh_screen_b1.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmh_pick.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_head_pick_toph.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_mtp_pack.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmh_screen_b1.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmh_pick.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_head_pick_toph.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_misc_mtp_pack.s"
 )
 
 OBJS=()
@@ -36,10 +36,10 @@ for chip in gfx1151 gfx1201; do
   "$LLVM/clang" -x hip --offload-arch="$chip" --cuda-device-only --no-offload-new-driver \
     -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
     -fno-fast-math -ffp-contract=off \
-    -I "$REPO/packages/groups/common/include" \
+    -I "$REPO/packages/quickgroup-common/include" \
     -I "$REPO/packages/qs_nonfinite" \
-    -I "$REPO/packages/groups/fusion/kernels" \
-    "$REPO/packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp" \
+    -I "$REPO/packages/quickgroup-fusion/kernels" \
+    "$REPO/packages/quickgroup-fusion/kernels/qs_fusion_head_pick.qk.hpp" \
     -o "$TMP/head_pick_${chip}.s"
   if grep -E 'amdhsa_private_segment_fixed_size[[:space:]]+[1-9]' "$TMP/head_pick_${chip}.s" >/dev/null; then
     echo "SPILL DETECTED in qs_fusion_head_pick.qk.hpp ($chip)" >&2

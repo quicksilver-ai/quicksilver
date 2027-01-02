@@ -1788,10 +1788,10 @@ make_tp_case() {
 d_tp1="$(make_tp_case equal-paths aot.yml 'name: AOT
 "on":
   pull_request:
-    paths: ["build.zig", "packages/groups/**"]
+    paths: ["build.zig", "packages/quickgroup-*/**"]
   push:
     branches: [main]
-    paths: ["packages/groups/**", "build.zig"]
+    paths: ["packages/quickgroup-*/**", "build.zig"]
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1805,10 +1805,10 @@ expect_pass "TP1 identical pull_request.paths and push.paths pass (order-indepen
 d_tp2="$(make_tp_case pr-omits-push-path aot.yml 'name: AOT
 "on":
   pull_request:
-    paths: ["packages/groups/common/**"]
+    paths: ["packages/quickgroup-common/**"]
   push:
     branches: [main]
-    paths: ["build.zig", "packages/groups/**"]
+    paths: ["build.zig", "packages/quickgroup-*/**"]
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1818,15 +1818,15 @@ jobs:
     steps:
       - run: echo ok')"
 expect_fail_msg "TP2 pull_request.paths omitting push.paths entries fails closed" "$d_tp2" \
-  "$d_tp2/workflows/aot.yml: on.pull_request.paths omits pattern(s) present in on.push.paths: [\"build.zig\", \"packages/groups/**\"]"
+  "$d_tp2/workflows/aot.yml: on.pull_request.paths omits pattern(s) present in on.push.paths: [\"build.zig\", \"packages/quickgroup-*/**\"]"
 
 d_tp3="$(make_tp_case pr-extra-path aot.yml 'name: AOT
 "on":
   pull_request:
-    paths: ["packages/groups/**", "extra/**"]
+    paths: ["packages/quickgroup-*/**", "extra/**"]
   push:
     branches: [main]
-    paths: ["packages/groups/**"]
+    paths: ["packages/quickgroup-*/**"]
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1841,7 +1841,7 @@ expect_fail_msg "TP3 pull_request.paths with pattern missing from push.paths fai
 d_tp4="$(make_tp_case asymmetric-paths aot.yml 'name: AOT
 "on":
   pull_request:
-    paths: ["packages/groups/**"]
+    paths: ["packages/quickgroup-*/**"]
   push:
     branches: [main]
 defaults:
@@ -1911,10 +1911,10 @@ expect_fail_msg "TP5c stale ALLOWED_PUSH_ONLY_PATHS entry fails closed" "$d_tp5c
 d_tp6="$(make_tp_case dup-path aot.yml 'name: AOT
 "on":
   pull_request:
-    paths: ["packages/groups/**", "packages/groups/**"]
+    paths: ["packages/quickgroup-*/**", "packages/quickgroup-*/**"]
   push:
     branches: [main]
-    paths: ["packages/groups/**"]
+    paths: ["packages/quickgroup-*/**"]
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1924,7 +1924,7 @@ jobs:
     steps:
       - run: echo ok')"
 expect_fail_msg "TP6 duplicate path pattern in pull_request.paths fails closed" "$d_tp6" \
-  "$d_tp6/workflows/aot.yml: on.pull_request.paths: duplicate path pattern \"packages/groups/**\""
+  "$d_tp6/workflows/aot.yml: on.pull_request.paths: duplicate path pattern \"packages/quickgroup-*/**\""
 
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

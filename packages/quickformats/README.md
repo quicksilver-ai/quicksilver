@@ -12,7 +12,7 @@ If you want to convert a whole model, use [quickquant](../quickquant/README.md).
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as the [example](#example) shows.
+Add `quickformats` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Example
 
@@ -78,7 +78,7 @@ To read a file from disk, use `GgufFile.open(gpa, path)`. It maps the file into 
 - `detectSafetensors` needs the parsed `config.json` of the model. With it, the function refuses models that were quantized with GPTQ, AWQ, bitsandbytes or HINT.
 - The detect functions return their refusals as `diagnostics` with a reason. Check `isOk()` before you use the result.
 - The list has AWQ and HINT formats, but their row functions use the layout of this library. They do not read the files of an AWQ model.
-- All conversion runs on the CPU. The kernels in [groups/formats](../groups/formats) decode some formats on the GPU.
+- All conversion runs on the CPU. The kernels in [quickgroup-formats](../quickgroup-formats) decode some formats on the GPU.
 
 ## Test and dependents
 

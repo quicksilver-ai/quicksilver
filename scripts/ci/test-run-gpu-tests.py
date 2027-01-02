@@ -23,8 +23,8 @@ FIXTURE_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu-test-runner-fixture.zig"
 TEST_RUNNER_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu_test_runner.zig"
 
 # Zig names a test by the path of its file below the test root, gpu_tests.zig at the top of the repository:
-# `src.gpu_tests.<area>.test.<name>` is in src/gpu_tests/<area>.zig.
-GPU_TEST_NAME_RE = re.compile(r"(src\.gpu_tests\.\w+|packages\.(?:[\w-]+\.)+test\.gpu\.\w+)\.test\.(.+)")
+# `packages.quicksilver-core.gpu_tests.<area>.test.<name>` is in packages/quicksilver-core/gpu_tests/<area>.zig.
+GPU_TEST_NAME_RE = re.compile(r"(packages\.quicksilver-core\.gpu_tests\.\w+|packages\.(?:[\w-]+\.)+test\.gpu\.\w+)\.test\.(.+)")
 
 
 def gpu_test_source(full_name: str) -> tuple[pathlib.Path, str]:
@@ -371,7 +371,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         self.assertEqual(parsed_empty["failed_count"], 3)
 
     def test_checked_in_allowlist_valid_and_matches_gpu_tests_zig(self) -> None:
-        allow_path = REPO_ROOT / "src" / "gpu_tests_skip_allowlist.txt"
+        allow_path = REPO_ROOT / "packages" / "quicksilver-core" / "gpu_tests_skip_allowlist.txt"
         entries = []
         seen = set()
         for raw in allow_path.read_text(encoding="utf-8").splitlines():
@@ -391,7 +391,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         # Reverse check: every GPU test in gpu_tests.zig's imported modules that unconditionally
         # skips on non-NAX hardware (via `try [common.]requireNax(<ctx>.info, ...)` or
         # `if (!<ctx>.supportsNax()) return error.SkipZigTest`) must be registered in either
-        # src/gpu_tests_skip_allowlist.txt or scripts/abi/parity-host-dependent.tsv, otherwise
+        # packages/quicksilver-core/gpu_tests_skip_allowlist.txt or scripts/abi/parity-host-dependent.tsv, otherwise
         # Lane A (non-NAX CI Mac) fails with SKIP (DISALLOWED).
         spec = importlib.util.spec_from_file_location("run_gpu_tests_allowlist_check", RUNNER)
         assert spec and spec.loader
@@ -424,7 +424,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         self.assertEqual(
             unlisted_nax_skips,
             [],
-            f"NAX-skipping GPU tests missing from src/gpu_tests_skip_allowlist.txt: {unlisted_nax_skips}",
+            f"NAX-skipping GPU tests missing from packages/quicksilver-core/gpu_tests_skip_allowlist.txt: {unlisted_nax_skips}",
         )
 
     def test_no_skips_names_the_skipped_test_and_excludes_the_lists(self) -> None:
@@ -703,17 +703,17 @@ class RunGpuTestsUnit(unittest.TestCase):
         mock = write_mock_binary(
             self.td,
             "mock-hd",
-            ["packages.groups.ops.test.gpu.sdpa.test.a", "packages.groups.ops.test.gpu.sdpa.test.hd_skip", "packages.groups.ops.test.gpu.sdpa.test.allow_skip"],
+            ["packages.quickgroup-ops.test.gpu.sdpa.test.a", "packages.quickgroup-ops.test.gpu.sdpa.test.hd_skip", "packages.quickgroup-ops.test.gpu.sdpa.test.allow_skip"],
             [(0, 0, 0), (2, 0, 0), (2, 0, 0)],
         )
         allow = self.td / "allow.txt"
-        allow.write_text("packages.groups.ops.test.gpu.sdpa.test.allow_skip\n", encoding="utf-8")
+        allow.write_text("packages.quickgroup-ops.test.gpu.sdpa.test.allow_skip\n", encoding="utf-8")
         tsv = self.td / "hd.tsv"
         tsv.write_text(
             "# comment\n"
             "kind\tid\tdevice\tremover\n"
             "parity\tmlx_log2\tApple Paravirtual device\t#919\n"
-            "gpu_test\tpackages.groups.ops.test.gpu.sdpa.test.hd_skip\tM5\t#667\n",
+            "gpu_test\tpackages.quickgroup-ops.test.gpu.sdpa.test.hd_skip\tM5\t#667\n",
             encoding="utf-8",
         )
         res = self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(tsv))
@@ -731,7 +731,7 @@ class RunGpuTestsUnit(unittest.TestCase):
 
         # Overlap between --allowlist and --host-dependent-tsv must fail closed (rc 2).
         allow_dup = self.td / "allow-dup.txt"
-        allow_dup.write_text("packages.groups.ops.test.gpu.sdpa.test.hd_skip\n", encoding="utf-8")
+        allow_dup.write_text("packages.quickgroup-ops.test.gpu.sdpa.test.hd_skip\n", encoding="utf-8")
         res_ov = self._run("--binary", str(mock), "--allowlist", str(allow_dup), "--host-dependent-tsv", str(tsv))
         self.assertEqual(res_ov.returncode, 2)
         self.assertIn("duplicate skip entries", res_ov.stderr)
@@ -744,7 +744,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         bad_hdr.write_text("id\tdevice\tremover\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_hdr)).returncode, 2)
         bad_kind = self.td / "bad-kind.tsv"
-        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tpackages.groups.ops.test.gpu.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
+        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tpackages.quickgroup-ops.test.gpu.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_kind)).returncode, 2)
 
     def test_parity_py_has_the_same_gpu_test_name_pattern(self) -> None:
@@ -755,7 +755,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         self.assertEqual(parity.count("test\\.gpu"), 1, "parity.py must use GPU_TEST_NAME_RE, not another copy")
 
     def test_checked_in_host_dependent_tsv_matches_gpu_tests_and_disjoint_from_allowlist(self) -> None:
-        allow_path = REPO_ROOT / "src" / "gpu_tests_skip_allowlist.txt"
+        allow_path = REPO_ROOT / "packages" / "quicksilver-core" / "gpu_tests_skip_allowlist.txt"
         allow_entries = {
             line.strip()
             for line in allow_path.read_text(encoding="utf-8").splitlines()
