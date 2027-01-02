@@ -19,6 +19,7 @@ const std = @import("std");
 const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
 const verify_mod = @import("verify.zig");
+const planner_mod = @import("planner.zig");
 const rounds_mod = @import("rounds.zig");
 const drafters_mod = @This();
 
@@ -27,6 +28,10 @@ const SlotTable = lifecycle.SlotTable;
 const Issuer = lifecycle.Issuer;
 
 pub const MAX_TREE_NODES = tree_mod.MAX_TREE_NODES;
+/// Splash default maximum children per expanded parent (`SPLASH_TREE_CHILDREN` in `Sampling.h`).
+pub const SPLASH_TREE_CHILDREN: u16 = 4;
+/// Splash default target verify rows per lane (`SPLASH_TARGET_VERIFY_ROWS` in `ExecutionGeometry.h`).
+pub const SPLASH_TARGET_VERIFY_ROWS: u16 = 16;
 /// The largest `max_slots`, the same as in `quickbatch`. Memory is meant to be the limit, so size no array with it.
 pub const MAX_POOL_SLOTS: usize = std.math.maxInt(u16) - 1;
 
@@ -134,6 +139,15 @@ pub const TreeBudget = struct {
     step_cost_ms: f32 = 1.40,
     /// Fixed target-verification latency floor in ms.
     base_cost_ms: f32 = 7.5,
+
+    /// Splash fixed-row tree budget (`16` verify rows, up to `4` children per parent, EV pruning off).
+    pub const splash: TreeBudget = .{
+        .max_nodes = SPLASH_TARGET_VERIFY_ROWS,
+        .max_children = SPLASH_TREE_CHILDREN,
+        .min_nodes = 1,
+        .step_cost_ms = 0.0,
+        .base_cost_ms = 0.0,
+    };
 };
 
 /// Edge-probability calibration parameters for `expandBestFirstTree`.
@@ -145,7 +159,217 @@ pub const EdgeCalibration = struct {
     /// Caller metadata flag indicating whether `edge_probs` carry full-vocab true mass
     /// rather than top-k renormalized probabilities.
     true_mass: bool = false,
+    /// Optional Splash-style logit calibration parameters from `VerifyBudget` (`CalibParams`).
+    /// When non-null, `expandBestFirstTree` uses per-child calibrated acceptance
+    /// `own = min(calibratedProb(depth, q), cap)` with sibling probability-mass conservation
+    /// (`sum(own) <= 1.0` per parent), records `TreeNode.accept_cap` on every node, and breaks
+    /// ties by highest reach estimate then earliest pushed (vendored from Splash `0f6074d4`
+    /// `sampling.metal:tree_expand` and `draft_select_tree`). When `null`, runs the legacy
+    /// uncalibrated/power-law path bit-for-bit identically.
+    acceptance: ?planner_mod.CalibParams = null,
 };
+
+fn hasChildToken(
+    tree: *const tree_mod.TreeDraft,
+    first_child_u: u16,
+    next_sibling: *const [MAX_TREE_NODES]u16,
+    tok: i32,
+) bool {
+    var ci = first_child_u;
+    while (ci != tree_mod.NO_PARENT) : (ci = next_sibling[ci]) {
+        if (tree.nodes[ci].token_id == tok) return true;
+    }
+    return false;
+}
+
+fn isCanonicalCandidate(row_cands: []const i32, row_probs: []const f32, j: usize) bool {
+    const tok = row_cands[j];
+    const pj = row_probs[j];
+    for (0..row_cands.len) |k| {
+        if (k == j or row_cands[k] != tok) continue;
+        const pk = row_probs[k];
+        if (!std.math.isFinite(pk) or pk <= 0.0) continue;
+        if (pk > pj or (pk == pj and k < j)) return false;
+    }
+    return true;
+}
+
+/// Calibrated mass-conserving best-first expansion (Splash `0f6074d4` `sampling.metal:tree_expand`
+/// and `draft_select_tree`). Precondition: all arguments validated and `out_tree` reset to root.
+fn expandBestFirstTreeCalibrated(
+    cand_tokens: []const i32,
+    edge_probs: []const f32,
+    depth_cap: usize,
+    top_k: usize,
+    budget: TreeBudget,
+    acc: planner_mod.CalibParams,
+    stop_tokens: []const i32,
+    out_tree: *tree_mod.TreeDraft,
+) void {
+    const target_w: u16 = @min(budget.max_nodes, @as(u16, @intCast(MAX_TREE_NODES)));
+    const c_max: usize = @min(@as(usize, budget.max_children), top_k);
+
+    var cand_slot: [MAX_TREE_NODES]usize = @splat(0);
+    var scores: [MAX_TREE_NODES]f64 = @splat(0.0);
+    var left_mass: [MAX_TREE_NODES]f64 = @splat(1.0);
+    var child_cnt: [MAX_TREE_NODES]u16 = @splat(0);
+    var first_child: [MAX_TREE_NODES]u16 = @splat(tree_mod.NO_PARENT);
+    var next_sibling: [MAX_TREE_NODES]u16 = @splat(tree_mod.NO_PARENT);
+    var active_parents: [tree_mod.ANCESTOR_WORDS]u64 = @splat(0);
+
+    scores[0] = 1.0;
+    left_mass[0] = 1.0;
+    active_parents[0] = 1;
+    var ev_sum: f64 = 1.0;
+
+    // When `acc.slope >= 0`, `calibratedProb(d, q)` is non-decreasing in `q` and remaining mass
+    // `left` is non-increasing across sibling ranks, so `own` is non-increasing in push order
+    // and each parent's next unpopped child is always its highest-`q` unused candidate.
+    // When `acc.slope < 0`, we evaluate all `c_max` ranks in descending `(q, -j)` push order.
+    const monotone_children = acc.slope >= 0.0;
+
+    while (out_tree.len < target_w) {
+        var found = false;
+        var best_u: u16 = 0;
+        var best_j: usize = 0;
+        var best_tok: i32 = 0;
+        var best_sc: f64 = -1.0;
+        var best_raw_p: f32 = 0.0;
+        var best_cap: f64 = 1.0;
+        var best_own: f64 = 0.0;
+
+        for (0..tree_mod.ANCESTOR_WORDS) |word_idx| {
+            var word = active_parents[word_idx];
+            while (word != 0) {
+                const bit: u6 = @intCast(@ctz(word));
+                word &= word - 1;
+                const u: u16 = @intCast((word_idx << 6) | @as(usize, bit));
+                const d: usize = out_tree.nodes[u].depth;
+                const cand_base = d * top_k;
+                const row_off = (cand_base + cand_slot[u]) * top_k;
+                const row_cands = cand_tokens[cand_base .. cand_base + top_k];
+                const row_probs = edge_probs[row_off .. row_off + top_k];
+                const parent_score = scores[u];
+
+                if (monotone_children) {
+                    var best_j_u: ?usize = null;
+                    var best_p_u: f32 = 0.0;
+                    for (0..top_k) |j| {
+                        const p_raw_f32 = row_probs[j];
+                        if (!std.math.isFinite(p_raw_f32) or p_raw_f32 <= 0.0) continue;
+                        if (hasChildToken(out_tree, first_child[u], &next_sibling, row_cands[j])) continue;
+                        if (best_j_u == null or p_raw_f32 > best_p_u) {
+                            best_j_u = j;
+                            best_p_u = p_raw_f32;
+                        }
+                    }
+
+                    if (best_j_u) |j| {
+                        const cap = left_mass[u];
+                        const cal_p: f64 = @floatCast(acc.calibratedProb(d, best_p_u));
+                        const own = @min(cal_p, cap);
+                        const sc = parent_score * own;
+                        if (!found or sc > best_sc) {
+                            found = true;
+                            best_u = u;
+                            best_j = j;
+                            best_tok = row_cands[j];
+                            best_sc = sc;
+                            best_raw_p = best_p_u;
+                            best_cap = cap;
+                            best_own = own;
+                        }
+                    } else {
+                        active_parents[word_idx] &= ~(@as(u64, 1) << bit);
+                    }
+                } else {
+                    var left_r: f64 = 1.0;
+                    var has_prev = false;
+                    var prev_p: f32 = 0.0;
+                    var prev_j: usize = 0;
+                    var had_open = false;
+
+                    for (0..c_max) |_| {
+                        var next_j: ?usize = null;
+                        var next_p: f32 = 0.0;
+                        for (0..top_k) |j| {
+                            const p_j = row_probs[j];
+                            if (!std.math.isFinite(p_j) or p_j <= 0.0) continue;
+                            if (has_prev and (p_j > prev_p or (p_j == prev_p and j <= prev_j))) continue;
+                            if (!isCanonicalCandidate(row_cands, row_probs, j)) continue;
+                            if (next_j == null or p_j > next_p) {
+                                next_j = j;
+                                next_p = p_j;
+                            }
+                        }
+                        const j = next_j orelse break;
+                        has_prev = true;
+                        prev_p = next_p;
+                        prev_j = j;
+
+                        const cap_r = left_r;
+                        const cal_p: f64 = @floatCast(acc.calibratedProb(d, next_p));
+                        const own_r = @min(cal_p, cap_r);
+                        left_r = @max(0.0, left_r - own_r);
+
+                        const tok = row_cands[j];
+                        if (hasChildToken(out_tree, first_child[u], &next_sibling, tok)) continue;
+
+                        had_open = true;
+                        const sc = parent_score * own_r;
+                        if (!found or sc > best_sc) {
+                            found = true;
+                            best_u = u;
+                            best_j = j;
+                            best_tok = tok;
+                            best_sc = sc;
+                            best_raw_p = next_p;
+                            best_cap = cap_r;
+                            best_own = own_r;
+                        }
+                    }
+
+                    if (!had_open) {
+                        active_parents[word_idx] &= ~(@as(u64, 1) << bit);
+                    }
+                }
+            }
+        }
+
+        if (!found) break;
+
+        if (budget.step_cost_ms > 0.0 and out_tree.len >= budget.min_nodes) {
+            const cur_cost = @as(f64, budget.base_cost_ms) + @as(f64, @floatFromInt(out_tree.len)) * @as(f64, budget.step_cost_ms);
+            const min_gain = (ev_sum * @as(f64, budget.step_cost_ms)) / cur_cost;
+            if (best_sc < min_gain) break;
+        }
+
+        const idx = out_tree.addChildWithReachProb(best_u, best_tok, best_raw_p, @floatCast(best_sc)) catch unreachable;
+        out_tree.nodes[idx].accept_cap = @floatCast(best_cap);
+        cand_slot[idx] = best_j;
+        scores[idx] = best_sc;
+        left_mass[idx] = 1.0;
+        child_cnt[idx] = 0;
+
+        if (monotone_children) {
+            left_mass[best_u] = @max(0.0, left_mass[best_u] - best_own);
+        }
+
+        next_sibling[idx] = first_child[best_u];
+        first_child[best_u] = idx;
+        child_cnt[best_u] += 1;
+        if (child_cnt[best_u] >= budget.max_children) {
+            active_parents[@as(usize, best_u) >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(best_u & 63)));
+        }
+
+        const is_stop = (std.mem.indexOfScalar(i32, stop_tokens, best_tok) != null);
+        if (!is_stop and @as(usize, out_tree.nodes[idx].depth) < depth_cap) {
+            active_parents[@as(usize, idx) >> 6] |= (@as(u64, 1) << @as(u6, @intCast(idx & 63)));
+        }
+
+        ev_sum += best_sc;
+    }
+}
 
 /// Model-agnostic best-first marginal-EV speculative tree expansion from pairwise
 /// transition probabilities `(cand_tokens, edge_probs)` into a topologically ordered `TreeDraft`.
@@ -178,6 +402,12 @@ pub fn expandBestFirstTree(
     if (!std.math.isFinite(budget.base_cost_ms) or budget.base_cost_ms < 0.0) return DrafterError.InvalidConfig;
     if (!std.math.isFinite(calib.slope) or calib.slope < 0.0) return DrafterError.InvalidConfig;
     if (!std.math.isFinite(calib.decay) or calib.decay < 0.0) return DrafterError.InvalidConfig;
+    if (calib.acceptance) |acc| {
+        if (!std.math.isFinite(acc.slope)) return DrafterError.InvalidConfig;
+        for (acc.bias) |b| {
+            if (!std.math.isFinite(b)) return DrafterError.InvalidConfig;
+        }
+    }
 
     if (depth_cap > 0 and top_k > 0) {
         const cands_need = std.math.mul(usize, depth_cap, top_k) catch return DrafterError.InvalidShape;
@@ -188,6 +418,20 @@ pub fn expandBestFirstTree(
     out_tree.resetWithProb(anchor_token, 1.0);
 
     if (depth_cap == 0 or top_k == 0 or budget.max_nodes == 1 or budget.max_children == 0) {
+        return;
+    }
+
+    if (calib.acceptance) |acc| {
+        expandBestFirstTreeCalibrated(
+            cand_tokens,
+            edge_probs,
+            depth_cap,
+            top_k,
+            budget,
+            acc,
+            stop_tokens,
+            out_tree,
+        );
         return;
     }
 

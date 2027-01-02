@@ -84,6 +84,8 @@ pub const exported_symbols: []const []const u8 = &.{
     "qd_tree_extract_path",
     "qd_tree_is_linear_chain",
     "qd_tree_fill_gdn_table",
+    "qd_tree_fill_caps",
+    "qd_tree_expand_best_first",
     "qd_verify_philox_uniform",
     "qd_verify_greedy",
     "qd_verify_stochastic_vocab",
@@ -94,6 +96,9 @@ pub const exported_symbols: []const []const u8 = &.{
     "qd_planner_record_draft_outcome",
     "qd_planner_choose_width",
     "qd_planner_allocate_splash_tree",
+    "qd_planner_set_dflash2_prior",
+    "qd_planner_record_tree_outcome",
+    "qd_planner_get_calib_params",
     "qd_ngram_create",
     "qd_ngram_destroy",
     "qd_ngram_reset",
@@ -316,6 +321,26 @@ pub const QdSinkCommitPlan = extern struct {
     _pad_end: u32 = 0,
 };
 
+const tree_budget_defaults: drafters_mod.TreeBudget = .{};
+
+pub const QdTreeBudget = extern struct {
+    max_nodes: u16 = tree_budget_defaults.max_nodes,
+    max_children: u16 = tree_budget_defaults.max_children,
+    min_nodes: u16 = tree_budget_defaults.min_nodes,
+    _pad: u16 = 0,
+    step_cost_ms: f32 = tree_budget_defaults.step_cost_ms,
+    base_cost_ms: f32 = tree_budget_defaults.base_cost_ms,
+    abi_version: u32 = QD_ABI_VERSION,
+};
+
+pub const QdCalibParams = extern struct {
+    slope: f32 = 1.0,
+    bias: [planner_mod.MAX_TRACKED_DEPTH]f32 = @splat(0.0),
+    fitted: u8 = 0,
+    _pad: [3]u8 = @splat(0),
+    abi_version: u32 = QD_ABI_VERSION,
+};
+
 // Compile-time ABI layout pins (must match `include/quickdraft.h` byte-for-byte).
 comptime {
     if (QD_HANDLE_INVALID != 0x0000_0000_FFFF_FFFF) @compileError("QD_HANDLE_INVALID mismatch");
@@ -372,6 +397,15 @@ comptime {
 
     if (@sizeOf(QdSinkCommitPlan) != 2072) @compileError("QdSinkCommitPlan ABI size drift");
     if (@offsetOf(QdSinkCommitPlan, "emitted_tokens") != 20) @compileError("QdSinkCommitPlan.emitted_tokens offset drift");
+
+    if (@sizeOf(QdTreeBudget) != 20) @compileError("QdTreeBudget ABI size drift");
+    if (@offsetOf(QdTreeBudget, "step_cost_ms") != 8) @compileError("QdTreeBudget.step_cost_ms offset drift");
+    if (@offsetOf(QdTreeBudget, "abi_version") != 16) @compileError("QdTreeBudget.abi_version offset drift");
+
+    if (@sizeOf(QdCalibParams) != 76) @compileError("QdCalibParams ABI size drift");
+    if (@offsetOf(QdCalibParams, "bias") != 4) @compileError("QdCalibParams.bias offset drift");
+    if (@offsetOf(QdCalibParams, "fitted") != 68) @compileError("QdCalibParams.fitted offset drift");
+    if (@offsetOf(QdCalibParams, "abi_version") != 72) @compileError("QdCalibParams.abi_version offset drift");
 }
 
 // Opaque C handle types.
@@ -662,6 +696,84 @@ fn treeFillGdnTableImpl(raw: ?*const QdTree, out_table: ?[*]i32, cap: usize) Api
     return QD_OK;
 }
 
+fn treeFillCapsImpl(raw: ?*const QdTree, out_caps: ?[*]f32, cap: usize) ApiError!c_int {
+    const t: *const tree_mod.TreeDraft = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const cp = out_caps orelse return error.InvalidArg;
+    if (t.len == 0) return error.Empty;
+    if (cap < t.len) return error.InvalidShape;
+    for (t.slice(), 0..) |node, i| {
+        cp[i] = node.accept_cap;
+    }
+    return QD_OK;
+}
+
+fn treeExpandBestFirstImpl(
+    anchor_token: i32,
+    cand_tokens: ?[*]const i32,
+    edge_probs: ?[*]const f32,
+    depth_cap: usize,
+    top_k: usize,
+    budget_opt: ?*const QdTreeBudget,
+    calib_opt: ?*const QdCalibParams,
+    stop_tokens: ?[*]const i32,
+    stop_len: usize,
+    out_tree: ?*QdTree,
+) ApiError!c_int {
+    const dst: *tree_mod.TreeDraft = @ptrCast(@alignCast(out_tree orelse return error.InvalidArg));
+    const budget: drafters_mod.TreeBudget = if (budget_opt) |b| blk: {
+        try checkCallerAbi("qd_tree_expand_best_first", b.abi_version);
+        break :blk .{
+            .max_nodes = b.max_nodes,
+            .max_children = b.max_children,
+            .min_nodes = b.min_nodes,
+            .step_cost_ms = b.step_cost_ms,
+            .base_cost_ms = b.base_cost_ms,
+        };
+    } else .{};
+
+    const calib: drafters_mod.EdgeCalibration = if (calib_opt) |c| blk: {
+        try checkCallerAbi("qd_tree_expand_best_first", c.abi_version);
+        break :blk .{
+            .acceptance = .{
+                .fitted = c.fitted != 0,
+                .slope = c.slope,
+                .bias = c.bias,
+            },
+        };
+    } else .{};
+
+    const stop_slice: []const i32 = if (stop_len == 0)
+        &.{}
+    else if (stop_tokens) |sp|
+        sp[0..stop_len]
+    else
+        return error.InvalidArg;
+
+    var cand_slice: []const i32 = &.{};
+    var prob_slice: []const f32 = &.{};
+    if (depth_cap > 0 and top_k > 0) {
+        const cands_need = std.math.mul(usize, depth_cap, top_k) catch return error.InvalidShape;
+        const probs_need = std.math.mul(usize, cands_need, top_k) catch return error.InvalidShape;
+        const cp = cand_tokens orelse return error.InvalidArg;
+        const pp = edge_probs orelse return error.InvalidArg;
+        cand_slice = cp[0..cands_need];
+        prob_slice = pp[0..probs_need];
+    }
+
+    drafters_mod.expandBestFirstTree(
+        anchor_token,
+        cand_slice,
+        prob_slice,
+        depth_cap,
+        top_k,
+        budget,
+        calib,
+        stop_slice,
+        dst,
+    ) catch |err| return fromDrafterErr(err);
+    return QD_OK;
+}
+
 fn verifyPhiloxUniformImpl(request_id: u64, round_id: u64, sub_index: u32) f32 {
     const rng = verify_mod.Philox4x32.init(.{ .request_id = request_id, .round_id = round_id });
     return rng.uniformF32(sub_index);
@@ -886,6 +998,57 @@ fn plannerAllocateSplashTreeImpl(
         .depths = topo.depths,
         .rank_in_parent = topo.rank_in_parent,
         .reach_prob = topo.reach_prob,
+    };
+    return QD_OK;
+}
+
+fn plannerSetDflash2PriorImpl(raw: ?*QdPlanner) ApiError!c_int {
+    const p: *planner_mod.SpecPlanner = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    p.budget = planner_mod.VerifyBudget.initWithPrior(.dflash2);
+    return QD_OK;
+}
+
+fn plannerRecordTreeOutcomeImpl(
+    raw: ?*QdPlanner,
+    raw_tree: ?*const QdTree,
+    target_tokens: ?[*]const i32,
+    target_len: usize,
+    is_sampled: bool,
+) ApiError!c_int {
+    const p: *planner_mod.SpecPlanner = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const t: *const tree_mod.TreeDraft = @ptrCast(@alignCast(raw_tree orelse return error.InvalidArg));
+    if (t.len == 0) return error.Empty;
+    for (t.slice(), 0..) |node, row| {
+        if (row == 0) {
+            if (node.parent != null) return error.InvalidTree;
+        } else {
+            const parent = node.parent orelse return error.InvalidTree;
+            if (parent >= row) return error.InvalidTree;
+        }
+    }
+    const target_slice: []const i32 = if (target_len == 0)
+        &.{}
+    else if (target_tokens) |tp|
+        tp[0..target_len]
+    else
+        return error.InvalidArg;
+    const added = p.recordTreeOutcome(t, target_slice, is_sampled);
+    return @intCast(added);
+}
+
+fn plannerGetCalibParamsImpl(
+    raw: ?*const QdPlanner,
+    is_sampled: bool,
+    out_params: ?*QdCalibParams,
+) ApiError!c_int {
+    const p: *const planner_mod.SpecPlanner = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const dst = out_params orelse return error.InvalidArg;
+    const cp = p.budget.params(is_sampled);
+    dst.* = .{
+        .slope = cp.slope,
+        .bias = cp.bias,
+        .fitted = @intFromBool(cp.fitted),
+        .abi_version = QD_ABI_VERSION,
     };
     return QD_OK;
 }
@@ -1597,6 +1760,40 @@ pub export fn qd_tree_fill_gdn_table(
     return Err.callStatus("qd_tree_fill_gdn_table", mapApiErr, treeFillGdnTableImpl, .{ raw, out_table, cap });
 }
 
+pub export fn qd_tree_fill_caps(
+    raw: ?*const QdTree,
+    out_caps: ?[*]f32,
+    cap: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_tree_fill_caps", mapApiErr, treeFillCapsImpl, .{ raw, out_caps, cap });
+}
+
+pub export fn qd_tree_expand_best_first(
+    anchor_token: i32,
+    cand_tokens: ?[*]const i32,
+    edge_probs: ?[*]const f32,
+    depth_cap: usize,
+    top_k: usize,
+    budget: ?*const QdTreeBudget,
+    calib: ?*const QdCalibParams,
+    stop_tokens: ?[*]const i32,
+    stop_len: usize,
+    out_tree: ?*QdTree,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_tree_expand_best_first", mapApiErr, treeExpandBestFirstImpl, .{
+        anchor_token,
+        cand_tokens,
+        edge_probs,
+        depth_cap,
+        top_k,
+        budget,
+        calib,
+        stop_tokens,
+        stop_len,
+        out_tree,
+    });
+}
+
 // ── Verify Exports (`qd_verify_*`) ───────────────────────────────────────────
 
 pub export fn qd_verify_philox_uniform(request_id: u64, round_id: u64, sub_index: u32) callconv(.c) f32 {
@@ -1744,6 +1941,38 @@ pub export fn qd_planner_allocate_splash_tree(
         depth_probs_len,
         is_sampled,
         out_budget,
+    });
+}
+
+pub export fn qd_planner_set_dflash2_prior(raw: ?*QdPlanner) callconv(.c) c_int {
+    return Err.callStatus("qd_planner_set_dflash2_prior", mapApiErr, plannerSetDflash2PriorImpl, .{raw});
+}
+
+pub export fn qd_planner_record_tree_outcome(
+    raw: ?*QdPlanner,
+    raw_tree: ?*const QdTree,
+    target_tokens: ?[*]const i32,
+    target_len: usize,
+    is_sampled: bool,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_planner_record_tree_outcome", mapApiErr, plannerRecordTreeOutcomeImpl, .{
+        raw,
+        raw_tree,
+        target_tokens,
+        target_len,
+        is_sampled,
+    });
+}
+
+pub export fn qd_planner_get_calib_params(
+    raw: ?*const QdPlanner,
+    is_sampled: bool,
+    out_params: ?*QdCalibParams,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_planner_get_calib_params", mapApiErr, plannerGetCalibParamsImpl, .{
+        raw,
+        is_sampled,
+        out_params,
     });
 }
 

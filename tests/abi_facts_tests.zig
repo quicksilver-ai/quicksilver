@@ -1252,6 +1252,8 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_PROPOSAL_Q_ROWS), @as(u64, c_qd.QD_PROPOSAL_Q_ROWS));
     try std.testing.expectEqual(@as(u64, qd.MAX_TREE_NODES), @as(u64, c_qd.QD_MAX_TREE_NODES));
     try std.testing.expectEqual(@as(u64, qd.planner.MAX_TRACKED_DEPTH), @as(u64, c_qd.QD_MAX_TRACKED_DEPTH));
+    try std.testing.expectEqual(@as(u64, qd.SPLASH_TREE_CHILDREN), @as(u64, c_qd.QD_SPLASH_TREE_CHILDREN));
+    try std.testing.expectEqual(@as(u64, qd.SPLASH_TARGET_VERIFY_ROWS), @as(u64, c_qd.QD_SPLASH_TARGET_VERIFY_ROWS));
     try std.testing.expectEqual(@as(u64, qd.MAX_POOL_SLOTS), @as(u64, c_qd.QD_MAX_POOL_SLOTS));
     try std.testing.expectEqual(@as(usize, qb.MAX_BATCH_SIZE), qd.MAX_POOL_SLOTS);
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_HANDLE_INVALID), @as(u64, c_qd.QD_HANDLE_INVALID));
