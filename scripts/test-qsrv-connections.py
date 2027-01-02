@@ -6,6 +6,7 @@
 - A client that sends its whole body first gets every refusal.
 - Clients that never read lose their slots after the write limit of 60 s.
 - A stop ends the process with an error 15 s after the first signal when the engine never finishes a request.
+- Without a free file for the pipe of its stop signals, qsrv ends with a named error before it serves (#2090).
 
 The cases run at the same time, so the test takes a little longer than the write limit.
 Usage: scripts/test-qsrv-connections.py <path-to-qsrv>
@@ -48,18 +49,33 @@ TOKENIZER = {
 }
 
 # Accepts every request and never finishes one. Its stderr line tells the test that a request has arrived.
+# With CONN_TEST_FREE_FDS=<n>, open takes every free file but n and keeps them.
 ENGINE = r"""
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "quickengine.h"
 static uint8_t g_engine = 1;
+static int g_held[4096];
 static QsVerdict ok(void) { QsVerdict v; memset(&v, 0, sizeof(v)); return v; }
 static bool probe(QsStr dir, QsStr config, QsVerdict* out) { (void)dir; (void)config; *out = ok(); return true; }
 static QsVerdict load_bytes(const QsOpen* o, uint64_t* bytes) { (void)o; *bytes = 64; return ok(); }
+static void hold_files(void) {
+  const char* free_text = getenv("CONN_TEST_FREE_FDS");
+  if (!free_text) return;
+  int held = 0;
+  while (held < 4096) {
+    int fd = dup(2);
+    if (fd < 0) break;
+    g_held[held++] = fd;
+  }
+  for (int left = atoi(free_text); left > 0 && held > 0; left--) close(g_held[--held]);
+}
 static void* open_engine(const QsOpen* o, QsInfo* info, QsVerdict* out) {
   (void)o;
+  hold_files();
   memset(info, 0, sizeof(*info));
   info->size = sizeof(QsInfo);
   info->vocab_size = 16;
@@ -99,17 +115,21 @@ int qs_engine_plugin_init_v2(QsEngine* out, uint32_t cap, uint32_t* written) {
 """
 
 
+def start_qsrv(qsrv, work, log_path, *flags, prefix=(), extra_env=None):
+    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
+    env.update(QUICKDEVICE_FILE=os.path.join(work, "device.yaml"), QUICKSILVER_ENDPOINT="metal", **(extra_env or {}))
+    argv = [qsrv, "--engine", os.path.join(work, "engine.so"), "--model", os.path.join(work, "model")]
+    with open(log_path, "wb") as log:
+        return subprocess.Popen(
+            [*prefix, *argv, "--host", "127.0.0.1", "--port", "0", *flags],
+            cwd=os.path.join(work, "empty"), env=env, stdout=log, stderr=log,
+        )
+
+
 class Server:
     def __init__(self, qsrv, work, name, *flags):
         self.log_path = os.path.join(work, name + ".log")
-        env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
-        env.update(QUICKDEVICE_FILE=os.path.join(work, "device.yaml"), QUICKSILVER_ENDPOINT="metal")
-        argv = [qsrv, "--engine", os.path.join(work, "engine.so"), "--model", os.path.join(work, "model")]
-        with open(self.log_path, "wb") as log:
-            self.process = subprocess.Popen(
-                argv + ["--host", "127.0.0.1", "--port", "0", *flags],
-                cwd=os.path.join(work, "empty"), env=env, stdout=log, stderr=log,
-            )
+        self.process = start_qsrv(qsrv, work, self.log_path, *flags)
         self.port = int(self.wait_log(r"listening=127\.0\.0\.1:(\d+)").group(1))
 
     def log(self):
@@ -217,6 +237,34 @@ def case_stop_with_a_hung_engine(qsrv, work):
         server.kill()
 
 
+def case_no_file_for_the_stop_signals(qsrv, work):
+    # The engine leaves `free` files; the listener and the wake pipe of the server take 3 of them, the stop pipe 2 more.
+    # A hard limit of 64 keeps qsrv from raising its own limit above the files that the engine holds.
+    for free in range(9):
+        log_path = os.path.join(work, f"free-fds-{free}.log")
+        process = start_qsrv(qsrv, work, log_path, prefix=("/bin/sh", "-c", 'ulimit -n 64 && exec "$@"', "sh"),
+                             extra_env={"CONN_TEST_FREE_FDS": str(free)})
+        try:
+            end = time.monotonic() + 20
+            while process.poll() is None and time.monotonic() < end:
+                with open(log_path, encoding="utf-8", errors="replace") as f:
+                    if "listening=" in f.read():
+                        break
+                time.sleep(0.05)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        if "qsrv: cannot set up the stop signals" in log:
+            assert process.returncode == 1, f"expected exit code 1, got {process.returncode}:\n{log}"
+            assert "listening=" not in log, log
+            return
+        assert "listening=" not in log, f"qsrv listens with {free} free files but never named the stop signals:\n{log}"
+    raise AssertionError("qsrv did not reach the stop signals with up to 8 free files")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -236,7 +284,7 @@ def main():
              "-o", os.path.join(work, "engine.so"), os.path.join(work, "engine.c")],
             check=True,
         )
-        cases = [case_refusals, case_clients_that_never_read, case_stop_with_a_hung_engine]
+        cases = [case_refusals, case_clients_that_never_read, case_stop_with_a_hung_engine, case_no_file_for_the_stop_signals]
         failed = False
         with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
             for case, result in [(c, pool.submit(c, qsrv, work)) for c in cases]:

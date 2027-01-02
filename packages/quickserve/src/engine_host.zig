@@ -656,6 +656,7 @@ pub const EngineHost = struct {
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
         if (!table.validate(image_opt)) {
+            if (out_verdict) |ov| ov.* = qe.Verdict.refuse(.unsupported, "the engine table has a wrong size or version, or a slot that is empty or is not a function of the engine");
             return error.InvalidEngineAbi;
         }
 
@@ -949,12 +950,12 @@ pub const EngineHost = struct {
         var budget_setter: ?BudgetSetter = null;
         const table = blk: {
             errdefer library.closeUnused();
+            errdefer if (out_verdict) |ov| {
+                ov.* = qe.Verdict.named(.unsupported, why.message());
+            };
             if (cfg.memory_budget != 0) budget_setter = try library.budgetSetter(&why);
             const abi = library.findAbi(&why) catch |err| switch (err) {
-                error.LegacyEngineAbi => {
-                    if (out_verdict) |ov| ov.* = qe.Verdict.named(.unsupported, why.message());
-                    return error.InvalidEngineAbi;
-                },
+                error.LegacyEngineAbi => return error.InvalidEngineAbi,
                 else => |e| return e,
             };
             break :blk try library.readTable(abi, &why);

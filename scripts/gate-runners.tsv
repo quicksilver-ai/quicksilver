@@ -53,6 +53,7 @@ scripts/test-adapters.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:s
 scripts/test-build-dir-watch.sh	ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
+scripts/test-check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	-
 scripts/test-check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-consumer-fixture.sh	ci:ci.yml:macos-ci:package-graph	always	ci	-

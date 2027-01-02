@@ -5,7 +5,7 @@
 `qpk publish --check` looks at a package inside our repository, where its neighbours are always there. Here
 each library comes from a local release that a test key signs, with the files of the last commit and no
 ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`. The
-builds have no network.
+builds have no network. If the package says how an install builds it, qpk must do that.
 A package whose ranges also allow older public versions of our libraries is built a second time, with the
 lowest ones: if it needs something newer, its range must say so.
 Usage: test-qpk-other-repository.py [--all | package ...]
@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -137,8 +138,11 @@ class Package:
         self.repository: "tuple[str, str] | None" = None
         # How a project asks for it. qpk gives a package with `standalone: false` only as source.
         self.entry = f"    repo: {SLUG}\n    subdir: {folder}\n    version: \"^{self.version}\"\n"
+        # Whether an install builds it.
+        self.is_built = re.search(r"^entrypoints:\n(?:(?: .*)?\n)*?    build: ", text, re.M) is not None
         if fields.get("standalone") == "false":
             self.entry += "    source_only: true\n"
+            self.is_built = False
 
 
 def zon(name: str, dependencies: str) -> str:
@@ -187,7 +191,7 @@ def packages_at_the_top(h, work: Path, qsyaml: Package) -> list[Package]:
     for how, line in (("as source", "source_only: true"), ("built by qpk", 'build: "zig build && rm -rf zig-out .zig-cache"')):
         p = Package(manifest, "")
         p.label, p.repository = f"a package at the top of its repository, {how}", ("acme/top", str(folder))
-        p.entry = f"    repo: acme/top\n    rev: {commit}\n    {line}\n"
+        p.entry, p.is_built = f"    repo: acme/top\n    rev: {commit}\n    {line}\n", "build:" in line
         found.append(p)
     return found
 
@@ -236,7 +240,12 @@ class Public:
         tag = f"{p.prefix}-v{'.'.join(map(str, version))}"
         ref = f"refs/public/{tag}"
         if self.h.run_cmd(["git", "for-each-ref", ref], cwd=self.source).stdout == "":
-            self.h.run_cmd(["git", "fetch", "-q", "--depth", "1", "--no-tags", self.url, f"refs/tags/{tag}:{ref}"], cwd=self.source)
+            # git stops with "shallow file has changed since we read it" if another git process writes that file at the
+            # same moment. The fetch changes nothing else, so it can run again.
+            for last in (False, False, True):
+                if self.h.run_cmd(["git", "fetch", "-q", "--depth", "1", "--no-tags", self.url, f"refs/tags/{tag}:{ref}"], cwd=self.source, check=last).returncode == 0:
+                    break
+                time.sleep(2)
         commit = self.h.run_cmd(["git", "rev-parse", f"{ref}^{{commit}}"], cwd=self.source).stdout.strip()
         old = Package(self.h.run_cmd(["git", "show", f"{commit}:{p.folder}/quickpack.yaml"], cwd=self.source).stdout, p.folder)
         old.commit = commit
@@ -331,7 +340,8 @@ def write_project(app: Path, p: Package) -> None:
 
 
 def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
-    user = work / "users" / p.label.replace(" ", "-")
+    # No comma: clang takes one in a path after -Wl as the end of the path.
+    user = work / "users" / p.label.replace(",", "").replace(" ", "-")
     app, home = user / "app", user / "home"
     home.mkdir(parents=True)
     write_project(app, p)
@@ -346,13 +356,19 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
         slug, folder = p.repository
         env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1=f"url.file://{folder}.insteadOf", GIT_CONFIG_VALUE_1=f"https://github.com/{slug}.git")
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
-    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install", "--offline"), ("install", "--frozen"))]
+    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
+    if p.is_built:
+        # Only a plain install after `qpk lock` builds. From then on the lock says so, and the second build needs no
+        # network. Without --rebuild, qpk would take the finished build of the first one.
+        steps.append([qpk, "install", "--offline", "--rebuild", *endpoint])
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
-        builds = cmd[0] == "zig" or "--offline" in cmd
-        r = subprocess.run([*(offline if builds else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
-        if r.returncode == 0:
-            continue
+        alone = cmd[0] == "zig" or "--offline" in cmd
+        r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
         text = (r.stdout + r.stderr).strip()
+        if r.returncode == 0:
+            if p.is_built and cmd[1:2] == ["install"] and "--frozen" not in cmd and f"qpk: building '{p.name}'" not in text:
+                return False, f"FAIL: {p.label}: qpk {' '.join(cmd[1:])} did not build it"
+            continue
         known = BROKEN.get(p.name)
         if known and cmd[0] == "zig" and known in text:
             return True, f"KNOWN: {p.name} does not build in another repository yet: {known}"
@@ -369,6 +385,8 @@ def main() -> int:
     # The user's git config (hooks, signing program) must not reach the test's repositories.
     os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    # Else git leaves a process behind that tidies the repository while the next command uses it.
+    os.environ.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false", GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
     packages, wanted = read_packages(h), sys.argv[1:]
     if wanted == ["--all"]:
         wanted = [p.name for p in packages]

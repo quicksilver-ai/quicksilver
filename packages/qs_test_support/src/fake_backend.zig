@@ -66,6 +66,7 @@ pub const FakeBackend = struct {
     var w_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
     var w_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
     var w_stop: bool = false;
+    var w_paused: bool = false;
     var w_queue: [256]*FakeCb = undefined;
     var w_head: usize = 0;
     var w_tail: usize = 0;
@@ -98,6 +99,7 @@ pub const FakeBackend = struct {
         w_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         w_cv = std.c.PTHREAD_COND_INITIALIZER;
         w_stop = false;
+        w_paused = false;
         w_head = 0;
         w_tail = 0;
     }
@@ -113,7 +115,7 @@ pub const FakeBackend = struct {
             {
                 _ = std.c.pthread_mutex_lock(&w_mu);
                 defer _ = std.c.pthread_mutex_unlock(&w_mu);
-                while (w_head == w_tail and !w_stop) {
+                while ((w_head == w_tail or w_paused) and !w_stop) {
                     _ = std.c.pthread_cond_wait(&w_cv, &w_mu);
                 }
                 if (w_head < w_tail) {
@@ -155,6 +157,22 @@ pub const FakeBackend = struct {
             return Error.OutOfMemory;
         }
         return th;
+    }
+
+    /// Command buffers committed from now on stay in flight until `resumeWorker` or `stopWorker`.
+    pub fn pauseWorker() void {
+        setPaused(true);
+    }
+
+    pub fn resumeWorker() void {
+        setPaused(false);
+    }
+
+    fn setPaused(paused: bool) void {
+        _ = std.c.pthread_mutex_lock(&w_mu);
+        defer _ = std.c.pthread_mutex_unlock(&w_mu);
+        w_paused = paused;
+        _ = std.c.pthread_cond_broadcast(&w_cv);
     }
 
     pub fn stopWorker(th: std.c.pthread_t) void {

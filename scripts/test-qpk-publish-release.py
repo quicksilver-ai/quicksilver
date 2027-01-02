@@ -2029,6 +2029,22 @@ def main():
         assert f"prebuilt_asset: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_receipt, t14_receipt
         run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
 
+        # #2090: the last dependency is taken out of quickpack.yaml by hand, and the old lock is committed with it.
+        no_deps = os.path.join(work, "consumer-t14-no-deps")
+        os.makedirs(no_deps)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.lock"), os.path.join(no_deps, "quickpack.lock"))
+        Path(no_deps, "quickpack.yaml").write_text(Path(consumer_t14, "quickpack.yaml").read_text().split("libs:\n")[0])
+        Path(no_deps, "LICENSE").write_text(APACHE_TEXT)
+        run_cmd(["git", "init", "-q", "-b", "main"], cwd=no_deps)
+        run_cmd(["git", "add", "-A"], cwd=no_deps)
+        run_cmd(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "-m", "no dependencies"], cwd=no_deps)
+        run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/consumer.git"], cwd=no_deps)
+        r_no_deps = run_cmd([qpk, "publish", "--check", "--endpoint", "cpu"], cwd=no_deps, env=t14_env, check=False)
+        assert r_no_deps.returncode != 0, r_no_deps.stdout + r_no_deps.stderr
+        assert "still has dependency 'pkg-prebuilt'" in r_no_deps.stderr and "qpk lock" in r_no_deps.stderr, r_no_deps.stderr
+        assert "error: ResolutionDrift" in r_no_deps.stderr, r_no_deps.stderr
+
         # Verify `toolchain` was stripped from emitted release.json if present (and verify T15a adds one).
         pub_rj_text = open(state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"]).read()
         assert '"toolchain"' not in pub_rj_text, pub_rj_text
@@ -2862,7 +2878,8 @@ def main():
         print("PASS T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME ready-built install, D2 third-party fallback, tampered-sig & ambiguous fail-closed, and no-match source fallback")
 
         # ── T18 (#1836): a ready-built package whose entrypoint also has a build command ──
-        # No build runs for it, so the lock section stays no-build and `install` must not mark it as built.
+        # A plain install marks it as built, although no build runs here: the lock is the same on every machine, and
+        # one without an archive must build it.
         ep_manifest = (
             "package:\n"
             "  name: pkg-ep\n"
@@ -2935,8 +2952,32 @@ def main():
             project, env = ep_project(case, yaml)
             ep_run(case, project, env, steps)
             lock_text = open(os.path.join(project, "quickpack.lock")).read()
-            if "build_mode: no-build" not in lock_text or "built: true" in lock_text:
-                ep_failures.append(f"{case}: a ready-built package is marked as built:\n{lock_text}")
+            if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 1:
+                ep_failures.append(f"{case}: the lock does not say that the package has a build:\n{lock_text}")
+
+        # Only a source, and a lock without builds: a library that is not there is an error, and the package is named.
+        lib_pkg = os.path.join(work, "t18-library")
+        os.makedirs(lib_pkg)
+        with open(os.path.join(lib_pkg, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: has-library\n  version: 0.1.0\n  license: Apache-2.0\nentrypoints:\n  default:\n"
+                    "    library: zig-out/lib/libhas{ext}\n    build: make\n")
+        with open(os.path.join(lib_pkg, "LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        lib_yaml = ep_yaml.split("libs:")[0] + f"libs:\n  has-library:\n    source: path\n    path: {lib_pkg}\n"
+        for case, yaml, first in (
+            ("library-new", lib_yaml, ["lock"]), ("library-there", lib_yaml, ["install", "--no-build"]),
+            ("library-source", lib_yaml + "    source_only: true\n", ["lock"]),
+        ):
+            project, env = ep_project(case, yaml)
+            ep_run(case, project, env, (first,))
+            if case == "library-source":
+                ep_run(case, project, env, (["install", "--frozen"], ["install", "--frozen"]))
+                continue
+            for how in ("--frozen", "--offline"):
+                r = run_cmd([qpk, "install", how, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+                if r.returncode == 0 or "'has-library' is installed without its library" not in r.stderr or "error: NotBuilt" not in r.stderr:
+                    ep_failures.append(f"{case}: qpk install {how}: rc {r.returncode}: {r.stderr.strip()[-400:]}")
+            ep_run(case, project, env, (["install", "--frozen", "--no-build"],))
 
         # A build of another package puts the whole section into build mode. Then both entries are marked.
         local_pkg = os.path.join(work, "t18-local")

@@ -1,6 +1,6 @@
 # Citations
 
-Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.1**.
+Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.2**.
 
 ## Summary
 

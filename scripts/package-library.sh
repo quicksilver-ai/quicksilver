@@ -125,7 +125,9 @@ git archive --format=tar "$commit:$folder" | tar -xf - -C "$pkg_root"
 cp LICENSE "$pkg_root/LICENSE"
 [[ ! -e "$pkg_root/zig-out" ]] || fail "$folder has a zig-out in git"
 
-# The command that an install without this archive runs, for one fixed target.
+# The command that an install without this archive runs, for one fixed target. Without -Dcpu, zig builds for the
+# baseline processor of that target, on x86_64 without AVX2. That is on purpose: qpk does not check the processor, and
+# these general libraries must run on every computer of the target.
 read -r -a words <<< "${build#zig }"
 (cd "$folder" && "$zig" "${words[@]}" "-Dtarget=$triple" --prefix "$stage/build-out")
 built="$stage/build-out/${library#zig-out/}"

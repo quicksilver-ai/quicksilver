@@ -1167,10 +1167,12 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
 test "engine_host: rejects invalid ABI version and size" {
     var bad_ver = fake_engine_table;
     bad_ver.version = 99;
+    var verdict: qe.Verdict = .{};
     try std.testing.expectError(
         error.InvalidEngineAbi,
-        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, null),
+        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, &verdict),
     );
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "wrong size or version") != null);
 
     var bad_sz = fake_engine_table;
     bad_sz.size = 8;
@@ -1517,6 +1519,26 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"message\":\"the loaded model does not support presence_penalty; leave it out or set it to 0\",\"type\":\"invalid_request_error\",\"param\":\"presence_penalty\"") != null);
+    }
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"repetition_penalty\":1.2}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"repetition_penalty\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "set it to 1") != null);
+    }
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logit_bias\":{\"0\":5}}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"logit_bias\"") != null);
+    }
+    // A logit_bias whose biases are all 0 is neutral, so it needs no capability.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logit_bias\":{\"0\":0,\"1\":0.0}}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
     }
 
     // Capability refusal: logprobs unsupported -> 400
@@ -1525,6 +1547,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"logprobs\"") != null);
     }
 
     // Engine busy -> 429
@@ -2616,6 +2639,10 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         // Capability check against engine Caps
         try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repeat_penalty = 1.1 }) != null);
         try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repeat_penalty = 1.1 }) == null);
+        try std.testing.expectEqualStrings(
+            "the loaded model does not support frequency_penalty; leave it out or set it to 0",
+            qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .frequency_penalty = 0.5 }).?.message,
+        );
     }
 
     // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)
@@ -2845,7 +2872,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     // 1b. #896 negative checks:
     //   - Legacy `qs_engine_v1`-only plugin is refused by presence-only check (InvalidEngineAbi)
     //     WITHOUT running any plugin function.
-    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi + verdict cleared.
+    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi, the verdict names the versions.
     //   - `qs_engine_plugin_init_v2` with a writable-data vtable slot -> InvalidEngineAbi via acceptCode.
     const legacy_qs_src =
         \\#include <stdint.h>
@@ -2892,8 +2919,10 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.InvalidEngineAbi,
         qs.EngineHost.openDynamic(gpa, bad_abi_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    const bad_abi_why = try std.fmt.allocPrint(gpa, " and version {d}; qsrv needs ", .{qe.version + 99});
+    defer gpa.free(bad_abi_why);
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), bad_abi_why) != null);
 
     const data_slot_src = try std.fmt.allocPrint(gpa,
         \\#include <stdint.h>
@@ -2928,7 +2957,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         qs.EngineHost.openDynamic(gpa, data_slot_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
 
-    // Pre-dlopen (EngineLoadFailed) and missing symbol (EngineSymbolNotFound) clear verdict.
+    // Pre-dlopen (EngineLoadFailed) clears the verdict; a missing symbol (EngineSymbolNotFound) names it.
     try std.testing.expectError(
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
@@ -2954,8 +2983,8 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.EngineSymbolNotFound,
         qs.EngineHost.openDynamic(gpa, nosym_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    try std.testing.expectEqualStrings("the library does not export " ++ qe.init_symbol, verdict.whySlice());
 
     // 2. Successful copy-out v2 openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
     //    and openDynamic must refuse FIFOs / directories / @rpath / bare names via plugin_boundary.open.
@@ -8934,6 +8963,29 @@ test "connection (#1969): a client over the connection limit that sends its whol
     }
 }
 
+test "connection (#2090): the 503 of a refused connection carries the code of its reason" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{});
+    defer server.stop();
+
+    for ([_]struct { reason: []const u8, code: []const u8 }{
+        .{ .reason = "server is shutting down", .code = "\"code\":\"server_shutting_down\"" },
+        .{ .reason = "too many concurrent connections", .code = "\"code\":\"server_busy\"" },
+    }) |c| {
+        const pair = try ConnPair.open();
+        const client: ConnClient = .{ .fd = pair.client_fd };
+        defer client.close();
+        // The server owns and closes its end; the client sends nothing, so the answer ends at once.
+        server.srv.refuse(pair.server_fd, c.reason);
+        _ = std.c.shutdown(client.fd, std.posix.SHUT.WR);
+        const raw = try client.readAll(5_000);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, c.code) != null);
+    }
+}
+
 test "connection (#1969): a slow HTTP/1.0 client gets its whole stream" {
     const gpa = std.testing.allocator;
     // Larger than the socket buffers, so the end of the stream still waits at the server when qsrv has written it.
@@ -10476,7 +10528,10 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
         const res = qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
         switch (res) {
             .ok => return error.TestUnexpectedResult,
-            .err => |e| try std.testing.expectEqual(std.http.Status.service_unavailable, e.status),
+            .err => |e| {
+                try std.testing.expectEqual(std.http.Status.service_unavailable, e.status);
+                try std.testing.expectEqualStrings("server_shutting_down", e.code orelse "");
+            },
         }
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_shutting_down running=1 waiting=3\n") != null);
     }
@@ -10563,6 +10618,7 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
             try got_503.appendSlice(gpa, tmp[0..@intCast(rc)]);
         }
         try std.testing.expect(std.mem.startsWith(u8, got_503.items, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, got_503.items, "\"code\":\"server_shutting_down\"") != null);
         {
             sink.mu.lockUncancelable(io);
             defer sink.mu.unlock(io);

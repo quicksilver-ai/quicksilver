@@ -24,7 +24,7 @@ qpk install -g qwen4
 qsrv qwen4
 ```
 
-`qsrv` 0.1.3 first lists the serving recipes: press Enter to take the one for your Mac. At the first start, it then offers the largest Qwen4 weight pack that fits the memory of your Mac: answer `y`, and it downloads the pack from Hugging Face. The third command puts `~/.local/bin` on `PATH` in this terminal; new terminals have it already. The [quickpack README](packages/quickpack/README.md#install) explains the first three commands, and the [quickserve README](packages/quickserve/README.md#with-a-real-model) the last three.
+`qsrv` starts with the serving recipe for your Mac. At the first start, it offers the largest Qwen4 weight pack that fits the memory of your Mac: answer `y`, and it downloads the pack from Hugging Face. The third command puts `~/.local/bin` on `PATH` in this terminal; new terminals have it already. The [quickpack README](packages/quickpack/README.md#install) explains the first three commands, and the [quickserve README](packages/quickserve/README.md#with-a-real-model) the last three.
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
