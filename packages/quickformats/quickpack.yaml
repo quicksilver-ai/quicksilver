@@ -1,8 +1,8 @@
 package:
   name: quickformats
-  version: 0.1.2
+  version: 0.1.3
   kind: lib
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   description: "Weight-format transforms and containers (Hadamard FWHT, GGUF v2/v3 reader and writer) shared across the Quicksilver ecosystem"
 
 scripts:
