@@ -81,6 +81,11 @@ pub const KernelGroup = enum {
     mlx_abi,
 };
 
+/// The oldest macOS that the precompiled Metal kernels support, and with them the libraries that hold them. The compiler
+/// always gets it. Without it, a kernel is for the macOS of the SDK, and every older macOS refuses it.
+/// The packaging scripts read it from this line (`qs_pkg_min_macos` in `scripts/package-lib.sh`).
+pub const MIN_MACOS = "27.0";
+
 /// Metal language standard declared per compilation unit.
 pub const MetalStd = enum {
     metal3_2,
@@ -93,11 +98,9 @@ pub const MetalStd = enum {
         };
     }
 
-    pub fn minOsFlag(self: MetalStd) []const u8 {
-        return switch (self) {
-            .metal3_2 => "-mmacosx-version-min=15.0",
-            .metal4_0 => "-mmacosx-version-min=26.0",
-        };
+    /// The same for every standard: one library holds kernels of both.
+    pub fn minOsFlag(_: MetalStd) []const u8 {
+        return "-mmacosx-version-min=" ++ MIN_MACOS;
     }
 
     /// Exact `MTLLanguageVersion` tag registered in the precompiled library table and passed
@@ -513,6 +516,14 @@ test "math_mode T1: MetalStd.langVer returns exact non-zero MTLLanguageVersion c
     try std.testing.expect(MetalStd.metal4_0.langVer() != 0);
     try std.testing.expectEqualStrings("-std=metal3.2", MetalStd.metal3_2.stdFlag());
     try std.testing.expectEqualStrings("-std=metal4.0", MetalStd.metal4_0.stdFlag());
+}
+
+test "math_mode: every Metal standard and math mode is compiled for MIN_MACOS" {
+    for (std.enums.values(MetalStd)) |metal_std| {
+        for (std.enums.values(MathMode)) |mode| {
+            try std.testing.expectEqualStrings("-mmacosx-version-min=27.0", metalCompileOptions(mode, metal_std).min_os_flag);
+        }
+    }
 }
 
 test "math_mode T1: spec covers every (mode, target) pair and fails closed on non-Metal mlx_safe" {

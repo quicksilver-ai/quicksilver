@@ -20,6 +20,9 @@ const FakeEngineMode = enum {
     hold_until_cancel,
     /// Waits for `fakeCancel` BEFORE emitting `prefilled` or any token, modeling a long GPU prefill.
     hold_prefill_until_cancel,
+    /// Waits for `releasePrefill` before `prefilled`. Goes on alone after `WAIT_TIMEOUT_MS`, so that a test that never
+    /// releases fails and does not hang.
+    hold_prefill_until_release,
     /// When `max_tokens > 4`, emits token 0 then waits for `releaseDisconnect()` and steps
     /// 1 token per reader decode until socket disconnect triggers `fakeCancel`. When
     /// `max_tokens <= 4` (used by full-completion workers in mixed concurrent tests), emits
@@ -61,6 +64,7 @@ const FakeEngineState = struct {
         disconnect_releases: u32 = 0,
         disconnect_consumed: u32 = 0,
         set_mode_waiters: u32 = 0,
+        prefill_released: bool = false,
     };
 
     gpa: Allocator,
@@ -78,6 +82,8 @@ const FakeEngineState = struct {
     /// always use `setMode(...)` (#1413).
     initial_mode: FakeEngineMode = .normal,
     model_name: []const u8 = "fake-llm",
+    /// Sent with every `prefilled` event.
+    prompt_logprobs: []const qe.Logprob = &.{},
 
     // Stress-test-only delay hooks (0 = disabled, used by #1413 slow-engine / slow-reader tests).
     prefill_delay_ns: u64 = 0,
@@ -242,6 +248,13 @@ const FakeEngineState = struct {
         self.mu.unlock(self.io);
     }
 
+    fn releasePrefill(self: *FakeEngineState) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.order.prefill_released = true;
+        self.cond.broadcast(self.io);
+    }
+
     fn expectNoWaitTimeout(self: *FakeEngineState) !void {
         self.mu.lockUncancelable(self.io);
         const lbl = self.order.wait_timeout_label;
@@ -376,11 +389,21 @@ const FakeEngineState = struct {
             self.io.sleep(std.Io.Duration.fromNanoseconds(@intCast(self.prefill_delay_ns)), .awake) catch {};
         }
 
-        const pre: qe.Event = .{
+        if (job.mode == .hold_prefill_until_release) {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const deadline = self.makeDeadline();
+            while (!self.order.prefill_released and !self.isJobCancelledLocked(job.id)) {
+                self.cond.waitTimeout(self.io, &self.mu, .{ .deadline = deadline }) catch break;
+            }
+        }
+
+        var pre: qe.Event = .{
             .kind = .prefilled,
             .prompt_tokens = job.prompt_len,
             .cached = self.forced_cached_tokens,
         };
+        pre.setLogprobs(self.prompt_logprobs);
         if (job.sink.event(job.sink.ctx, job.id, &pre) == .stop) {
             const fin: qe.Event = .{
                 .kind = .finished,
@@ -8259,6 +8282,125 @@ test "sse (#1796): a keep-alive comment that cannot be written cancels the engin
     try fake.expectNoWaitTimeout();
 }
 
+test "http (#1796): a streamed echo with logprobs gets keep-alive comments while the engine reads the prompt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .initial_mode = .hold_prefill_until_release,
+        .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        .prompt_logprobs = &.{ .{ .token = 'b', .logprob = -0.5 }, .{ .token = 'c', .logprob = -0.5 } },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ka-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+        .sse_keep_alive_ms = 2,
+    });
+    defer srv.deinit();
+    const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.bound_port) };
+    const client = try addr.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const body =
+        \\{"model":"ka-model","prompt":"abc","max_tokens":1,"echo":true,"logprobs":1,"stream":true}
+    ;
+    var wbuf: [1024]u8 = undefined;
+    var sw = client.writer(io, &wbuf);
+    try sw.interface.print("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    try sw.interface.flush();
+
+    var rbuf: [1024]u8 = undefined;
+    var sr = client.reader(io, &rbuf);
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(gpa);
+    while (std.mem.count(u8, seen.items, ": keep-alive\n\n") < 2) {
+        const avail = sr.interface.peekGreedy(1) catch break;
+        try seen.appendSlice(gpa, avail);
+        sr.interface.toss(avail.len);
+    }
+    try std.testing.expect(std.mem.count(u8, seen.items, ": keep-alive\n\n") >= 2);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "data: ") == null);
+
+    fake.releasePrefill();
+    while (true) {
+        const avail = sr.interface.peekGreedy(1) catch break;
+        try seen.appendSlice(gpa, avail);
+        sr.interface.toss(avail.len);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "\"text\":\"abc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "\"token_logprobs\":[null,-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "data: [DONE]") != null);
+}
+
+test "sse (#1796): a keep-alive comment that cannot be written ends the wait for the prompt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_prefill_until_cancel };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+
+    var in_r = std.Io.Reader.fixed("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
+    // Room for the head and some comments, then every write fails.
+    var out_buf: [512]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var srv = std.http.Server.init(&in_r, &out_w);
+    var req = try srv.receiveHead();
+
+    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &g_quiet_sink, .sse_keep_alive_ms = 2 })) {
+        .ok => |g| g,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer gen.deinit();
+    var stream_buf: [256]u8 = undefined;
+    var sse = qs.openai.SseStream.begin(&req, &gen, gpa, &stream_buf, .completions, "id-kp", 1700000000, "kp-model", false) orelse return error.TestUnexpectedResult;
+    defer sse.deinit();
+    try std.testing.expect(sse.waitPrefilled() == .client_disconnected);
+    sse.finish(.{ .disconnected = gen.cancelAndDrain() });
+    try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), ": keep-alive\n\n") != null);
+    try fake.expectNoWaitTimeout();
+}
+
+/// True if a function of `src` uses the engine's bridge or a wait of the generation directly after `SseStream.begin`. No
+/// keep-alive comment is sent during such a wait.
+fn waitsPastOpenStream(src: []const u8) !bool {
+    var pos = std.mem.indexOf(u8, src, "SseStream." ++ "begin(") orelse return error.NoStreamInSource;
+    while (true) {
+        const end = std.mem.indexOfPos(u8, src, pos, "\n}\n") orelse return error.NoFunctionEnd;
+        const rest = src[pos..end];
+        for ([_][]const u8{ "gen.wait", "gen.bridge" }) |direct| {
+            if (std.mem.indexOf(u8, rest, direct) != null) return true;
+        }
+        pos = std.mem.indexOfPos(u8, src, end, "SseStream." ++ "begin(") orelse return false;
+    }
+}
+
+test "sse (#1796): after SseStream.begin a handler waits for the engine only through the stream" {
+    try std.testing.expect(!try waitsPastOpenStream(@embedFile("openai.zig")));
+    try std.testing.expect(!try waitsPastOpenStream(@embedFile("chat_completions.zig")));
+
+    const open = "fn a() void {\n    gen.waitBefore();\n    var s = SseStream." ++ "begin(req);\n";
+    try std.testing.expect(!try waitsPastOpenStream(open ++ "    s.waitPrefilled();\n}\nfn b() void {\n    gen.bridge.next();\n}\n"));
+    try std.testing.expect(try waitsPastOpenStream(open ++ "    gen.waitPrefilled();\n}\n"));
+    try std.testing.expect(try waitsPastOpenStream(open ++ "}\n" ++ open ++ "    gen.bridge.next();\n}\n"));
+}
+
 /// Fails every allocation from the `fail_index`th one on, or from the moment a test sets `armed`.
 /// Unlike `std.testing.FailingAllocator` it refuses to grow in place, so whether the backing
 /// allocator could do so never moves an index: each growth is one allocation.
@@ -8742,6 +8884,11 @@ test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reas
 
 // ── The life of a connection (#1969) ────────────────────────────────────────
 
+/// The memory of each `ConnServer` and of the 256 client threads. The run under TSan does not look for leaks, the normal run
+/// of the same tests does: threads that wait for memory in `std.testing.allocator` try again without a pause, and with 256
+/// connections under TSan that takes all processors for minutes (#2458).
+const conn_gpa =if (builtin.sanitize_thread) std.heap.c_allocator else std.testing.allocator;
+
 /// A server with the fake engine, for tests of slow, stopped and normal clients.
 const ConnServer = struct {
     fake: FakeEngineState,
@@ -8756,7 +8903,7 @@ const ConnServer = struct {
 
     /// Every event of a stream repeats the model name, so a long name makes a large stream.
     fn startNamed(self: *ConnServer, model_name: []const u8, mode: FakeEngineMode, config: qs.ServerConfig) !void {
-        const gpa = std.testing.allocator;
+        const gpa = conn_gpa;
         const io = std.testing.io;
         self.fake = .{ .gpa = gpa, .io = io, .initial_mode = mode };
         g_fake_state = &self.fake;
@@ -8870,9 +9017,10 @@ const ConnClient = struct {
         timed_out: []u8,
     };
 
-    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors.
+    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors. The caller frees the
+    /// text with `conn_gpa`.
     fn readAllDetailed(self: ConnClient, timeout_ms: i32) !ReadOutcome {
-        const gpa = std.testing.allocator;
+        const gpa = conn_gpa;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         var buf: [2048]u8 = undefined;
@@ -10072,14 +10220,14 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
             const raw = switch (outcome) {
                 .eof => |buf| buf,
                 .timed_out => |buf| {
-                    defer std.testing.allocator.free(buf);
+                    defer conn_gpa.free(buf);
                     _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
                     _ = s.read_timeouts.fetchAdd(1, .acq_rel);
                     s.recordUnexpected(Shared.firstLine(buf, "<timed out, 0 bytes>"));
                     return;
                 },
             };
-            defer std.testing.allocator.free(raw);
+            defer conn_gpa.free(raw);
             _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
             if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
                 _ = s.ok_count.fetchAdd(1, .acq_rel);
@@ -10114,11 +10262,35 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     shared.gate_cond.broadcast(io);
     shared.gate_mu.unlock(io);
 
+    // What was done at the end of each 10 s, for a failure: it shows how far the requests came (#2458). A count that
+    // stands still is not enough to say that a wake-up was lost, threads that hold each other up look the same.
+    const Progress = struct { submitted: u32 = 0, finished: u32 = 0, answered: usize = 0 };
+    var progress: [ANSWER_LIMIT_MS / 10_000 + 1]Progress = @splat(.{});
+    var progress_len: usize = 0;
+    const burst_start_ms = testNowMs();
+    while (true) : (testSleepMs(50)) {
+        const answered = shared.ok_count.load(.acquire) + shared.status_503.load(.acquire) + shared.other_status.load(.acquire) +
+            shared.send_errors.load(.acquire) + shared.read_errors.load(.acquire) + shared.read_timeouts.load(.acquire);
+        const slot: usize = @intCast(@divFloor(testNowMs() - burst_start_ms, 10_000));
+        if (slot < progress.len) {
+            progress[slot] = .{
+                .submitted = server.fake.submit_count.load(.acquire),
+                .finished = server.fake.finished_count.load(.acquire),
+                .answered = answered,
+            };
+            progress_len = slot + 1;
+        }
+        if (answered == N) break;
+    }
+
     for (threads[0..spawned]) |t| t.join();
     spawned = 0;
     for (clients[0..opened]) |c| c.close();
     opened = 0;
 
+    errdefer for (progress[0..progress_len], 1..) |p, i| {
+        std.debug.print("  after {d} s: {d} sent to the engine, {d} finished in the engine, {d} clients done\n", .{ i * 10, p.submitted, p.finished, p.answered });
+    };
     errdefer std.debug.print(
         "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} timeouts={d} submits={d} slowest={d} ms first_unexpected=\"{s}\"\n",
         .{
@@ -11056,4 +11228,521 @@ test "http: /v1/completions echo+logprobs returns real prompt token_logprobs and
             try std.testing.expect(std.mem.indexOf(u8, r_part.body, "incomplete prompt logprobs") != null);
         }
     }
+}
+
+test "cli & diag: --request-memory-mb / --request-memory-total-mb validation and startup line" {
+    const gpa = std.testing.allocator;
+
+    const ok_args = try qs.cli.parseArgs(&.{ "--request-memory-mb", "64", "--request-memory-total-mb", "128" });
+    try std.testing.expectEqual(@as(?u64, 64), ok_args.request_memory_mb);
+    try std.testing.expectEqual(@as(?u64, 128), ok_args.request_memory_total_mb);
+
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--request-memory-mb", "0" }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--request-memory-total-mb", "0" }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--request-memory-mb", "256", "--request-memory-total-mb", "128" }));
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--request-memory-mb", "64", "--request-memory-mb", "64" }));
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--request-memory-total-mb", "128", "--request-memory-total-mb", "128" }));
+
+    const def_lim = qs.request_memory.resolveLimits(null, null, qs.http_server.DEFAULT_MAX_BODY_BYTES);
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_PER_REQUEST_LIMIT_MB, def_lim.perRequestMb());
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_TOTAL_LIMIT_MB, def_lim.totalMb());
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_TOTAL_LIMIT_MB / 2, def_lim.bodyMb());
+
+    const tot_only = qs.request_memory.resolveLimits(null, 64, qs.http_server.DEFAULT_MAX_BODY_BYTES);
+    try std.testing.expectEqual(@as(u64, 64), tot_only.perRequestMb());
+    try std.testing.expectEqual(@as(u64, 64), tot_only.totalMb());
+    try std.testing.expectEqual(@as(u64, 32), tot_only.bodyMb());
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try qs.diag.formatStartupReport(&aw.writer, .{
+        .engine = "builtin",
+        .abi_version = 2,
+        .name = "test",
+        .version = "0.1.0",
+        .model_dir = "./m",
+        .context_window = 4096,
+        .max_concurrent = 2,
+        .max_connections = 1024,
+        .request_memory_per_mb = def_lim.perRequestMb(),
+        .request_memory_total_mb = def_lim.totalMb(),
+        .request_memory_body_mb = def_lim.bodyMb(),
+        .caps = .{},
+        .load_s = 0.10,
+        .footprint_bytes = 1024,
+    });
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start request_memory=512MiB/req total=1024MiB body=512MiB\n") != null);
+}
+
+const GatedMemEngineState = struct {
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    gate_enabled: bool = false,
+    submitted: bool = false,
+    release: bool = false,
+    cancelled: bool = false,
+    stop_worker: bool = false,
+    pending_id: u64 = 0,
+    pending_prompt_len: u32 = 0,
+    pending_logprobs: u8 = 0,
+    pending_sink: qe.Sink = undefined,
+
+    fn open(_: *const qe.Open, out_info: *qe.Info, out_verdict: *qe.Verdict) callconv(.c) ?*anyopaque {
+        const st = g_gated_mem_state orelse {
+            out_verdict.* = qe.Verdict.refuse(.failed, "missing gated state");
+            return null;
+        };
+        out_info.* = .{
+            .caps = .{ .logprobs = true, .batches = true },
+            .context_window = 4096,
+            .vocab_size = 256,
+            .max_concurrent = 4,
+        };
+        out_verdict.* = qe.Verdict.ok;
+        return @ptrCast(st);
+    }
+
+    fn close(raw: *anyopaque) callconv(.c) void {
+        const st: *GatedMemEngineState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.release = true;
+        st.stop_worker = true;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+    }
+
+    fn emitCompletion(st: *GatedMemEngineState, id: u64, prompt_len: u32, logprobs: u8, sink: qe.Sink) void {
+        _ = st;
+        const pf: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
+        if (sink.event(sink.ctx, id, &pf) == .go) {
+            // Emit "okENDtail" as single-byte ASCII tokens so stop=["END"] cuts cleanly at "ok".
+            const bytes = "okENDtail";
+            var lp_buf: [2]qe.Logprob = .{
+                .{ .token = 'o', .logprob = -0.1 },
+                .{ .token = 'x', .logprob = -2.0 },
+            };
+            for (bytes) |b| {
+                var ev: qe.Event = .{ .kind = .tokens };
+                ev.setTokens(&.{b});
+                if (logprobs > 0) {
+                    lp_buf[0].token = b;
+                    ev.setLogprobs(lp_buf[0..@min(@as(usize, logprobs), lp_buf.len)]);
+                }
+                if (sink.event(sink.ctx, id, &ev) != .go) break;
+            }
+        }
+        const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .prompt_tokens = prompt_len };
+        _ = sink.event(sink.ctx, id, &fin);
+    }
+
+    fn workerMain(st: *GatedMemEngineState) void {
+        st.mu.lockUncancelable(st.io);
+        while (!st.submitted and !st.stop_worker) {
+            st.cond.waitUncancelable(st.io, &st.mu);
+        }
+        if (st.stop_worker and !st.submitted) {
+            st.mu.unlock(st.io);
+            return;
+        }
+        while (!st.release and !st.cancelled and !st.stop_worker) {
+            st.cond.waitUncancelable(st.io, &st.mu);
+        }
+        const id = st.pending_id;
+        const plen = st.pending_prompt_len;
+        const lps = st.pending_logprobs;
+        const sink = st.pending_sink;
+        st.mu.unlock(st.io);
+        emitCompletion(st, id, plen, lps, sink);
+    }
+
+    fn submit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+        const st: *GatedMemEngineState = @ptrCast(@alignCast(raw));
+        const plen: u32 = @intCast(req.prompt.len);
+        st.mu.lockUncancelable(st.io);
+        const gated = st.gate_enabled;
+        if (gated) {
+            st.pending_id = id;
+            st.pending_prompt_len = plen;
+            st.pending_logprobs = req.logprobs;
+            st.pending_sink = sink;
+            st.submitted = true;
+            st.cancelled = false;
+            st.cond.broadcast(st.io);
+            st.mu.unlock(st.io);
+            return qe.Verdict.ok;
+        }
+        st.mu.unlock(st.io);
+        emitCompletion(st, id, plen, req.logprobs, sink);
+        return qe.Verdict.ok;
+    }
+
+    fn cancel(raw: *anyopaque, _: u64) callconv(.c) void {
+        const st: *GatedMemEngineState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.cancelled = true;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+    }
+
+    fn probe(_: qe.Str, _: qe.Str, out: *qe.Verdict) callconv(.c) bool {
+        out.* = qe.Verdict.ok;
+        return true;
+    }
+    fn loadBytes(_: *const qe.Open, out: *u64) callconv(.c) qe.Verdict {
+        out.* = 0;
+        return qe.Verdict.ok;
+    }
+    fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+        out.* = .{};
+    }
+    fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+        out.* = .{};
+    }
+};
+
+var g_gated_mem_state: ?*GatedMemEngineState = null;
+
+const gated_mem_engine_table: qe.Engine = .{
+    .probe = GatedMemEngineState.probe,
+    .load_bytes = GatedMemEngineState.loadBytes,
+    .open = GatedMemEngineState.open,
+    .close = GatedMemEngineState.close,
+    .submit = GatedMemEngineState.submit,
+    .cancel = GatedMemEngineState.cancel,
+    .step = null,
+    .status = GatedMemEngineState.status,
+    .memory = GatedMemEngineState.memory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = null,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+test "http: request memory limits (413, 429, chunked, header-only + trickling isolation, post-submit free, running untouched)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const LocalHttp = struct {
+        fn post(a: Allocator, io_in: std.Io, p: u16, path: []const u8, body: []const u8) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const stream = try addr.connect(io_in, .{ .mode = .stream });
+            defer stream.close(io_in);
+            var wbuf: [1024]u8 = undefined;
+            var sw = stream.writer(io_in, &wbuf);
+            try sw.interface.print(
+                "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n",
+                .{ path, p, body.len },
+            );
+            try sw.interface.writeAll(body);
+            try sw.interface.flush();
+            return readWithPollTimeout(a, stream.socket.handle, 5000);
+        }
+    };
+
+    var st: GatedMemEngineState = .{ .io = io };
+    g_gated_mem_state = &st;
+    defer g_gated_mem_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &gated_mem_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "mem-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizer();
+    defer tok.deinit();
+
+    const MemLogCapture = struct {
+        gpa: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.buf.appendSlice(self.gpa, line) catch {};
+        }
+    };
+    var log_cap: MemLogCapture = .{ .gpa = gpa };
+    defer log_cap.buf.deinit(gpa);
+    var sink: qs.diag.LogSink = .{
+        .write_ctx = @ptrCast(&log_cap),
+        .write_fn = MemLogCapture.write,
+    };
+
+    // Tight limits: 8 KiB per-request, 16 KiB total, 8 KiB body-read share.
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_connections = 32,
+        .max_body_bytes = qs.http_server.DEFAULT_MAX_BODY_BYTES,
+        .request_memory_per_bytes = 8192,
+        .request_memory_total_bytes = 16384,
+        .body_idle_timeout_ms = 5000,
+        .finish_idle_timeout_ms = 50,
+        .diag_sink = &sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. One big request (> 8 KiB per-request limit, well under 4 MiB max_body_bytes) -> 413.
+    {
+        var big: std.ArrayList(u8) = .empty;
+        defer big.deinit(gpa);
+        try big.appendSlice(gpa, "{\"model\":\"mem-test\",\"prompt\":\"");
+        try big.appendNTimes(gpa, 'a', 10_000);
+        try big.appendSlice(gpa, "\"}");
+        const resp = try LocalHttp.post(gpa, io, port, "/v1/completions", big.items);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "request_memory_limit") != null);
+        try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+    }
+
+    // 2. Slow-growing chunked body hits per-request limit while growing -> 413.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+            .{port},
+        );
+        try sw.interface.flush();
+        const chunk_payload: [2048]u8 = @splat('a');
+        var sent_chunks: usize = 0;
+        while (sent_chunks < 6) : (sent_chunks += 1) {
+            sw.interface.print("{x}\r\n{s}\r\n", .{ chunk_payload.len, &chunk_payload }) catch break;
+            sw.interface.flush() catch break;
+            io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+        }
+        const resp = try readWithPollTimeout(gpa, stream.socket.handle, 3000);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "request_memory_limit") != null);
+    }
+
+    // 3. N header-only connections (Content-Length: 4 MiB, 0 body bytes) + N trickling connections
+    // filling body_limit (8 KiB) while a complete request on another connection STILL gets 200.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        var hdr_conns: [4]std.Io.net.Stream = undefined;
+        var hdr_open: usize = 0;
+        defer for (hdr_conns[0..hdr_open]) |c| c.close(io);
+        for (&hdr_conns) |*slot| {
+            slot.* = try addr.connect(io, .{ .mode = .stream });
+            hdr_open += 1;
+            var wbuf: [512]u8 = undefined;
+            var sw = slot.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 4194304\r\n\r\n",
+                .{port},
+            );
+            try sw.interface.flush();
+        }
+        // Wait for all 4 header-only connections to enter body wait; verify 0 bytes reserved.
+        {
+            var waited: usize = 0;
+            while (waited < 200) : (waited += 1) {
+                srv.mu.lockUncancelable(io);
+                const ac = srv.active_connections;
+                srv.mu.unlock(io);
+                if (ac >= 4) break;
+                io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+            }
+            io.sleep(std.Io.Duration.fromMilliseconds(30), .awake) catch {};
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentBodyUsed());
+        }
+
+        // Open 2 trickling connections, each sending 4096 bytes of a 6000-byte body and pausing.
+        // Together they fill body_limit == 8192 (total_limit / 2).
+        var trickle_conns: [2]std.Io.net.Stream = undefined;
+        var trickle_open: usize = 0;
+        defer for (trickle_conns[0..trickle_open]) |c| c.close(io);
+        const partial: [4096]u8 = @splat('x');
+        for (&trickle_conns) |*slot| {
+            slot.* = try addr.connect(io, .{ .mode = .stream });
+            trickle_open += 1;
+            var wbuf: [512]u8 = undefined;
+            var sw = slot.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 6000\r\n\r\n",
+                .{port},
+            );
+            try sw.interface.writeAll(&partial);
+            try sw.interface.flush();
+        }
+        {
+            var waited: usize = 0;
+            while (waited < 300) : (waited += 1) {
+                if (srv.request_budget.currentBodyUsed() >= 8192) break;
+                io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+            }
+            try std.testing.expectEqual(@as(usize, 8192), srv.request_budget.currentBodyUsed());
+        }
+
+        // A 3rd trickling connection that pauses while body_limit is full gets 429 server_busy.
+        {
+            const slow3 = try addr.connect(io, .{ .mode = .stream });
+            defer slow3.close(io);
+            var wbuf: [512]u8 = undefined;
+            var sw = slow3.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Length: 6000\r\n\r\n",
+                .{port},
+            );
+            const slow_partial: [1024]u8 = @splat('y');
+            try sw.interface.writeAll(&slow_partial);
+            try sw.interface.flush();
+            const resp = try readWithPollTimeout(gpa, slow3.socket.handle, 3000);
+            defer gpa.free(resp);
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 429"));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "server_busy") != null);
+        }
+
+        // Meanwhile, a complete request on another connection STILL succeeds with HTTP 200!
+        {
+            const resp = try LocalHttp.post(gpa, io, port, "/v1/completions", "{\"model\":\"mem-test\",\"prompt\":\"hi\",\"max_tokens\":4}");
+            defer gpa.free(resp);
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "\"text\":\"okENDtail\"") != null);
+        }
+    }
+
+    // Wait for closed header-only and trickling workers to release all budget bytes.
+    {
+        var waited: usize = 0;
+        while (waited < 400) : (waited += 1) {
+            if (srv.request_budget.currentTotalUsed() == 0 and srv.request_budget.currentBodyUsed() == 0) break;
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentBodyUsed());
+    }
+
+    // 4. Post-submit free + running request untouched when total budget is full + zero dangling reads.
+    {
+        st.mu.lockUncancelable(io);
+        st.gate_enabled = true;
+        st.submitted = false;
+        st.release = false;
+        st.stop_worker = false;
+        st.mu.unlock(io);
+        const engine_worker = try std.Thread.spawn(.{}, GatedMemEngineState.workerMain, .{&st});
+        defer {
+            st.mu.lockUncancelable(io);
+            st.release = true;
+            st.stop_worker = true;
+            st.cond.broadcast(io);
+            st.mu.unlock(io);
+            engine_worker.join();
+        }
+
+        const ClientRes = struct {
+            resp: ?[]u8 = null,
+            err: ?anyerror = null,
+            done: bool = false,
+        };
+        var cres: ClientRes = .{};
+        const client_th = try std.Thread.spawn(.{}, struct {
+            fn run(a: Allocator, io_in: std.Io, p: u16, state: *GatedMemEngineState, out: *ClientRes) void {
+                defer {
+                    state.mu.lockUncancelable(io_in);
+                    out.done = true;
+                    state.cond.broadcast(io_in);
+                    state.mu.unlock(io_in);
+                }
+                out.resp = LocalHttp.post(
+                    a,
+                    io_in,
+                    p,
+                    "/v1/completions",
+                    "{\"model\":\"mem-test\",\"prompt\":\"hello\",\"stop\":[\"END\"],\"echo\":true,\"logprobs\":2,\"max_tokens\":16}",
+                ) catch |e| {
+                    out.err = e;
+                    return;
+                };
+            }
+        }.run, .{ gpa, io, port, &st, &cres });
+
+        // Wait until the engine received submit AND the handler freed all prepare-phase memory.
+        st.mu.lockUncancelable(io);
+        while (!st.submitted and !cres.done) {
+            st.cond.waitUncancelable(io, &st.mu);
+        }
+        const was_submitted = st.submitted;
+        st.mu.unlock(io);
+        if (!was_submitted) {
+            client_th.join();
+            if (cres.resp) |r| gpa.free(r);
+            return error.TestUnexpectedResult;
+        }
+        {
+            var waited: usize = 0;
+            while (waited < 400) : (waited += 1) {
+                if (srv.request_budget.currentTotalUsed() == 0) break;
+                io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        }
+
+        // Fill total budget to 100% while the running request is still paused inside the engine.
+        var filler = qs.request_memory.RequestAllocator.init(gpa, &srv.request_budget);
+        const held1 = try filler.allocator().alloc(u8, 8192);
+        defer filler.allocator().free(held1);
+        var filler2 = qs.request_memory.RequestAllocator.init(gpa, &srv.request_budget);
+        const held2 = try filler2.allocator().alloc(u8, 8192);
+        defer filler2.allocator().free(held2);
+        try std.testing.expectEqual(@as(usize, 16384), srv.request_budget.currentTotalUsed());
+
+        // New incoming request sees full total budget and gets 429 server_busy.
+        {
+            const busy_resp = try LocalHttp.post(gpa, io, port, "/v1/completions", "{\"model\":\"mem-test\",\"prompt\":\"new\"}");
+            defer gpa.free(busy_resp);
+            try std.testing.expect(std.mem.startsWith(u8, busy_resp, "HTTP/1.1 429"));
+            try std.testing.expect(std.mem.indexOf(u8, busy_resp, "server_busy") != null);
+        }
+
+        // Release the running request while total budget is STILL 100% full: it must finish 200
+        // with echoed prompt, stop truncation ("END"), logprobs, model name, and qsrv: req log line.
+        st.mu.lockUncancelable(io);
+        st.release = true;
+        st.cond.broadcast(io);
+        st.mu.unlock(io);
+
+        client_th.join();
+        if (cres.err) |e| return e;
+        const resp = cres.resp orelse return error.TestUnexpectedResult;
+        defer gpa.free(resp);
+
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"model\":\"mem-test\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"text\":\"hellook\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"token_logprobs\":[null,null,null,null,null,") != null);
+
+        var has_req_log = false;
+        var log_waits: usize = 0;
+        while (log_waits < 200) : (log_waits += 1) {
+            sink.mu.lockUncancelable(io);
+            has_req_log = std.mem.indexOf(u8, log_cap.buf.items, "qsrv: req id=") != null and
+                std.mem.indexOf(u8, log_cap.buf.items, " route=completions ") != null;
+            sink.mu.unlock(io);
+            if (has_req_log) break;
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(has_req_log);
+    }
+    try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
 }

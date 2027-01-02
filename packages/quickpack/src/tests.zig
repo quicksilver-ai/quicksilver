@@ -4638,7 +4638,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         const r24_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false, null),
+            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false, null, false),
         );
         // `fetcher.bindEdgeReplay` and `fetcher.installManifestDeps` refuse the bad locked entry
         // instead of falling back to `rev: main`.
@@ -4677,7 +4677,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
         \\COMMIT_B = "2222222222222222222222222222222222222222"
-        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\LIC = b"SPDX-License-Identifier" b": MIT\n"
         \\GOOD = b"weight-bytes-v1\n"
         \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
         \\MOVED = b"weight-bytes-v2-moved\n"
@@ -5294,7 +5294,7 @@ test "qsyaml: strict manifest, adapter, and recipe decoding (D3, D7, M01/M05/M06
     try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "kind: cmake\nunknown_adapter_key: true\n"));
 
     // D3 version gates (> supported refused across manifest, lock, adapter).
-    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "schema: 2\npackage:\n  name: demo\n"));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "schema: 3\npackage:\n  name: demo\n"));
     try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.decodeForReader(alloc, "version: 4\nresolution: null\npackages: {}\n"));
     try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "schema: 2\nkind: cmake\n"));
 }
@@ -8422,7 +8422,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
         \\import hashlib, http.server, json, os, socketserver, sys
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
-        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\LIC = b"SPDX-License-Identifier" b": MIT\n"
         \\GOOD = b"hf-mig-weights\n"
         \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
         \\class H(http.server.BaseHTTPRequestHandler):
@@ -8518,7 +8518,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     const dummy_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false, null),
+        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false, null, false),
     );
 
     // Resolution (`qpk lock`) migrates v2 -> v4 and preserves the full-SHA hf pin.
@@ -10796,7 +10796,7 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
     defer alloc.free(dummy_lib);
     try tmp.dir.writeFile(io, .{ .sub_path = dummy_lib, .data = "dummy" });
 
-    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu");
+    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu", "arm64");
     defer resolved.deinit(alloc);
     const want_suffix = try std.fmt.allocPrint(alloc, "/zig-out/lib/libextdemo{s}", .{host_ext});
     defer alloc.free(want_suffix);
@@ -10835,6 +10835,8 @@ test {
     _ = @import("publish_gate.zig");
     _ = @import("publish_odb.zig");
     _ = @import("security_policy.zig");
+    _ = @import("replaced.zig");
+    _ = @import("running.zig");
 }
 
 comptime {
@@ -12931,6 +12933,7 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
         fp.expected,
         true,
         .{ .quickpack_home = "/nonexistent-readonly-home-1398/should-not-open" },
+        false,
     );
     try std.testing.expectEqual(resolution.Replay.warm, warm_replay);
 
@@ -12948,7 +12951,7 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
     //    because `depa` is absent from the shared store even though `depb` is present there.
     try std.testing.expectError(
         error.StoreMiss,
-        resolution.preflight(io, &lf, sec, &m, cpu_triple, fp.expected, true, .{ .quickpack_home = qpk_home }),
+        resolution.preflight(io, &lf, sec, &m, cpu_triple, fp.expected, true, .{ .quickpack_home = qpk_home }, false),
     );
 
     // 2. Guard 2 (`fetcher.installDepWithOptions` offline guard): even when called directly
@@ -13013,7 +13016,7 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expect(mac_cpu.eql(.{ .exec = &.{ "make", "macos" } }));
 
     // Package without entrypoints: local falls back to scripts.build, then implicit build.zig;
-    // install NEVER executes an implicit build.zig, and scripts.build only for a package with commands.
+    // install NEVER executes an implicit build.zig, and scripts.build only for commands that qpk links.
     var with_command = try manifest.Manifest.parseFromYaml(a,
         \\package:
         \\  name: tool
@@ -13024,8 +13027,11 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
         \\
     );
     defer with_command.deinit();
-    const from_script: manifest.BuildResolveInput = .{ .mode = .install, .pkg = &with_command, .endpoint = "cpu", .target_os = "macos" };
+    const from_script: manifest.BuildResolveInput = .{ .mode = .install, .pkg = &with_command, .endpoint = "cpu", .target_os = "macos", .links_commands = true };
     try std.testing.expect(manifest.resolveBuildCommand(from_script).?.eql(.{ .shell = "make tool" }));
+    var without_links = from_script;
+    without_links.links_commands = false;
+    try std.testing.expect(manifest.resolveBuildCommand(without_links) == null);
     var of_consumer: manifest.DepSpec = .{ .name = @constCast("tool"), .kind = .lib, .source = .path, .build_cmd = .{ .direct = .{ .shell = @constCast("make mine") } } };
     var with_consumer = from_script;
     with_consumer.dep = &of_consumer;
@@ -13049,7 +13055,7 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
         \\
     );
     defer elsewhere.deinit();
-    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &elsewhere, .endpoint = "cpu", .target_os = "linux" }) == null);
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &elsewhere, .endpoint = "cpu", .target_os = "linux", .links_commands = true }) == null);
 
     var script_only = try manifest.Manifest.parseFromYaml(a,
         \\package:
@@ -13060,7 +13066,7 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     );
     defer script_only.deinit();
     try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos" }).?.eql(.{ .exec = &.{ "zig", "build", "-Dlocal" } }));
-    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos", .has_build_zig = true }) == null);
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos", .has_build_zig = true, .links_commands = true }) == null);
 
     var empty_m = try manifest.Manifest.initDefault(a, "bare-zig");
     defer empty_m.deinit();
@@ -13242,7 +13248,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
 
     // Frozen fingerprint + preflight pass with optional weights absent.
     const fp1 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
-    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp1.section, &m, triple, fp1.expected, false, home_env));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp1.section, &m, triple, fp1.expected, false, home_env, false));
 
     // 2. Selective install: root optional weight `opt_a` and model-declared optional weight `model_w`.
     try std.testing.expectError(error.UnknownDependency, fetcher.resolveDeclaredWeightForInstall(a, io, &m, &lf, triple, "no_such_weight"));
@@ -13287,7 +13293,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
     _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/weights/model_w/weights.bin", .{});
 
     const fp2 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
-    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp2.section, &m, triple, fp2.expected, false, home_env));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp2.section, &m, triple, fp2.expected, false, home_env, false));
 
     // Re-running plain full `qpk install` preserves already-locked optional weights and still skips `opt_b`.
     _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
@@ -13333,7 +13339,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
 
     // Manifests still contain their `optional: true` catalog intact, and frozen verification passes.
     const fp4 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
-    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp4.section, &m, triple, fp4.expected, false, home_env));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp4.section, &m, triple, fp4.expected, false, home_env, false));
 
     // 4. Project containing ONLY optional weights installs cleanly with 0 packages (no UnsupportedEndpoint).
     try tmp.dir.createDirPath(io, "only_opt");
@@ -16258,8 +16264,10 @@ test {
     _ = short_names_scan;
     _ = @import("command_text.zig");
     _ = @import("manifest_edit.zig");
+    _ = @import("own_license_check.zig");
     _ = @import("package_arg.zig");
     _ = @import("process_scope.zig");
+    _ = @import("ssh_key.zig");
 }
 
 /// Gives each field of a dependency, of its adapter and of an entrypoint a value of its own. The
@@ -16306,6 +16314,7 @@ const FieldValues = struct {
             .files => try dep.files.append(a, try a.dupe(u8, "a.txt")),
             .pinned_files => try dep.pinned_files.append(a, .{ .dest = try a.dupe(u8, "a.json"), .sha256 = sha.* }),
             .entrypoints => try setEntrypoints(a, &dep.entrypoints),
+            .publisher_keys => try dep.publisher_keys.append(a, try a.dupe(u8, "ssh-ed25519 AAAA")),
         }
     }
 
@@ -16359,6 +16368,8 @@ const FieldValues = struct {
 
     const LIST_AND_MAP: []const manifest.DepField = &.{ .adapter_recipe, .pinned_files };
     const MAP_AND_FILE: []const manifest.DepField = &.{ .adapter_overlay, .files };
+    /// Fields that came after the texts below. Without a value, they change no lock.
+    const LATER: []const manifest.DepField = &.{.publisher_keys};
 
     fn hasExtraDepKey(f: manifest.DepField) bool {
         for (manifest.DEP_FIELDS.get(f).keys) |key| {
@@ -16388,12 +16399,12 @@ test "a dependency with every field keeps the identity and the text that locks o
     // A changed value here makes every existing lock with such a dependency invalid.
     for ([_]struct { without: []const manifest.DepField, identity: []const u8, text: []const u8 }{
         .{
-            .without = FieldValues.LIST_AND_MAP,
+            .without = FieldValues.LIST_AND_MAP ++ FieldValues.LATER,
             .identity = "qpk-base-inputs-v1:c508fda603a71b76b7d8dd0744c43742d4b6f662e5f39ca6f7f88ea68153364b",
             .text = "4b66906326bb8980f4dbd7e28e2fba3f3ee923cea87b1efc0cfc051717263236",
         },
         .{
-            .without = FieldValues.MAP_AND_FILE,
+            .without = FieldValues.MAP_AND_FILE ++ FieldValues.LATER,
             .identity = "qpk-base-inputs-v1:9679ec2e85678e7e3afa3e8ff8336c0820babf571ed1c3190b4fef1f3ccf12f8",
             .text = "514292a6c448e1edd1ea558a913db69f249538282d373321d2a3429feff10d41",
         },

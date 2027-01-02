@@ -36,6 +36,7 @@ const tools = @import("tools.zig");
 const global_store = @import("global_store.zig");
 const receipt_mod = @import("receipt.zig");
 const release_fetch = @import("release_fetch.zig");
+const trust = @import("trust.zig");
 const binary_inspect = @import("binary_inspect.zig");
 const zig_preflight = @import("zig_preflight.zig");
 
@@ -1284,6 +1285,8 @@ pub const InstallOptions = struct {
     /// Explicit user-global directory (when invoked with `-g` or auto-global). Even when null,
     /// `publishGeneration` detects user scope from the working directory (#1624 D2).
     explicit_global_dir: ?[]const u8 = null,
+    /// Internal: the packages are those of the user, so qpk links the commands of each one that they named.
+    user_scope: bool = false,
     /// Suppress automatic shell profile edits after linking commands (`--no-modify-path`).
     no_modify_path: bool = false,
     /// Internal: first clone mode observed during this install (reported once).
@@ -1314,6 +1317,10 @@ pub const InstallOptions = struct {
     manifest_only: bool = false,
     /// Optional host-match snapshot for `#1641` ready-built release selection & signature checks.
     prebuilt_host: ?release_fetch.PrebuiltHost = null,
+    /// Internal: the keys that the parents of this package name.
+    key_lines: []const trust.KeyLine = &.{},
+    /// Internal: nothing says that the locked files satisfy `key_lines`, so only a release that this run verifies counts.
+    check_keys: bool = false,
     /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
     locked_tag: ?[]const u8 = null,
     /// Internal: locked release `archive_name` from snapshot (`LockEntry.archive_name`, #1651).
@@ -2407,7 +2414,7 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     if (path[0] != '/') {
         return fsopen.readOptional(allocator, fsopen.CWD, path, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         });
     }
     var segs = std.mem.splitScalar(u8, path[1..], '/');
@@ -2423,7 +2430,7 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     defer pdir.close();
     return fsopen.readOptional(allocator, pdir.fd, leaf, .{
         .source = .project,
-        .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
     });
 }
 
@@ -3043,6 +3050,7 @@ pub fn writeClosureManifest(
     errdefer adapted.deinit(allocator);
     adapter.writeAdaptedManifest(allocator, io, tree, &adapted) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
+        error.ManifestNotReadBack => return FetchError.InvalidAdapter,
         else => return FetchError.IoFailed,
     };
     return adapted;
@@ -3214,9 +3222,11 @@ fn effectivePrebuiltHost(options: InstallOptions, kind: manifest.DepKind) releas
         if (next.os.len == 0) next.os = options.target_triple.os;
         if (next.arch.len == 0) next.arch = options.target_triple.arch;
         if (next.backend.len == 0) next.backend = options.target_triple.backend;
+        next.key_lines = options.key_lines;
         return next;
     }
     return .{
+        .key_lines = options.key_lines,
         .os = options.target_triple.os,
         .arch = options.target_triple.arch,
         .backend = options.target_triple.backend,
@@ -3852,10 +3862,17 @@ pub const ByteSource = enum {
 
 /// What this run knows about the files of a package. The default is for files that were there before.
 pub const SlotFacts = struct {
-    /// They came from a release whose signature this run verified.
+    /// They came from a release whose signature this run verified, with a key that qpk knows or that a parent names.
     verified_release: bool = false,
+    /// `release_fetch.AuthorizedArchive.trusted`, or the user wrote the commit. The keys that the package
+    /// names for its dependencies then count like the user's word.
+    trusted: bool = false,
+    /// Who signed the release, if somebody asked for a certain key.
+    signer: ?trust.Fingerprint = null,
     /// The package is not made to be used on its own.
     internal: bool = false,
+    /// It has a build here only because qpk can link its commands.
+    builds_only_commands: bool = false,
 };
 
 /// What a dependency asks of files that it did not fetch itself.
@@ -3863,16 +3880,24 @@ const SlotNeed = struct {
     signed_release: bool,
     /// False for `source_only`, which may use an internal package.
     standalone: bool,
+    /// The keys that the parents of the package name. The release must satisfy every one of them.
+    lines: []const trust.KeyLine = &.{},
 
-    fn of(dep: *const manifest.DepSpec, source: ByteSource) SlotNeed {
-        return .{ .signed_release = source == .signed_release, .standalone = !dep.source_only };
+    fn of(dep: *const manifest.DepSpec, source: ByteSource, lines: []const trust.KeyLine) SlotNeed {
+        return .{ .signed_release = source == .signed_release or lines.len > 0, .standalone = !dep.source_only, .lines = lines };
     }
 };
 
 /// The one rule for reuse (#1550): files serve a dependency only if it could have fetched them itself.
 /// Otherwise the result would depend on the order of the dependencies.
-fn mayServe(facts: SlotFacts, need: SlotNeed) enum { yes, not_signed, not_standalone } {
+/// `not_signed` means that a fetch of the signed release, which checks all lines, can still serve it.
+fn mayServe(facts: SlotFacts, need: SlotNeed) enum { yes, not_signed, other_key, not_standalone } {
     if (need.signed_release and !facts.verified_release) return .not_signed;
+    for (need.lines) |*line| {
+        const signer = facts.signer orelse return .not_signed;
+        if (!line.allows(&signer)) return .other_key;
+        if (line.trusted and !facts.trusted) return .not_signed;
+    }
     if (need.standalone and facts.internal) return .not_standalone;
     return .yes;
 }
@@ -3914,6 +3939,17 @@ fn refuseUnsignedSource(dep: *const manifest.DepSpec, slug: []const u8, ref: []c
     return FetchError.UnsignedPublisherSource;
 }
 
+/// Whether the user's own manifest (`BindTiers.pins`) names this full commit of the repository `slug`.
+fn pinnedByUser(pins: []const manifest.DepSpec, slug: []const u8, commit: []const u8) bool {
+    for (pins) |*pin| {
+        const rev = pin.rev orelse continue;
+        if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
+        const pin_slug = publisherSlug(pin) orelse continue;
+        if (std.ascii.eqlIgnoreCase(pin_slug, slug)) return true;
+    }
+    return false;
+}
+
 /// Decides the source of an edge that qpk itself resolved to `commit` through `ref`.
 fn resolvedByteSource(
     dep: *const manifest.DepSpec,
@@ -3925,12 +3961,7 @@ fn resolvedByteSource(
     const slug = publisherSlug(dep) orelse return .unsigned_allowed;
     if (!(tiers.publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return .unsigned_allowed;
     if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, which a version selects, or from a commit that you name");
-    for (tiers.pins) |*pin| {
-        const rev = pin.rev orelse continue;
-        if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
-        const pin_slug = publisherSlug(pin) orelse continue;
-        if (std.ascii.eqlIgnoreCase(pin_slug, slug)) return .named_commit;
-    }
+    if (pinnedByUser(tiers.pins, slug, commit)) return .named_commit;
     if (!releaseCanHold(dep)) return refuseUnsignedSource(dep, slug, ref, commit, "cannot be used with `files:`, because a signed release does not hold single files");
     return .signed_release;
 }
@@ -5225,7 +5256,7 @@ pub fn installDepWithOptions(
     const eff_commit: ?[]const u8 = if (bound) |b| b.commit else null;
     const eff_fetch_ref: ?[]const u8 = if (bound) |b| b.fetch_ref else null;
     const eff_bound_tag: ?[]const u8 = if (bound) |b| b.tag else null;
-    const need: SlotNeed = .of(dep, if (bound) |b| b.source else .unsigned_allowed);
+    const need: SlotNeed = .of(dep, if (bound) |b| b.source else .unsigned_allowed, if (options.check_keys) options.key_lines else &.{});
     var facts: SlotFacts = .{};
     // The repository whose releases may hold this package. A git URL counts only when the edge or
     // the lock says so, because an unknown publisher's git URL always means the git checkout.
@@ -5567,6 +5598,8 @@ pub fn installDepWithOptions(
                             defer sel.deinit(allocator);
                             // The key was known when the edge was bound, but is gone now.
                             facts.verified_release = sel.signature_verified;
+                            facts.trusted = sel.trusted;
+                            facts.signer = sel.signer;
                             if (mayServe(facts, need) == .not_signed)
                                 return refuseUnsignedSource(dep, slug, tag_s, bound_sha, "has a release whose signature was not verified");
                             if (sel.selection_note.len > 0 and !options.manifest_only) {
@@ -6199,7 +6232,7 @@ pub fn installDepWithOptions(
         }
 
         if (adapted.kind != .native_quickpack) {
-            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return ioErr(err);
+            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return if (err == error.ManifestNotReadBack) FetchError.InvalidAdapter else ioErr(err);
             wrote_adapter_files = true;
             resolved_adapter = adapted.kind.asString();
         }
@@ -6264,16 +6297,23 @@ pub fn installDepWithOptions(
         try scanPackage(allocator, install_rel, dep.name, &.{}, &last_scan);
     }
 
-    // Another dependency can want the same package built, so the walk decides about `source_only` at its end.
+    // Another dependency can want the same package built, and only the finished walk knows if the user named it.
+    // So the walk decides at its end about `source_only`, and about a build that only makes commands.
     var build_dep = dep.*;
     if (options.pending_builds != null) build_dep.source_only = false;
-    const effective_build = manifest.resolveBuildCommand(.{
+    var build_input: manifest.BuildResolveInput = .{
         .mode = .install,
         .dep = &build_dep,
         .pkg = effective_pkg_manifest,
         .endpoint = active_endpoint,
         .target_os = options.target_triple.os,
-    });
+    };
+    const build_without_commands = manifest.resolveBuildCommand(build_input);
+    build_input.links_commands = options.user_scope;
+    const effective_build = manifest.resolveBuildCommand(build_input);
+    const builds_only_commands = effective_build != null and build_without_commands == null;
+    if (options.facts) |out| out.builds_only_commands = builds_only_commands;
+    const build_can_drop = dep.source_only or (builds_only_commands and options.declared_by_package);
     if (identity_opt == null) {
         identity_opt = if (cloned_prepared_tree)
             (try LockIdentity.ofLockEntry(allocator, &options)) orelse return FetchError.StoreMiss
@@ -6418,6 +6458,7 @@ pub fn installDepWithOptions(
                 .pkg = effective_pkg_manifest,
                 .endpoint = active_endpoint,
                 .target_os = options.target_triple.os,
+                .links_commands = options.user_scope,
             });
             // Both are views, so they are equal only if the package's own command is the one in use.
             if (!std.meta.eql(package_build, effective_build)) std.debug.print(
@@ -6425,7 +6466,7 @@ pub fn installDepWithOptions(
                 .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
         }
-        if (!options.run_builds and !dep.source_only and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
+        if (!options.run_builds and !build_can_drop and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run {f} to build\n", .{ dep.name, process_scope.here(&.{.{ .id = .install }}) });
         }
     }
@@ -6456,7 +6497,7 @@ pub fn installDepWithOptions(
         .warnings_shown = &warnings_shown,
     } else null;
     // A question, or the scan after the build, says how many warnings there are.
-    const says_it_later = build != null and !dep.source_only and if (options.request) |request| build.?.isAskedBy(request) else options.run_builds;
+    const says_it_later = build != null and !build_can_drop and if (options.request) |request| build.?.isAskedBy(request) else options.run_builds;
     if (!says_it_later) {
         last_scan.printWarningCount(dep.name);
         warnings_shown = last_scan.warning_count;
@@ -6949,6 +6990,7 @@ fn runPackageBuild(
             .pkg = build.pkg,
             .endpoint = active_endpoint,
             .target_os = options.target_triple.os,
+            .links_commands = options.user_scope,
         });
         const own_build = if (own_command) |own| own.eql(build.command) else false;
         if (build.pkg) |pkg| if (own_build and pkg.bin.count() > 0) {
@@ -7091,6 +7133,9 @@ const ResolvedNode = struct {
     /// post-fetch M26 range checks — never for git/github slot identity or sharing.
     non_git_declared_version: ?[]u8 = null,
     facts: SlotFacts = .{},
+    /// How many lines of `publisher_key:` this walk had when it fetched the files. Only a later line can make it
+    /// start again, so the walks come to an end.
+    checked_lines: usize = 0,
     requirements: std.ArrayListUnmanaged(DepRequirement) = .empty,
 
     fn deinit(self: *ResolvedNode, a: Allocator) void {
@@ -7392,6 +7437,20 @@ const CachedSlot = struct {
     }
 };
 
+/// What the parents of one slot say about the keys of its release, and the tag of that release.
+const SlotKeys = struct {
+    tag: []u8,
+    lines: std.ArrayListUnmanaged(trust.KeyLine) = .empty,
+    /// `InstallOptions.check_keys`. True if it holds for one of the lines.
+    check: bool,
+
+    fn deinit(self: *SlotKeys, a: Allocator) void {
+        a.free(self.tag);
+        for (self.lines.items) |*line| line.deinit(a);
+        self.lines.deinit(a);
+    }
+};
+
 const ROOT_SLOT_KEY: [32]u8 = @splat(0);
 
 const GraphRunResult = struct {
@@ -7451,12 +7510,15 @@ const GraphResolver = struct {
     /// Slots (by hex slot key) that need a signed release, with its tag, because one of their
     /// dependencies does. It only grows, so the walks that it starts again come to an end.
     signed_slots: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// What the parents of each slot (by hex slot key) say about its keys. A parent can come after the files, so
+    /// this stays when a walk starts again. New commits can bring other parents, so it is then empty again.
+    key_lines: std.StringHashMapUnmanaged(SlotKeys) = .empty,
     /// Plain names whose version in the old lock nobody needs any more. It only grows, as `signed_slots` does.
     free_names: std.StringHashMapUnmanaged(void) = .empty,
     pending_builds: PendingBuilds = .{},
 
     // Per-walk mutable state (cleared on each restart walk):
-    /// A slot joined `signed_slots` after this walk had filled it from elsewhere.
+    /// A slot joined `signed_slots` or `key_lines` after this walk had filled it from elsewhere.
     start_over: bool = false,
     walk_lock: manifest.Lockfile,
     frames: std.ArrayListUnmanaged(Frame) = .empty,
@@ -7532,6 +7594,8 @@ const GraphResolver = struct {
             }
             self.signed_slots.deinit(a);
         }
+        self.clearKeyLines();
+        self.key_lines.deinit(a);
         self.walk_lock.deinit();
         self.frames.deinit(a);
         self.resolved_nodes.deinit(a);
@@ -8123,6 +8187,72 @@ const GraphResolver = struct {
         self.start_over = true;
     }
 
+    fn clearKeyLines(self: *GraphResolver) void {
+        var it = self.key_lines.iterator();
+        while (it.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(self.allocator);
+        }
+        self.key_lines.clearRetainingCapacity();
+    }
+
+    fn linesOf(self: *const GraphResolver, slot_key_hex: []const u8) []const trust.KeyLine {
+        return if (self.key_lines.getPtr(slot_key_hex)) |keys| keys.lines.items else &.{};
+    }
+
+    fn checksKeys(self: *const GraphResolver, slot_key_hex: []const u8) bool {
+        return if (self.key_lines.getPtr(slot_key_hex)) |keys| keys.check else false;
+    }
+
+    /// Whether the lock can come from a time before `dep` named its keys. A lock holds the text of the project's own
+    /// dependencies, and the files of each parent, with the keys in them. So it satisfied those when it was written.
+    fn mustCheckKeys(self: *const GraphResolver, dep: *const manifest.DepSpec, requester: []const u8) FetchError!bool {
+        if (self.options.expected_fingerprint != null) return false;
+        if (self.options.allow_resolution or self.options.compare_lock != null) return true;
+        if (!manifest.isRootFrom(requester)) return false;
+        const now = try requestDigest(self.allocator, self.root_manifest, dep, self.active_endpoint, self.options);
+        for (self.snapshot.entries.items) |*entry| {
+            if (entry.kind != dep.kind or !std.mem.eql(u8, manifest.packageBaseName(entry.name), dep.name)) continue;
+            for (entry.edges.items) |*edge| {
+                const then = edge.request_sha256 orelse continue;
+                if (std.mem.eql(u8, edge.from, requester) and std.mem.eql(u8, &then, &now)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Notes the keys that `dep` names for the slot. Nothing is noted for a commit that the user wrote.
+    fn noteKeys(self: *GraphResolver, dep: *const manifest.DepSpec, requester: []const u8, bound: *const BoundEdge, slot_key_hex: []const u8) FetchError!void {
+        if (dep.publisher_keys.items.len == 0) return;
+        const a = self.allocator;
+        if (self.pinsCommit(dep, bound)) return;
+        // The manifest allows the keys only beside a `version:`, which always finds a tag.
+        const tag = bound.tag orelse return FetchError.UnboundEdge;
+        // The user's own manifest, or a package that this walk has filled before its dependencies.
+        const trusted = if (manifest.isRootFrom(requester)) true else if (self.resolved_nodes.getPtr(requester)) |parent| parent.facts.trusted else false;
+        var line = trust.KeyLine.init(a, requester, dep.publisher_keys.items, trusted) catch |err|
+            return if (err == error.OutOfMemory) FetchError.OutOfMemory else FetchError.InvalidTransitiveManifest;
+        errdefer line.deinit(a);
+        const check = try self.mustCheckKeys(dep, requester);
+        if (self.key_lines.getPtr(slot_key_hex)) |keys| {
+            keys.check = keys.check or check;
+            for (keys.lines.items) |*known| if (known.eql(&line)) return line.deinit(a);
+            return keys.lines.append(a, line);
+        }
+        try self.key_lines.ensureUnusedCapacity(a, 1);
+        const key = try a.dupe(u8, slot_key_hex);
+        errdefer a.free(key);
+        var keys: SlotKeys = .{ .tag = try a.dupe(u8, tag), .check = check };
+        errdefer a.free(keys.tag);
+        try keys.lines.append(a, line);
+        self.key_lines.putAssumeCapacity(key, keys);
+    }
+
+    /// Whether the user's own manifest names the commit of this edge in full.
+    fn pinsCommit(self: *const GraphResolver, dep: *const manifest.DepSpec, bound: *const BoundEdge) bool {
+        return pinnedByUser(self.root_manifest.deps.items, publisherSlug(dep) orelse return false, bound.commit orelse return false);
+    }
+
     /// During a walk, the version in the old lock keeps the plain name, because someone may still need it. If
     /// nobody did, the version that is left must have that name: build files look for it there. True: walk again.
     fn freeUnusedNames(self: *GraphResolver) FetchError!bool {
@@ -8183,6 +8313,8 @@ const GraphResolver = struct {
     /// Options for a fetch into the resolver's cache, where a slot is stored under its key.
     fn cacheFetchOptions(self: *GraphResolver, bound: *const BoundEdge, cache_root: []const u8, slot_key_hex: []const u8, build_name: []const u8, declared_by_package: bool) InstallOptions {
         return .{
+            .key_lines = self.linesOf(slot_key_hex),
+            .check_keys = self.checksKeys(slot_key_hex),
             .store_name = slot_key_hex,
             .declared_by_package = declared_by_package,
             .bound = bound,
@@ -8208,6 +8340,7 @@ const GraphResolver = struct {
             .inputs_digest = self.options.inputs_digest,
             .tool_env = self.options.tool_env,
             .home_env = self.options.home_env,
+            .user_scope = self.options.user_scope,
             .build_path = self.options.build_path,
             .machine = self.options.machine,
             .git_listings = self.gitListings(),
@@ -8393,7 +8526,11 @@ const GraphResolver = struct {
             bound.source = .signed_release;
             if (bound.tag == null) bound.tag = try a.dupe(u8, tag);
         }
-        const need: SlotNeed = .of(dep, bound.source);
+        try self.noteKeys(dep, requester_from, &bound, slot_key_hex);
+        if (bound.tag == null) if (self.key_lines.getPtr(slot_key_hex)) |keys| {
+            bound.tag = try a.dupe(u8, keys.tag);
+        };
+        const need: SlotNeed = .of(dep, bound.source, if (self.checksKeys(slot_key_hex)) self.linesOf(slot_key_hex) else &.{});
         var buf: [128]u8 = undefined;
         const chosen = try self.slot(dep, commit_id, slot_key, requester_from, want, is_transitive, &buf);
         const key: []const u8 = switch (chosen) {
@@ -8413,8 +8550,8 @@ const GraphResolver = struct {
         if (self.resolved_nodes.getPtr(key)) |existing| {
             // Non-git M26 check: even when sharing an existing path/url/hf slot, a declared range must hold.
             try self.checkNonGitRangeOnExisting(dep, existing, requester_from);
-            // A replay installs what the lock names, so only a resolution asks.
-            if (allow_res) {
+            // A replay installs what the lock names, so it asks only about keys that the lock does not know.
+            if (allow_res or need.lines.len > 0) {
                 if (existing.kept) {
                     // A kept package was there before this run, so find out what is asked about it.
                     const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
@@ -8422,7 +8559,8 @@ const GraphResolver = struct {
                     defer if (kept_m) |*m| m.deinit();
                     if (kept_m) |*m| existing.facts.internal = !m.standalone;
                     // Only the full run knows everyone who uses the package, and so if it is built.
-                    const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
+                    const named = !is_transitive or kept_entry.rootEdge() != null;
+                    const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null, named) != null;
                     // An approval covers what the same command builds.
                     const mode: manifest.BuildMode = if (self.options.run_builds or self.options.request != null) .build else self.options.section_build_mode;
                     if (kept_entry.built != manifest.deriveEntryBuilt(mode, wants_build, false)) {
@@ -8436,6 +8574,7 @@ const GraphResolver = struct {
                         options.facts = &existing.facts;
                         var signed = try installDepWithOptions(a, self.io, dep, self.active_endpoint, options);
                         defer signed.deinit(a);
+                        existing.checked_lines = need.lines.len;
                         if (!optStrEql(signed.prepared_sha256, kept_entry.prepared_sha256)) {
                             std.debug.print(
                                 "qpk: '{s}' in '{s}' needs the signed release, which holds other files than the installed package at commit {s}\n",
@@ -8452,7 +8591,20 @@ const GraphResolver = struct {
                 }
                 switch (mayServe(existing.facts, need)) {
                     .yes => {},
-                    .not_signed => return self.requireSignedSlot(slot_key_hex, bound.tag orelse return FetchError.UnboundEdge),
+                    .not_signed => {
+                        // The lines stay for the next walk. A slot without one needs the key that qpk knows.
+                        if (need.lines.len == 0) return self.requireSignedSlot(slot_key_hex, bound.tag orelse return FetchError.UnboundEdge);
+                        if (need.lines.len <= existing.checked_lines) {
+                            trust.printRefusedSigner(publisherSlug(dep) orelse dep.name, null, need.lines);
+                            return FetchError.InvalidReleaseSignature;
+                        }
+                        self.start_over = true;
+                        return;
+                    },
+                    .other_key => {
+                        trust.printRefusedSigner(publisherSlug(dep) orelse dep.name, &existing.facts.signer.?, need.lines);
+                        return FetchError.InvalidReleaseSignature;
+                    },
                     .not_standalone => return refuseInternal(dep.name),
                 }
             }
@@ -8695,6 +8847,8 @@ const GraphResolver = struct {
                 }
             } else {
                 lock_ent = installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
+                    .key_lines = self.linesOf(slot_key_hex),
+                    .check_keys = self.checksKeys(slot_key_hex),
                     .store_name = key,
                     .declared_by_package = is_transitive,
                     .bound = &bound,
@@ -8722,6 +8876,7 @@ const GraphResolver = struct {
                     .inputs_digest = self.options.inputs_digest,
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
+                    .user_scope = self.options.user_scope,
                     .build_path = self.options.build_path,
                     .machine = self.options.machine,
                     .git_listings = self.gitListings(),
@@ -8808,6 +8963,7 @@ const GraphResolver = struct {
         const installed_rel = try store.lockInstallPath(a, lock_ent.kind, lock_ent.name);
         defer a.free(installed_rel);
 
+        if (self.pinsCommit(dep, &bound)) facts.trusted = true;
         var node: ResolvedNode = blk_node: {
             const node_name = try a.dupe(u8, dep.name);
             errdefer a.free(node_name);
@@ -8823,9 +8979,10 @@ const GraphResolver = struct {
                 .source = dep.source,
                 .kept = false,
                 .source_only = dep.source_only,
-                .consumer_build = self.buildCommandFor(dep, null) != null,
+                .consumer_build = self.buildCommandFor(dep, null, false) != null,
                 .non_git_declared_version = non_git_ver,
                 .facts = facts,
+                .checked_lines = need.lines.len,
             };
         };
         non_git_ver = null;
@@ -9222,19 +9379,21 @@ const GraphResolver = struct {
         return adapter.AdapterKind.fromString(kind) == .monorepo_closure;
     }
 
-    fn buildCommandFor(self: *const GraphResolver, dep: *const manifest.DepSpec, pkg: ?*const manifest.Manifest) ?manifest.BuildCommandView {
+    /// `named`: the user named the package. It is not here only because another one needs it.
+    fn buildCommandFor(self: *const GraphResolver, dep: *const manifest.DepSpec, pkg: ?*const manifest.Manifest, named: bool) ?manifest.BuildCommandView {
         return manifest.resolveBuildCommand(.{
             .mode = .install,
             .dep = dep,
             .pkg = pkg,
             .endpoint = self.active_endpoint,
             .target_os = self.options.target_triple.os,
+            .links_commands = self.options.user_scope and named,
         });
     }
 
-    /// Takes back the builds of packages that are only used as source. The finished walk is the first to
-    /// know everyone who uses a package. False: a package that stays as it is lost one of them, so the run
-    /// must cover the whole project.
+    /// Takes back the builds of packages that are only used as source, and those that only make the commands
+    /// of a package that the user did not name. The finished walk is the first to know everyone who uses a
+    /// package. False: a package that stays as it is lost one of them, so the run must cover the whole project.
     fn settleBuilds(self: *GraphResolver) FetchError!bool {
         for (self.walk_lock.entries.items) |*e| {
             const node = self.resolved_nodes.getPtr(e.name) orelse continue;
@@ -9244,7 +9403,8 @@ const GraphResolver = struct {
                 if (e.built and e.edges.items.len > 0 and e.edges.items.len < before.edges.items.len) return false;
                 continue;
             }
-            const unwanted = node.source_only and !node.consumer_build;
+            const unwanted = (node.source_only and !node.consumer_build) or
+                (node.facts.builds_only_commands and e.rootEdge() == null);
             if (unwanted) e.built = false;
             if (self.pending_builds.map.getPtr(node.slot_key)) |pending| {
                 pending.dep.source_only = node.source_only;
@@ -9490,7 +9650,7 @@ const GraphResolver = struct {
         };
         const tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name);
         // The fetch found a command in the same files.
-        const command = self.buildCommandFor(dep, pkg_ptr) orelse return FetchError.InvalidTransitiveManifest;
+        const command = self.buildCommandFor(dep, pkg_ptr, node.entry.rootEdge() != null) orelse return FetchError.InvalidTransitiveManifest;
         const id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest;
         node.build = .{
             .dep = dep,
@@ -9516,8 +9676,12 @@ const GraphResolver = struct {
 
         const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
         if (!allow_res) {
-            try self.runSingleWalk();
-            if (self.needs_escalation) return .{ .escalate = true };
+            while (true) {
+                try self.runSingleWalk();
+                if (self.needs_escalation) return .{ .escalate = true };
+                // A later parent named a key for files that this walk took without a signature.
+                if (!self.start_over) break;
+            }
             if (!try self.buildPackages()) return .{ .escalate = true };
             // Transfer winning lockfile out.
             out_lockfile.deinit();
@@ -9657,6 +9821,8 @@ const GraphResolver = struct {
             freeCommitMap(a, &self.tier_a);
             self.tier_a = next_tier_a;
             self.seen_vectors.appendAssumeCapacity(next_vec);
+            // Other commits can have other parents, and only the parents of the last walk may say something.
+            self.clearKeyLines();
         }
 
         while (self.conflicts.items.len == 0 and (self.start_over or try self.freeUnusedNames())) {
@@ -10515,6 +10681,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
 const activation = @import("activation.zig");
 const history = HISTORY_DIR;
 const history_mod = @import("history.zig");
+const replaced_mod = @import("replaced.zig");
 
 pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_fd = fsopen.CWD,
@@ -12426,7 +12593,13 @@ pub fn installTransactional(
     const full_rewrite = lf.isLegacy() or was_v4_rewrite or lf.earlier_v4_dropped_sections > 0;
     const cross_section_store = (filter.len != 0 or options.remove_root != null or is_weight_install or is_weight_remove) and
         !try liveStoreMatchesTargetSection(a, working_lock.entries.items, triple.os);
-    const use_clean_remove = (options.remove_root != null or is_weight_remove) and cross_section_store;
+    const user_scope = try @import("bin_links.zig").detectUserScopeGlobalDir(a, options.home_env, options.explicit_global_dir) != null;
+    // A package that stays because another one needs it loses the build of its commands, so the files are made anew.
+    const drops_commands = user_scope and for (working_lock.entries.items) |*e| {
+        if (!std.mem.eql(u8, e.name, options.remove_root orelse break false)) continue;
+        break e.built and e.edges.items.len > 1;
+    } else false;
+    const use_clean_remove = (options.remove_root != null or is_weight_remove) and (cross_section_store or drops_commands);
     const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null and !is_weight_remove) &.{} else filter;
     const is_partial = (effective_filter.len != 0 or (is_weight_install and !full_rewrite and !cross_section_store)) and options.remove_root == null and !is_weight_remove;
 
@@ -12514,6 +12687,7 @@ pub fn installTransactional(
     var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
+    opts.user_scope = user_scope;
     var compared: ComparedFiles = .{ .allocator = a };
     if (compare_lock) opts.compare_lock = &compared;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
@@ -12535,9 +12709,7 @@ pub fn installTransactional(
     }
     // A removal in a project runs no build of the packages that stay; like `add` and `update` it
     // reuses them. In user scope it does build, because the linked commands need the files.
-    if (use_clean_remove and section_mode == .build and
-        try @import("bin_links.zig").detectUserScopeGlobalDir(a, options.home_env, options.explicit_global_dir) != null)
-    {
+    if (use_clean_remove and section_mode == .build and user_scope) {
         opts.run_builds = true;
         opts.prompt_approval = false;
     }
@@ -12726,7 +12898,7 @@ pub fn installTransactional(
                 .build_mode = section_mode,
                 .entries = working_lock.entries,
             };
-            try @import("resolution.zig").recordBuildInputs(a, io, stage, &view, m, triple, &stage_receipt);
+            try @import("resolution.zig").recordBuildInputs(a, io, stage, &view, m, triple, user_scope, &stage_receipt);
             const rec_bytes = try stage_receipt.serialize(a);
             try activation.writeFileDurable(a, io, try childPath(a, stage, receipt_mod.RECEIPT_FILE), rec_bytes);
         } else {
@@ -12756,6 +12928,17 @@ pub fn installTransactional(
         try @import("resolution.zig").requireLibraries(allocator, io, stage, &view, m, triple);
     }
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
+    // A project gets no commands. Say it once, when the lock gets the package.
+    if (!user_scope) for (working_lock.entries.items) |*e| {
+        if (e.rootEdge() == null) continue;
+        if (prior_sec_opt) |was| if (was.findEntry(e.name)) |before| if (before.rootEdge() != null) continue;
+        if (if (m.findDepConst(e.name)) |dep| dep.source_only else true) continue;
+        var pkg = (try dep_manifest.installedManifestAt(allocator, try store.packagePath(a, stage, e.kind, e.name), e)) orelse continue;
+        defer pkg.deinit();
+        if (pkg.bin.count() > 0) std.debug.print("qpk: note: '{s}' is here without its command; its command is installed with {f}\n", .{
+            e.name, command_text.text(.user, &.{.{ .id = .install, .args = &.{e.name} }}),
+        });
+    };
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
     // carried over from an older store (attribution files live at the project root, never inside `.quickpack/`).
@@ -12897,7 +13080,7 @@ pub fn installTransactional(
         "qpk: {s} had addresses with a login; they are written without it now, and {d} section(s) are not complete; to complete one, run {f} on a computer of its kind\n",
         .{ manifest.LOCK_FILE, cleaned, process_scope.here(&.{.{ .id = .install }}) },
     );
-    const lock = try lf.serialize(a);
+    const lock = try lf.fileTextAlloc(a);
     if (options.lock_only) {
         // `qpk lock` writes `quickpack.lock` durably under `LOCK_EX` and deletes staging
         // without touching `.quickpack/` or user command links (#1624 row 8).
@@ -12927,7 +13110,8 @@ pub fn installTransactional(
         sec.entries.items
     else
         &.{};
-    try publishStage(a, io, gen, &slot, &retain, .older_version, lock, old, keep_lock, active_entries, .{
+    const active_key = if (lf.sectionFor(triple)) |sec| sec.key else section_key;
+    try publishStage(a, io, gen, &slot, &retain, .{ .older_version = active_key }, lock, old, keep_lock, active_entries, .{
         .home_env = options.home_env,
         .explicit_global_dir = options.explicit_global_dir,
         .no_modify_path = options.no_modify_path,
@@ -12988,7 +13172,8 @@ fn publishStage(
     gen: *activation.Generation,
     slot: *[:0]u8,
     retain: *bool,
-    replaced: enum { older_version, same_files },
+    /// `older_version` has the key of the section that `entries` is from.
+    replaced: union(enum) { older_version: ?[]const u8, same_files },
     lock: []const u8,
     old: ?[]const u8,
     keep_lock: bool,
@@ -13005,11 +13190,16 @@ fn publishStage(
     }
     try checkpoint("crash:slot-written");
     slot.* = try gen.finishTemp(a, slot.*);
+    const stage = try childPath(a, slot.*, "store");
+    const users: replaced_mod.Users = switch (replaced) {
+        .older_version => |key| try replaced_mod.findUsers(a, io, .{ .root = stage, .section_key = key, .entries = entries }),
+        .same_files => .{},
+    };
     _ = try publishGeneration(
         a,
         io,
         gen,
-        try childPath(a, slot.*, "store"),
+        stage,
         if (keep_lock) .{ .keep = lock } else .{ .replace = .{
             .bytes = lock,
             .prior_payload_path = if (old != null) try childPath(a, slot.*, "lock") else null,
@@ -13021,6 +13211,7 @@ fn publishStage(
         links.no_modify_path,
         retain,
     );
+    users.print();
     const removed = switch (replaced) {
         .older_version => discardUnusedSlot(a, slot.*),
         .same_files => history_mod.discard(a, slot.*),
@@ -13106,7 +13297,7 @@ test "error-path: publishStage, publishSameFiles, refreshStoreLock" {
             var slot = try gen.makeTemp(arena.allocator());
             defer if (!retain) gen.discardTemp(arena.allocator(), slot);
             try cwd.createDirPath(h, try childPath(arena.allocator(), slot, "store"));
-            try publishStage(arena.allocator(), h, &gen, &slot, &retain, .older_version, text, text, true, &.{}, links);
+            try publishStage(arena.allocator(), h, &gen, &slot, &retain, .{ .older_version = null }, text, text, true, &.{}, links);
             try expectLock(h, text);
         }
     }.body, .{ io, &lf.sections.items[0], lock });
@@ -13196,6 +13387,7 @@ pub fn rollback(
 
     const bin_links = @import("bin_links.zig");
     const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, section.entries);
+    const users = try replaced_mod.findUsers(a, io, .{ .root = stage, .section_key = section.key, .entries = section.entries });
     _ = try publishGeneration(
         allocator,
         io,
@@ -13209,6 +13401,7 @@ pub fn rollback(
         true,
         null,
     );
+    users.print();
     try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", process_scope.here(&.{.{ .id = .verify }}));
     try afterCommit(unsealAfterRollback(a, &gen, &restored.lock), "rolled back, but could not compare the lock with quickpack.yaml", process_scope.here(&.{.{ .id = .install }}));
 }
@@ -13232,7 +13425,7 @@ fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *man
         if (try lacksCommit(a, sec, &m)) lacks = true;
     }
     if (!changed) return;
-    try gen.writeLockOnly(try lf.serialize(a));
+    try gen.writeLockOnly(try lf.fileTextAlloc(a));
     std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
         manifest.LOCK_FILE,
         manifest.MANIFEST_FILE,
@@ -16339,6 +16532,102 @@ test "mayServe: reused files must meet every need of the dependency (#1550)" {
     };
 }
 
+const TEST_KEYS = [_][]const u8{
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g",
+};
+
+test "mayServe: the signer of reused files must satisfy every parent" {
+    const a = std.testing.allocator;
+    var one = try trust.KeyLine.init(a, "one", TEST_KEYS[0..1], false);
+    defer one.deinit(a);
+    var two = try trust.KeyLine.init(a, "two", TEST_KEYS[1..2], false);
+    defer two.deinit(a);
+    var both = try trust.KeyLine.init(a, "root:app", TEST_KEYS[0..2], true);
+    defer both.deinit(a);
+    const signed: SlotFacts = .{ .verified_release = true, .trusted = true, .signer = one.keys[0].fingerprint[0..50].* };
+    const Serves = @TypeOf(mayServe(.{}, undefined));
+    for ([_]struct { SlotFacts, []const trust.KeyLine, Serves }{
+        .{ signed, &.{one}, .yes },
+        .{ signed, &.{ both, one }, .yes },
+        .{ signed, &.{two}, .other_key },
+        .{ signed, &.{ one, two }, .other_key },
+        .{ signed, &.{ two, one }, .other_key },
+        // Files that were there before, files whose signer nobody asked for, and a key that nobody trusted.
+        .{ .{}, &.{one}, .not_signed },
+        .{ .{ .verified_release = true, .trusted = true }, &.{one}, .not_signed },
+        .{ .{ .verified_release = true, .signer = signed.signer }, &.{one}, .yes },
+        .{ .{ .verified_release = true, .signer = signed.signer }, &.{both}, .not_signed },
+    }, 0..) |row, i| {
+        errdefer std.debug.print("row {d}\n", .{i});
+        try std.testing.expectEqual(row[2], mayServe(row[0], .{ .signed_release = true, .standalone = true, .lines = row[1] }));
+    }
+}
+
+test "error-path: GraphResolver.noteKeys, GraphResolver.mustCheckKeys" {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const head = "schema: 2\npackage:\n  name: app\nlibs:\n  child:\n    source: github\n    repo: bob/child\n    version: ^1.0.0\n    publisher_key: " ++ TEST_KEYS[0] ++ "\n";
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            for ([_]struct { []const u8, usize }{
+                .{ head, 1 },
+                // The user wrote this commit of the same repository, which decides its content.
+                .{ head ++ "  other:\n    source: github\n    repo: Bob/child\n    subdir: more\n    rev: " ++ commit ++ "\n", 0 },
+            }) |row| {
+                var m = try manifest.Manifest.parseFromYaml(a, row[0]);
+                defer m.deinit();
+                var resolver: GraphResolver = .{
+                    .allocator = a,
+                    .io = std.testing.io,
+                    .root_manifest = &m,
+                    .active_endpoint = "cpu",
+                    .options = .{ .allow_resolution = true, .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" } },
+                    .snapshot = manifest.Lockfile.init(a),
+                    .walk_filter = &.{},
+                    .update_filter = &.{},
+                    .walk_lock = manifest.Lockfile.init(a),
+                };
+                defer resolver.deinit();
+                const bound: BoundEdge = .{ .source = .unsigned_allowed, .commit = @constCast(commit), .tag = @constCast("v1.0.0") };
+                const dep = m.findDepConst("child").?;
+                // The same parent a second time adds nothing.
+                for (0..2) |_| try GraphResolver.noteKeys(&resolver, dep, "root:app", &bound, "slot");
+                try std.testing.expectEqual(row[1], resolver.linesOf("slot").len);
+                if (row[1] == 0) continue;
+                try std.testing.expect(resolver.linesOf("slot")[0].trusted);
+                // A package that this run did not verify is not trusted.
+                try GraphResolver.noteKeys(&resolver, dep, "parent", &bound, "slot");
+                try std.testing.expect(!resolver.linesOf("slot")[1].trusted);
+                try std.testing.expect(resolver.checksKeys("slot"));
+                resolver.clearKeyLines();
+                try std.testing.expectEqual(@as(usize, 0), resolver.linesOf("slot").len);
+
+                // A replay asks only about a line that the lock does not know.
+                resolver.options.allow_resolution = false;
+                try std.testing.expect(try GraphResolver.mustCheckKeys(&resolver, dep, "root:app"));
+                try std.testing.expect(!try GraphResolver.mustCheckKeys(&resolver, dep, "parent"));
+                {
+                    const entry = try resolver.snapshot.entries.addOne(a);
+                    entry.* = .{ .name = &.{}, .kind = .lib, .source = .github, .resolved = &.{}, .sha256 = &.{} };
+                    entry.name = try a.dupe(u8, "child");
+                    const from = try a.dupe(u8, "root:app");
+                    errdefer a.free(from);
+                    const want = try a.dupe(u8, "^1.0.0");
+                    errdefer a.free(want);
+                    const then = try requestDigest(a, &m, dep, "cpu", resolver.options);
+                    try entry.addEdge(a, .{ .from = from, .want = want, .request_sha256 = then });
+                }
+                try std.testing.expect(!try GraphResolver.mustCheckKeys(&resolver, dep, "root:app"));
+                resolver.snapshot.entries.items[0].edges.items[0].request_sha256.?[0] ^= 1;
+                try std.testing.expect(try GraphResolver.mustCheckKeys(&resolver, dep, "root:app"));
+                resolver.options.expected_fingerprint = @splat('0');
+                try std.testing.expect(!try GraphResolver.mustCheckKeys(&resolver, dep, "root:app"));
+            }
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
@@ -17044,6 +17333,14 @@ test "error-path: readNoticesFileOptional, joinProjectRootFileAlloc, syncProject
     const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
     defer gpa.free(out_file);
 
+    // Larger than any single licence file that qpk reads (#2362).
+    const long = try gpa.alloc(u8, license.LICENSE_FILE_MAX_BYTES + 1);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try writeNoticesFile(gpa, out_file, long);
+    const long_back = (try readNoticesFileOptional(gpa, out_file)).?;
+    defer gpa.free(long_back);
+    try std.testing.expect(std.mem.eql(u8, long, long_back));
     try writeNoticesFile(gpa, out_file, "updated\n");
     const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
     defer gpa.free(read_back);

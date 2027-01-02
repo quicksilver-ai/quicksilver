@@ -1,6 +1,6 @@
 .{
     .name = .quickgroup_ops,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x6ba84decb655068e,
     .minimum_zig_version = "0.17.1",
     .paths = .{""},

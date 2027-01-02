@@ -9,6 +9,7 @@ pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 pub const probe = @import("probe.zig");
 pub const device_file = @import("device_file.zig");
+pub const visible_devices = @import("visible_devices.zig");
 pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
 pub const resolve = @import("resolve.zig");
@@ -17,6 +18,7 @@ pub const c_abi = @import("c_abi.zig");
 pub const backend_catalog = @import("backend_catalog");
 pub const observe = @import("qd_observe");
 pub const capability = @import("capability");
+pub const cpu_level = @import("cpu_level.zig");
 pub const QdObservation = observe.QdObservation;
 
 // Top-level convenience re-exports
@@ -77,6 +79,12 @@ pub const userOverlayPath = probe.userOverlayPath;
 pub const readCompleteProfileFile = probe.readCompleteProfileFile;
 pub const ProbeOptions = probe.ProbeOptions;
 pub const OverlaySources = probe.OverlaySources;
+pub const VisibleDevices = visible_devices.VisibleDevices;
+pub const VisibleDeviceError = visible_devices.VisibleDeviceError;
+pub const VisibleDeviceDiagnostic = visible_devices.VisibleDeviceDiagnostic;
+pub const AmdOrdinalValue = visible_devices.AmdOrdinalValue;
+pub const AmdRuntimeOrdinals = visible_devices.AmdRuntimeOrdinals;
+pub const resolveAmdRuntimeOrdinals = visible_devices.resolveAmdRuntimeOrdinals;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
 pub const ProbedGpu = probe.ProbedGpu;
@@ -148,9 +156,11 @@ test {
     _ = yaml;
     _ = probe;
     _ = device_file;
+    _ = visible_devices;
     _ = devmatch;
     _ = matcher;
     _ = resolve;
     _ = recipes;
     _ = c_abi;
+    _ = cpu_level;
 }

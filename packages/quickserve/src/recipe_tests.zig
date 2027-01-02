@@ -1051,6 +1051,303 @@ test "resolveProjectBackend (#2200): refuses 2 AMD GPUs even when only one match
     }
 }
 
+test "resolveProjectBackend (#2439): identical & different multi-GPU fixtures with/without ROCR/HIP/CUDA_VISIBLE_DEVICES and nonexistent index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "home");
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    const home_dir = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home_dir);
+
+    // Fixture 1: two identical AMD R9700 GPUs.
+    {
+        var r0 = try qd.testProfile(gpa, .{
+            .name = "amd-r9700-rdna4",
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "AMD Radeon AI PRO R9700",
+            .gpu_family = "gfx1201",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer r0.deinit(gpa);
+        var r1 = try r0.clone(gpa);
+        defer r1.deinit(gpa);
+
+        var gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = r0, .endpoints = &.{"rdna4"}, .kfd_node_index = 1 },
+            .{ .id = "0000:02:00.0", .profile = r1, .endpoints = &.{"rdna4"}, .kfd_node_index = 2 },
+        };
+        const host: qd.HostProbe = .{ .host_profile = r0, .gpus = &gpus, .vendor_gpu_counts = .{ .amd = 2 } };
+
+        // Without variable -> refused, naming both cards and ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES.
+        {
+            var d: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "rdna4", "cpu" },
+                .synthetic_host = &host,
+                .diag = &d,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), qd.visible_devices.rocr_env_name) != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), qd.visible_devices.hip_env_name) != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), "0000:01:00.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), "0000:02:00.0") != null);
+        }
+
+        // ROCR_VISIBLE_DEVICES=1 -> succeeds on second R9700.
+        {
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "rdna4", "cpu" },
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .rocr = "1" } },
+                .synthetic_host = &host,
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("rdna4", res.resolution.backend);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+        }
+
+        // HIP_VISIBLE_DEVICES=1 -> succeeds on second R9700.
+        {
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "rdna4", "cpu" },
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .hip = "1" } },
+                .synthetic_host = &host,
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("rdna4", res.resolution.backend);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+        }
+
+        // ROCR_VISIBLE_DEVICES=0,1 leaves 2 GPUs -> still refused naming ROCR_VISIBLE_DEVICES.
+        {
+            var d: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"rdna4"},
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .rocr = "0,1" } },
+                .synthetic_host = &host,
+                .diag = &d,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), qd.visible_devices.rocr_env_name) != null);
+        }
+
+        // Nonexistent index ROCR_VISIBLE_DEVICES=2 -> refused (NEVER silently falls back to cpu!).
+        {
+            var d: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.InvalidVisibleDevice, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "rdna4", "cpu" },
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .rocr = "2" } },
+                .synthetic_host = &host,
+                .diag = &d,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), qd.visible_devices.rocr_env_name) != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), "0..1") != null);
+        }
+    }
+
+    // Fixture 2: two different AMD GPUs (iGPU gfx1036 + dGPU gfx1201).
+    {
+        var igpu = try qd.testProfile(gpa, .{
+            .name = "amd-igpu",
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "AMD Raphael iGPU",
+            .gpu_family = "gfx1036",
+            .vram_gb = @as(u32, 4),
+            .endpoints = @as([]const []const u8, &.{"hip"}),
+        }, .host);
+        defer igpu.deinit(gpa);
+        var dgpu = try qd.testProfile(gpa, .{
+            .name = "amd-r9700-rdna4",
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "AMD Radeon AI PRO R9700",
+            .gpu_family = "gfx1201",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer dgpu.deinit(gpa);
+
+        var gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:0c:00.0", .profile = igpu, .endpoints = &.{"hip"}, .kfd_node_index = 1 },
+            .{ .id = "0000:03:00.0", .profile = dgpu, .endpoints = &.{"rdna4"}, .kfd_node_index = 2 },
+        };
+        const host: qd.HostProbe = .{ .host_profile = dgpu, .gpus = &gpus, .vendor_gpu_counts = .{ .amd = 2 } };
+
+        // ROCR_VISIBLE_DEVICES=1 selects the discrete RDNA4 card cleanly.
+        {
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"rdna4"},
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .rocr = "1" } },
+                .synthetic_host = &host,
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("rdna4", res.resolution.backend);
+            try std.testing.expectEqualStrings("0000:03:00.0", res.resolution.device_id);
+        }
+
+        // ROCR_VISIBLE_DEVICES=0 exposes only the hip-only iGPU -> rdna4-only refuses (NoUsableBackend).
+        try std.testing.expectError(error.NoUsableBackend, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{"rdna4"},
+            .probe_options = .{ .overlays = null, .visible_devices = .{ .rocr = "0" } },
+            .synthetic_host = &host,
+        }));
+    }
+
+    // Fixture 3: two identical NVIDIA RTX 5090 GPUs.
+    {
+        var n0 = try qd.testProfile(gpa, .{
+            .name = "nvidia-rtx-5090",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "NVIDIA GeForce RTX 5090",
+            .gpu_family = "sm120",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer n0.deinit(gpa);
+        var n1 = try n0.clone(gpa);
+        defer n1.deinit(gpa);
+
+        var gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = n0, .endpoints = &.{"cuda"} },
+            .{ .id = "0000:02:00.0", .profile = n1, .endpoints = &.{"cuda"} },
+        };
+        const host: qd.HostProbe = .{ .host_profile = n0, .gpus = &gpus, .vendor_gpu_counts = .{ .nvidia = 2 } };
+
+        // Without CUDA_VISIBLE_DEVICES -> refused naming CUDA_VISIBLE_DEVICES.
+        {
+            var d: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"cuda"},
+                .synthetic_host = &host,
+                .diag = &d,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), qd.visible_devices.cuda_env_name) != null);
+        }
+
+        // With CUDA_VISIBLE_DEVICES=1 -> succeeds on second RTX 5090.
+        {
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "cuda", "cpu" },
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .cuda = "1" } },
+                .synthetic_host = &host,
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("cuda", res.resolution.backend);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+        }
+
+        // Nonexistent index -> refused (never CPU).
+        try std.testing.expectError(error.InvalidVisibleDevice, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{ "cuda", "cpu" },
+            .probe_options = .{ .overlays = null, .visible_devices = .{ .cuda = "9" } },
+            .synthetic_host = &host,
+        }));
+    }
+
+    // Fixture 4: two different NVIDIA GPUs (RTX 4090 + RTX 5090).
+    {
+        var n4090 = try qd.testProfile(gpa, .{
+            .name = "nvidia-rtx-4090",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "NVIDIA GeForce RTX 4090",
+            .gpu_family = "sm89",
+            .vram_gb = @as(u32, 24),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer n4090.deinit(gpa);
+        var n5090 = try qd.testProfile(gpa, .{
+            .name = "nvidia-rtx-5090",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "NVIDIA GeForce RTX 5090",
+            .gpu_family = "sm120",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer n5090.deinit(gpa);
+
+        var gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = n4090, .endpoints = &.{"cuda"} },
+            .{ .id = "0000:02:00.0", .profile = n5090, .endpoints = &.{"cuda"} },
+        };
+        const host: qd.HostProbe = .{ .host_profile = n4090, .gpus = &gpus, .vendor_gpu_counts = .{ .nvidia = 2 } };
+
+        // CUDA_VISIBLE_DEVICES=1 alone -> refused naming CUDA_DEVICE_ORDER=PCI_BUS_ID.
+        {
+            var d: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.InvalidVisibleDevice, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"cuda"},
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .cuda = "1" } },
+                .synthetic_host = &host,
+                .diag = &d,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, d.message(), "CUDA_DEVICE_ORDER=PCI_BUS_ID") != null);
+        }
+
+        // CUDA_VISIBLE_DEVICES=1 + CUDA_DEVICE_ORDER=PCI_BUS_ID -> succeeds on RTX 5090.
+        {
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"cuda"},
+                .probe_options = .{ .overlays = null, .visible_devices = .{ .cuda = "1", .cuda_device_order = "PCI_BUS_ID" } },
+                .synthetic_host = &host,
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("cuda", res.resolution.backend);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+            try std.testing.expectEqualStrings("nvidia-rtx-5090", res.resolution.profile.name);
+        }
+    }
+}
+
 test "S4 B1b: every build-time embedded builtin recipe loads through quickdevice.loadRecipesWithBuffers and validates serve: cleanly" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -5480,7 +5777,7 @@ test "recipes: unknown recipe keys and newer schema versions suggest upgrading q
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
     }
 
-    // 3. Unknown key passed via CLI `--defaults` does NOT tell the user to upgrade qsrv.
+    // 3. A refused `--defaults` names the flag, not the recipe key, and does NOT tell the user to upgrade qsrv.
     {
         var apple10 = try qd.testProfile(gpa, .{
             .vendor = qd.Vendor.apple,
@@ -5495,18 +5792,28 @@ test "recipes: unknown recipe keys and newer schema versions suggest upgrading q
         defer apple10.deinit(gpa);
 
         var empty_set: qd.RecipeSet = .{};
-        var diag: qs.recipes.Diagnostic = .{};
-        try std.testing.expectError(
-            error.UnknownServeKey,
-            qs.recipes.resolveServeConfig(gpa, .{
+        for ([_]struct { json: []const u8, err: anyerror, text: []const u8 }{
+            .{ .json = "{\"bogus\":1}", .err = error.UnknownServeKey, .text = "unknown key 'bogus' in --defaults" },
+            .{ .json = "{\"top_p\":2}", .err = error.InvalidDefaults, .text = "invalid --defaults (top_p): " },
+        }) |row| {
+            var diag: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(row.err, qs.recipes.resolveServeConfig(gpa, .{
                 .device = &apple10,
                 .backend = "metal",
                 .set = &empty_set,
-                .flags = .{ .defaults_json = "{\"bogus\":1}" },
-            }, &diag),
+                .flags = .{ .defaults_json = row.json },
+            }, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.text) != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), "newer qsrv") == null);
+        }
+
+        // The same bad value in a recipe names the recipe key.
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidDefaults,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  defaults:\n    top_p: 2\n", "", &diag),
         );
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown key 'bogus' in --defaults") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "newer qsrv") == null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "invalid serve.defaults (top_p): ") != null);
     }
 
     // 4. formatRecipeLoadFailure appends the upgrade hint on unknown recipe keys & unsupported schema, and omits it otherwise.

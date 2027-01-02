@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2026 Apple Inc.
+// The max, min, clamp and relu helpers follow MLX v0.33.0 binary_ops.h and its reductions (MIT, see NOTICE). Changes: rewritten on the bits of the numbers; all else is Quicksilver-authored.
 // Quicksilver Single-Owner Non-Finite Propagation & MLX Float-Ordering Header
 // (`src/metal/qs_nonfinite.h`).
 //

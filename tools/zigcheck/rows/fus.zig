@@ -406,6 +406,20 @@ pub const rows = [_]Row{
                 .remover = "none: static fusion graph declaration",
             },
             .{
+                .site = .{ .path = "packages/quickgroup-fusion/src/graphs.zig", .decl = "graph_drf05_qkv_norm_rope_mlx" },
+                .name = "slots",
+                .count = 1,
+                .reason = "static Graph literal initializing .slots field",
+                .remover = "none: static fusion graph declaration",
+            },
+            .{
+                .site = .{ .path = "packages/quickgroup-fusion/src/graphs.zig", .decl = "graph_drf05_qkv_norm_rope_mlx" },
+                .name = "slot_contracts",
+                .count = 1,
+                .reason = "static Graph literal initializing .slot_contracts field",
+                .remover = "none: static fusion graph declaration",
+            },
+            .{
                 .site = .{ .path = "packages/quickgroup-nax-int8/src/graphs.zig", .decl = "node_int8_tile_weight_loader" },
                 .name = "prologue",
                 .count = 1,

@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.5, with quickdevice 0.1.4. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The [releases page](https://github.com/quicksilver-ai/quicksilver/releases) lists the versions. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -130,7 +130,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). `--register` also lists it on qsrv.ai. |
 | `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
 | `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
-| `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
+| `qpk trust add\|list\|remove\|revoke` | Manages the SSH keys of other publishers that you trust, and the keys that you refuse for good. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk registry orgs`, `qpk registry show <org>`, `qpk registry history <org>` | Shows the organizations on [qsrv.ai](https://qsrv.ai), their repositories and members, and the last changes. `--json` prints JSON. A listing does not make a package trusted. |
 | `qpk registry register <org>`, `qpk registry add\|remove <org>/<repo>` | Registers your organization on qsrv.ai, and lists your repositories there. More commands manage its members and keys, or delete it. [List your packages on qsrv.ai](../../docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai) has the steps. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
@@ -247,6 +247,12 @@ The trusted keys file is `~/.config/qpk/allowed_signers`, or `$XDG_CONFIG_HOME/q
 
 `qpk` refuses a trusted keys file with a bad line. Each command that reads the file stops and names the line, for example `qpk trust: refusing allowed_signers line 3: undecodable SSH public key for '<publisher>'`. Fix or delete that line in a text editor. Each key line must be exactly `<publisher> <keytype> <base64>`. Empty lines and lines that start with `#` are allowed.
 
+`qpk trust revoke SHA256:<base64>` refuses a key for good, for example a stolen one. No release signed with it is accepted any more, whoever trusts or names the key. The file is `revoked_keys` beside `allowed_signers`, with one fingerprint on each line. To take a key back in, delete its line.
+
+#### Keys that a package names
+
+A `quickpack.yaml` can name the key that must sign a dependency, with `publisher_key:` ([how to write it](../../docs/QUICKPACK-AUTHORING.md#name-the-keys-of-your-dependencies)). `qpk` then takes that dependency only from a release with a signature of this key, and stops for any other. If you trust a publisher, its packages can also name the keys of the packages that they need. `qpk` then does not ask you about those, unless you have another key for the same publisher.
+
 The checks need `ssh-keygen` from OpenSSH 8.2 or later. `qpk` builds from source without an error in these cases:
 
 - You answer `N`, or there is no terminal.
@@ -264,6 +270,8 @@ If a check fails, `qpk` stops with `InvalidReleaseSignature`. A line above the e
 - `invalid release.pub`, `release.pub digest mismatch`, or `SHA256SUMS.sig does not match release.pub`: ask the publisher through its own channel.
 - `does not match --trust-publisher`: get the fingerprint again from the publisher's channel.
 - `--trust-publisher specified for '<publisher>' but release has no SHA256SUMS.sig` (or `no release.pub`): the release is not signed. Ask the publisher through its own channel.
+- `it is signed with the key ..., which is not allowed here`: the lines below name each package that allows other keys. Ask the publisher of the dependency through its own channel. If it changed its key, change `publisher_key:` in your file, or move to a newer version of the package that names the key.
+- `which you revoked`: the key is in your `revoked_keys`. Move to a version that is signed with another key.
 - `ssh-keygen` is missing: install OpenSSH 8.2 or later.
 - A lock from an older `qpk` names a ready-built archive, and this computer trusts no key: run `qpk trust add`, pass `--trust-publisher`, or run `qpk lock --from-source`.
 
@@ -282,7 +290,7 @@ Ask the publisher through its own channel whether it changed its key. Then do on
 - The publisher did not change its key: change nothing, keep your lock, and tell the publisher. Somebody else may have signed the release.
 - The publisher changed its key: get the new key line from the publisher's channel. Or use `release.pub` of the new release, and check it with `ssh-keygen -lf` as in [Trust a publisher without the prompt](#trust-a-publisher-without-the-prompt). Add the new key with `qpk trust add`. Keep the old key. `qpk` accepts any trusted key of a publisher, so your older locked versions still install. In CI, pass `--trust-publisher` once for the old and once for the new fingerprint during the change. Remove the old one in the commit that moves the lock to a version signed with the new key.
 - The old key was stolen: do these steps now, on every computer and in every CI job:
-  1. Run `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that it prints `removed 1 key(s) for <publisher>`, and that `qpk trust list` no longer shows the old fingerprint.
+  1. Run `qpk trust revoke SHA256:<old>`, and then `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that it prints `removed 1 key(s) for <publisher>`, and that `qpk trust list` no longer shows the old fingerprint.
   2. Change every `--trust-publisher <publisher>=SHA256:<old>` to the new fingerprint. Delete every CI `qpk trust add` line for the old key. Never add both keys.
   3. Add the new key with `qpk trust add`.
   4. Run `qpk install --frozen`. It checks every locked release again. A release signed with the old key now stops. `qpk lock --from-source` stops on it too.

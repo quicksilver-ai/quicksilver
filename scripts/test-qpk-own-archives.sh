@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The license check on every file of this repository, and `qpk publish --check` on the real source of each of its
-# packages that can be published (#2011). quickpack has a source archive with its libraries. qpk packs the others
-# itself and takes their libraries from the commit (#1291).
+# packages that can be published (#2011). qpk packs each one itself and takes its libraries from the commit (#1291).
 # test-qpk-release-dry-run.sh uses a small stand-in for quickpack, which hides a finding in a real file.
 #
 # Usage: scripts/test-qpk-own-archives.sh
@@ -39,15 +38,9 @@ field() {
 
 # check <package> <copy> <folder>: the output goes to $work/<package>-<copy>.txt, the exit code to the .rc beside it
 check() {
-  local package="$1" repo="$work/$2" folder="$3" dir="$work/$1-$2" archive args=(--package "$1") rc=0
+  local repo="$work/$2" folder="$3" dir="$work/$1-$2" args=(--package "$1") rc=0
   # qpk finds a package by its name only under packages/.
   [[ "$folder" == packages/* ]] || args=(--folder "$folder")
-  if [[ "$package" == quickpack ]]; then
-    archive="$dir/$package-$(field "$repo/$folder/quickpack.yaml" version)-source.tar.gz"
-    mkdir -p "$dir"
-    "$repo/scripts/qpk-source-archive.sh" "$archive" >"$dir.txt" 2>&1 || { echo 1 >"$dir.rc"; return; }
-    args+=(--source-archive "$archive")
-  fi
   (cd "$repo" && "$qpk" publish --check "${args[@]}") >"$dir.txt" 2>&1 || rc=$?
   echo "$rc" >"$dir.rc"
 }

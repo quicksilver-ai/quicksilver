@@ -17,6 +17,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "AutoHashMap", .kind = .subtree },
     .{ .path = "AutoHashMapUnmanaged", .kind = .subtree },
     .{ .path = "EnumArray", .kind = .subtree },
+    .{ .path = "MultiArrayList", .kind = .subtree },
     .{ .path = "Random", .kind = .subtree },
     .{ .path = "StaticStringMap", .kind = .subtree },
     .{ .path = "StringArrayHashMap", .kind = .subtree },
@@ -49,11 +50,13 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "json.parseFromTokenSourceLeaky", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "json.Value.jsonParse", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "json.Value.jsonParseFromValue", .kind = .owned, .owner_row_id = "JSON-1" },
+    .{ .path = "json.Scanner.initCompleteInput", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "log", .kind = .subtree },
     .{ .path = "macho", .kind = .subtree },
     .{ .path = "math", .kind = .subtree },
     .{ .path = "mem", .kind = .subtree },
     .{ .path = "meta", .kind = .subtree },
+    .{ .path = "simd", .kind = .subtree },
     .{ .path = "sort", .kind = .subtree },
     .{ .path = "time", .kind = .subtree },
     .{ .path = "unicode", .kind = .subtree },
@@ -1416,6 +1419,48 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "others" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc, a fixed path of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "scan" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc/<pid>/cmdline and maps, fixed paths of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "seeOpenFolders" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc/<pid>/fd, a fixed path of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "seeOpenFolders" },
+                .name = "statFollow",
+                .count = 1,
+                .reason = "asks if an open file of another program is a folder; /proc shows it as a link (#2386)",
+                .remover = "none: reads only the kind",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "ProcessInfo.readProc" },
+                .name = "statFollow",
+                .count = 1,
+                .reason = "the user of a process is the owner of /proc/<pid>, a folder of the kernel (#2386)",
+                .remover = "none: reads only the owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "ProcessInfo.readProc" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc/<pid>/stat, a fixed path of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "openRootDirNoFollow" },
                 .name = "typed",
                 .count = 3,
@@ -2414,6 +2459,20 @@ pub const rows = [_]Row{
                 .remover = "none: subprocess pipe handle",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "others" },
+                .name = "std.c.getpid",
+                .count = 1,
+                .reason = "leaves out this process and its parents when it looks for users of a package (#2386)",
+                .remover = "none: process number, not a file",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "look" },
+                .name = "std.c.getpid",
+                .count = 1,
+                .reason = "asks macOS about this process, to see if it still answers the question for mapped files (#2386)",
+                .remover = "none: process number, not a file",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "BatchPipe.stdoutFile" },
                 .name = "std.Io.File",
                 .count = 1,
@@ -2482,6 +2541,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "qsrv bench starts each run's server child from this same qsrv executable",
                 .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/media.zig", .decl = "decodePngWithOptionsAlloc" },
+                .name = "std.compress.flate.Decompress.init",
+                .count = 1,
+                .reason = "in-memory inflate of a PNG IDAT, no file access",
+                .remover = "none: PNG IDAT inflate",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },
@@ -2981,6 +3047,14 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig build graph",
             },
             .{
+                .site = .{ .path = "packages/quickgrammar/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
                 .site = .{ .path = "packages/qs_nonfinite/build.zig", .decl = "build" },
                 .name = "std.Build",
                 .count = 1,
@@ -3128,6 +3202,34 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "gives the terminal to a script after `fg`, and takes it back (#2028)",
                 .remover = "none: the one owner of process groups and the terminal (TL-2)",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.proc_listallpids" },
+                .name = "proc_listallpids",
+                .count = 1,
+                .reason = "macOS: lists the processes that can use a package (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.proc_pidinfo" },
+                .name = "proc_pidinfo",
+                .count = 1,
+                .reason = "macOS: user, start time, folders and mapped files of a process (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.proc_pidfdinfo" },
+                .name = "proc_pidfdinfo",
+                .count = 1,
+                .reason = "macOS: the path of a folder that a process holds open (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.sysctl" },
+                .name = "sysctl",
+                .count = 1,
+                .reason = "macOS: the command line of a process, KERN_PROCARGS2 (#2386)",
+                .remover = "none: the one owner of questions about other processes",
             },
             .{
                 .site = .{ .path = "packages/quickmlx/src/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
@@ -3405,7 +3507,22 @@ pub const rows = [_]Row{
         .added_by = "fsopen-755",
         .scope = &.{""},
         .owners = &.{},
-        .allow = &.{},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickdevice/src/cpu_level.zig", .decl = "cpuid" },
+                .name = "asm",
+                .count = 1,
+                .reason = "CPUID names the features of an x86-64 processor; std has no public function for it (#2449)",
+                .remover = "none: reads the processor, calls nothing",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/cpu_level.zig", .decl = "readXcr0" },
+                .name = "asm",
+                .count = 1,
+                .reason = "XGETBV says which registers the operating system saves; std has no public function for it (#2449)",
+                .remover = "none: reads the processor, calls nothing",
+            },
+        },
         .include_tests = true,
         .rule = .{ .no_inline_asm = {} },
     },
@@ -3495,12 +3612,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
     // +1 qs_gpu_test_before_each, the hook of the GPU test runner;
     // +5 usleep and pthread externs: the residency tests are three files and a shared fake backend, #1644;
-    // +3 process group and terminal calls of program.zig, #2028).
+    // +3 process group and terminal calls of program.zig, #2028;
+    // +4 macOS questions about other processes in running.zig, #2386).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 49), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 53), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -3516,12 +3634,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     }
     try std.testing.expectEqual(@as(usize, 0), fsn5_follow_up_count);
 
-    // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 0 allow rows).
+    // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 2 allow rows:
+    // cpu_level.zig reads CPUID and XCR0, #2449).
     try std.testing.expectEqual(@as(usize, 1), fsn6_live.scope.len);
     try std.testing.expectEqualStrings("", fsn6_live.scope[0]);
     try std.testing.expect(fsn6_live.include_tests);
     try std.testing.expectEqual(@as(usize, 0), fsn6_live.owners.len);
-    try std.testing.expectEqual(@as(usize, 0), fsn6_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 2), fsn6_live.allow.len);
 
     // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N / FS-N5 allow entries.
     for ([_]zc.Row{ fs1_live, fs2_live, fsn_live, fsn5_live }) |row| {
@@ -4661,7 +4780,8 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
     const a = std.testing.allocator;
     var fsn5 = findLiveRow("FS-N5") orelse return error.MissingFsN5Row;
     fsn5.allow = &.{};
-    const fsn6 = findLiveRow("FS-N6") orelse return error.MissingFsN6Row;
+    var fsn6 = findLiveRow("FS-N6") orelse return error.MissingFsN6Row;
+    fsn6.allow = &.{};
 
     // 1. N6 red fixtures: asm volatile in fn, container-level comptime { asm }, asm inside test block,
     //    asm inside fsopen (no exemption), and asm inside scripts/ (whole-repo scope).

@@ -15,6 +15,7 @@ const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
 const devmatch = @import("devmatch.zig");
+const visible_devices = @import("visible_devices.zig");
 
 const Allocator = std.mem.Allocator;
 const DeviceProfile = prof.DeviceProfile;
@@ -89,7 +90,7 @@ pub const DeviceResolution = struct {
     }
 };
 
-pub const ResolveError = devmatch.BackendResolveError || yaml.OverlayError || fsopen.Error || std.Io.File.OpenError || error{ UnknownDeviceId, ProjectOverlayNotCompleteProfile };
+pub const ResolveError = devmatch.BackendResolveError || yaml.OverlayError || fsopen.Error || std.Io.File.OpenError || visible_devices.VisibleDeviceError || error{ UnknownDeviceId, ProjectOverlayNotCompleteProfile };
 
 fn cloneDevices(allocator: Allocator, src: []const probe.ProbedGpu) ![]probe.ProbedGpu {
     if (src.len == 0) return &.{};
@@ -167,7 +168,45 @@ pub fn saveBackendChoice(
     try qsyaml.writeScalar(w, canon);
     try w.writeByte('\n');
 
-    try fsopen.replaceFile(allocator, fsopen.CWD, path, aw.written(), .{ .source = .home_config, .max_bytes = 0 });
+    try fsopen.replaceVerifiedFile(allocator, fsopen.CWD, path, aw.written(), .{
+        .source = .home_config,
+        .max_bytes = MAX_CHOICE_FILE_BYTES,
+    }, ChoiceCheck{ .project_dir = canon_proj, .device_id = device_id, .backend = canon });
+}
+
+const ChoiceCheck = struct {
+    project_dir: []const u8,
+    device_id: []const u8,
+    backend: []const u8,
+
+    pub fn verify(self: ChoiceCheck, allocator: Allocator, text: []const u8) error{ OutOfMemory, ChoiceNotReadBack }!void {
+        var got = try parseBackendChoice(allocator, text, "", "", false) orelse return error.ChoiceNotReadBack;
+        defer got.deinit(allocator);
+        if (!std.mem.eql(u8, got.project_dir, self.project_dir) or
+            !std.mem.eql(u8, got.device_id, self.device_id) or
+            !std.mem.eql(u8, got.backend, self.backend)) return error.ChoiceNotReadBack;
+    }
+};
+
+test "error-path: parseBackendChoice, ChoiceCheck.verify" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            const text = "schema_version: 1\nproject_dir: /p\ndevice_id: \"0000:03:00.0\"\nbackend: hip\n";
+            var got = (try parseBackendChoice(a, text, "", "", false)).?;
+            defer got.deinit(a);
+            try ChoiceCheck.verify(.{ .project_dir = "/p", .device_id = "0000:03:00.0", .backend = "hip" }, a, text);
+            for ([_]ChoiceCheck{
+                .{ .project_dir = "/q", .device_id = "0000:03:00.0", .backend = "hip" },
+                .{ .project_dir = "/p", .device_id = "0000:04:00.0", .backend = "hip" },
+                .{ .project_dir = "/p", .device_id = "0000:03:00.0", .backend = "cuda" },
+            }) |other| {
+                if (ChoiceCheck.verify(other, a, text)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.ChoiceNotReadBack) return err;
+            }
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 /// Loads and validates a saved choice for `project_dir` under `home_dir`.
@@ -195,8 +234,13 @@ pub fn loadBackendChoice(
         },
     };
     defer allocator.free(raw);
+    return parseBackendChoice(allocator, raw, project_dir, path, warn_malformed);
+}
 
-    var doc = qsyaml.parse(allocator, raw, .{}) catch {
+/// `path` is the file that `raw` comes from, for the warnings.
+fn parseBackendChoice(allocator: Allocator, raw: []const u8, project_dir: []const u8, path: []const u8, warn_malformed: bool) Allocator.Error!?SavedChoice {
+    var doc = qsyaml.parse(allocator, raw, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         if (warn_malformed) std.debug.print("quickdevice: ignoring malformed saved choice '{s}'\n", .{path});
         return null;
     };
@@ -246,16 +290,31 @@ pub fn resolveDevice(
     var owned_host: ?probe.HostProbe = null;
     defer if (owned_host) |*h| h.deinit(allocator);
 
-    const host: *const probe.HostProbe = if (opts.synthetic_host) |sh|
-        sh
-    else blk: {
+    var vis_diag: visible_devices.VisibleDeviceDiagnostic = .{};
+    const host: *const probe.HostProbe = if (opts.synthetic_host) |sh| blk_syn: {
+        if (!opts.probe_options.visible_devices.hasAny()) break :blk_syn sh;
+        owned_host = visible_devices.cloneAndApply(allocator, sh, opts.probe_options.visible_devices, &vis_diag) catch |err| {
+            if (opts.probe_options.visible_diag) |vd_out| vd_out.* = vis_diag;
+            if (choice_out) |co| {
+                if (vis_diag.hasMessage()) co.message = try allocator.dupe(u8, vis_diag.message());
+            }
+            return err;
+        };
+        break :blk_syn &owned_host.?;
+    } else blk: {
         var failed_ov: probe.FailedOverlay = .{};
         defer failed_ov.deinit(allocator);
         var probe_opts = opts.probe_options;
         probe_opts.failed_overlay = &failed_ov;
+        probe_opts.visible_diag = &vis_diag;
         owned_host = probe.probeHostDevices(allocator, probe_opts) catch |err| {
+            if (opts.probe_options.visible_diag) |vd_out| vd_out.* = vis_diag;
             if (choice_out) |co| {
-                if (failed_ov.err != null) co.message = try std.fmt.allocPrint(allocator, "{f}", .{&failed_ov});
+                if (vis_diag.hasMessage()) {
+                    co.message = try allocator.dupe(u8, vis_diag.message());
+                } else if (failed_ov.err != null) {
+                    co.message = try std.fmt.allocPrint(allocator, "{f}", .{&failed_ov});
+                }
             }
             return err;
         };

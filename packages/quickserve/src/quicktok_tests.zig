@@ -808,6 +808,9 @@ const ThinkEngineState = struct {
     saw_tool_gate: bool = false,
     last_tool_gate_opener: ?[]u32 = null,
     last_tool_gate_think_end: u32 = qe.no_token,
+    caps_grammar: bool = false,
+    /// The grammar of the last request. `text` is a copy.
+    last_grammar: ?struct { kind: qe.GrammarKind, text: []u8, after: u32 } = null,
     cancelled: std.atomic.Value(bool) = .init(false),
     /// Wait before each batch. The tokens then come from a thread of their own, after `submit` returned.
     batch_delay_ms: u32 = 0,
@@ -819,6 +822,7 @@ const ThinkEngineState = struct {
         if (self.emitter) |t| t.join();
         if (self.last_prompt) |p| self.gpa.free(p);
         if (self.last_tool_gate_opener) |op| self.gpa.free(op);
+        if (self.last_grammar) |g| self.gpa.free(g.text);
     }
 };
 
@@ -832,7 +836,7 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
     info.* = .{
         .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qwen4-test"),
         .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
-        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate, .prefix_cache = st.caps_prefix_cache },
+        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate, .grammar = st.caps_grammar, .prefix_cache = st.caps_prefix_cache },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
@@ -844,6 +848,8 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
 }
 
 fn thinkCancel(e: *anyopaque, _: u64) callconv(.c) void {
+    // The handle of another mock is smaller, so the store would go to foreign memory.
+    if (e != @as(?*anyopaque, @ptrCast(g_think_state))) @panic("thinkCancel got the handle of another engine");
     const st: *ThinkEngineState = @ptrCast(@alignCast(e));
     st.cancelled.store(true, .release);
 }
@@ -864,6 +870,11 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
         st.last_tool_gate_opener = st.gpa.dupe(u32, qe.items(u32, tg.opener)) catch null;
         st.last_tool_gate_think_end = tg.think_end;
     }
+    if (st.last_grammar) |prev| st.gpa.free(prev.text);
+    st.last_grammar = if (req.grammar) |g|
+        (if (st.gpa.dupe(u8, g.text.slice())) |text| .{ .kind = g.kind, .text = text, .after = g.after } else |_| null)
+    else
+        null;
     st.mu.unlock(st.io);
 
     const prompt_len: u32 = @intCast(prompt.len);
@@ -3818,6 +3829,99 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
     }
 }
 
+test "quickserve+quicktok (#2414): response_format reaches the engine, and what it cannot enforce is a 400 by name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qwen_tpl = try qt.Template.open(gpa, QWEN_XML_TOOL_TEMPLATE, null);
+    defer qwen_tpl.deinit();
+    const answer = try qt_tok.encodeAlloc(gpa, "</think>\n{}", .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(answer);
+    const batches = try singleTokenBatchesAlloc(gpa, answer);
+    defer gpa.free(batches);
+
+    const Want = union(enum) { none, grammar: struct { kind: qe.GrammarKind, text: []const u8 }, refused: []const u8 };
+    const schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"a\"],\"additionalProperties\":false}";
+    const tool = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],";
+    const cases = [_]struct { caps: bool = true, extra: []const u8 = "", format: []const u8, want: Want }{
+        .{ .format = "null", .want = .none },
+        .{ .format = "{\"type\":\"text\"}", .want = .none },
+        .{ .format = "{\"type\":\"json_object\"}", .want = .{ .grammar = .{ .kind = .json_object, .text = "" } } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"strict\":true,\"schema\":" ++ schema ++ "}}", .want = .{ .grammar = .{ .kind = .json_schema, .text = schema } } },
+        .{ .caps = false, .format = "{\"type\":\"json_object\"}", .want = .{ .refused = "unsupported_capability" } },
+        .{ .extra = tool, .format = "{\"type\":\"json_object\"}", .want = .{ .refused = "together with 'tools'" } },
+        .{ .format = "\"json_object\"", .want = .{ .refused = "must be an object" } },
+        .{ .format = "{}", .want = .{ .refused = "missing 'type'" } },
+        .{ .format = "{\"type\":1}", .want = .{ .refused = "must be a string" } },
+        .{ .format = "{\"type\":\"xml\"}", .want = .{ .refused = "must be 'text', 'json_object' or 'json_schema'" } },
+        .{ .format = "{\"type\":\"json_schema\"}", .want = .{ .refused = "missing 'json_schema'" } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":[]}", .want = .{ .refused = "'response_format.json_schema' must be an object" } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\"}}", .want = .{ .refused = "missing 'schema'" } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"string\",\"pattern\":\"a\"}}}", .want = .{ .refused = "'pattern' is not supported" } },
+    };
+    for ([_]bool{ true, false }) |caps| {
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = batches, .caps_grammar = caps };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{ .model_dir = "m", .served_model_name = "qwen4-test" }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&qwen_tpl, null);
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        for (cases) |case| {
+            if (case.caps != caps) continue;
+            errdefer std.debug.print("response_format {s}\n", .{case.format});
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}\"response_format\":{s}}}",
+                .{ case.extra, case.format },
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            switch (case.want) {
+                .refused => |text| {
+                    try std.testing.expectEqual(@as(u16, 400), r.status);
+                    try std.testing.expect(std.mem.indexOf(u8, r.body, text) != null);
+                },
+                .none => {
+                    try std.testing.expectEqual(@as(u16, 200), r.status);
+                    st.mu.lockUncancelable(io);
+                    defer st.mu.unlock(io);
+                    try std.testing.expect(st.last_grammar == null);
+                },
+                .grammar => |want| {
+                    try std.testing.expectEqual(@as(u16, 200), r.status);
+                    st.mu.lockUncancelable(io);
+                    defer st.mu.unlock(io);
+                    const got = st.last_grammar orelse return error.NoGrammar;
+                    try std.testing.expectEqual(want.kind, got.kind);
+                    try std.testing.expectEqualStrings(want.text, got.text);
+                    try std.testing.expectEqual(@as(u32, 4), got.after);
+                },
+            }
+        }
+    }
+}
+
 test "quickserve+quicktok (#1668): tool_choice required and named function fail-closed without Caps.tool_gate, forward Request.tool_gate when supported, and allow auto everywhere" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -5599,4 +5703,958 @@ test "quickserve+quicktok (#1742): bounded JSON nesting across tool dialects and
             },
         }
     }
+}
+
+const VisionCapturedMedia = struct {
+    at: u32,
+    width: u32,
+    height: u32,
+    hash: u64,
+    rgb: []const u8,
+};
+
+const VisionMockState = struct {
+    gpa: Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    rows_per_image: u32 = 4,
+    captured_prompt: []u32 = &.{},
+    captured_media: std.ArrayList(VisionCapturedMedia) = .empty,
+    captured_cache: qe.CacheHint = .{},
+    /// Whether the engine declares `Caps.grammar`, and the schema of the last request.
+    grammar: bool = false,
+    captured_schema: std.ArrayList(u8) = .empty,
+
+    fn reset(self: *VisionMockState) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.captured_prompt.len > 0) self.gpa.free(self.captured_prompt);
+        self.captured_prompt = &.{};
+        for (self.captured_media.items) |m| if (m.rgb.len > 0) self.gpa.free(m.rgb);
+        self.captured_media.clearRetainingCapacity();
+        self.captured_cache = .{};
+    }
+
+    fn deinit(self: *VisionMockState) void {
+        self.reset();
+        self.captured_media.deinit(self.gpa);
+        self.captured_schema.deinit(self.gpa);
+    }
+};
+
+var g_vision_state: ?*VisionMockState = null;
+
+fn visionOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+    info.* = .{
+        .vocab_size = 32,
+        .caps = .{ .images = true, .prefix_cache = true, .grammar = g_vision_state.?.grammar },
+        .context_window = 512,
+        .max_concurrent = 4,
+    };
+    info.setEos(&.{2});
+    out.* = qe.Verdict.ok;
+    return @ptrCast(g_vision_state.?);
+}
+
+fn visionMediaRows(raw: *anyopaque, m: *const qe.Media) callconv(.c) u32 {
+    const st: *VisionMockState = @ptrCast(@alignCast(raw));
+    if (st.rows_per_image == 0) return 0;
+    return st.rows_per_image + m.width;
+}
+
+fn visionSubmit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+    const st: *VisionMockState = @ptrCast(@alignCast(raw));
+    st.mu.lockUncancelable(st.io);
+    if (st.captured_prompt.len > 0) st.gpa.free(st.captured_prompt);
+    st.captured_prompt = st.gpa.dupe(u32, qe.items(u32, req.prompt)) catch &.{};
+    for (st.captured_media.items) |m| if (m.rgb.len > 0) st.gpa.free(m.rgb);
+    st.captured_media.clearRetainingCapacity();
+    for (qe.items(qe.Media, req.media)) |m| {
+        const rgb_copy = st.gpa.dupe(u8, qe.items(u8, m.data)) catch &.{};
+        st.captured_media.append(st.gpa, .{
+            .at = m.at,
+            .width = m.width,
+            .height = m.height,
+            .hash = m.hash,
+            .rgb = rgb_copy,
+        }) catch {};
+    }
+    st.captured_cache = req.cache;
+    st.captured_schema.clearRetainingCapacity();
+    if (req.grammar) |g| st.captured_schema.appendSlice(st.gpa, g.text.slice()) catch {};
+    st.mu.unlock(st.io);
+
+    const prompt_len: u32 = @intCast(req.prompt.len);
+    const pf: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
+    if (sink.event(sink.ctx, id, &pf) == .go) {
+        var tok_ev: qe.Event = .{ .kind = .tokens };
+        tok_ev.setTokens(&.{ 15, 16 }); // "ok"
+        _ = sink.event(sink.ctx, id, &tok_ev);
+    }
+    const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .prompt_tokens = prompt_len };
+    _ = sink.event(sink.ctx, id, &fin);
+    return qe.Verdict.ok;
+}
+
+const vision_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = visionOpen,
+    .close = capClose,
+    .submit = visionSubmit,
+    .cancel = capCancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = visionMediaRows,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+const vision_no_rows_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = visionOpen,
+    .close = capClose,
+    .submit = visionSubmit,
+    .cancel = capCancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = null,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, media_rows expand, anti-spoof, cache cold, fail-closed)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const vlm_tok_json =
+        \\{"version":"1.0","normalizer":null,"post_processor":null,
+        \\ "added_tokens":[
+        \\   {"id":5,"content":"<|vision_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":6,"content":"<|vision_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":7,"content":"<|image_pad|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        \\ ],
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{
+        \\   "<":0,"|":1,"i":2,"m":3,"a":4,"g":8,"e":9,"_":10,"p":11,"d":12,">":13," ":14,"o":15,"k":16,
+        \\   "<|vision_start|>":5,"<|vision_end|>":6,"<|image_pad|>":7
+        \\ }}}
+    ;
+    const vlm_tpl_src =
+        \\{%- for m in messages -%}
+        \\{%- if m.content is string -%}{{ m.content }}
+        \\{%- else -%}{%- for c in m.content -%}
+        \\{%- if c.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>
+        \\{%- elif c.type == 'text' -%}{{ c.text }}{%- endif -%}
+        \\{%- endfor -%}{%- endif -%}
+        \\{%- endfor -%}
+    ;
+
+    const png_1x1_red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const jpg_1x1_white = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, vlm_tok_json);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, vlm_tpl_src, null);
+    defer qt_tpl.deinit();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var st: VisionMockState = .{ .gpa = gpa, .io = io, .rows_per_image = 3 };
+    defer st.deinit();
+    g_vision_state = &st;
+    defer g_vision_state = null;
+
+    var quiet_sink = qs.diag.LogSink.discard();
+
+    {
+        var host = try qs.EngineHost.open(gpa, &vision_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "vlm-test",
+        }, 1700000000, null);
+        defer host.close();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        // 1. Multi-image request (1x1 red PNG + literal "<|image_pad|>" user text + 1x1 white JPEG).
+        {
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[" ++
+                    "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}," ++
+                    "{{\"type\":\"text\",\"text\":\" <|image_pad|> \"}}," ++
+                    "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}" ++
+                    "]}}]}}",
+                .{ png_1x1_red, jpg_1x1_white },
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+
+            // Verify engine received 2 images with exact RGB888, SHA-256 hash, expanded pad runs,
+            // and cold/non-cached CacheHint (Option A).
+            try std.testing.expectEqual(@as(usize, 2), st.captured_media.items.len);
+            const m0 = st.captured_media.items[0];
+            const m1 = st.captured_media.items[1];
+            try std.testing.expectEqual(@as(u32, 1), m0.width);
+            try std.testing.expectEqual(@as(u32, 1), m0.height);
+            try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, m0.rgb);
+            try std.testing.expectEqual(qs.media.sha256ToU64(qs.media.computeImageSha256(1, 1, &.{ 255, 0, 0 })), m0.hash);
+            try std.testing.expectEqual(@as(u32, 1), m1.width);
+            try std.testing.expectEqual(@as(u32, 1), m1.height);
+            try std.testing.expect(m0.hash != m1.hash);
+
+            // Each 1x1 image expanded to rows_per_image(3) + width(1) = 4 consecutive <|image_pad|> tokens (id=7).
+            try std.testing.expectEqual(@as(u32, 1), m0.at);
+            try std.testing.expectEqual(@as(u32, 5), st.captured_prompt[0]); // <|vision_start|>
+            for (0..4) |k| try std.testing.expectEqual(@as(u32, 7), st.captured_prompt[m0.at + k]);
+            try std.testing.expectEqual(@as(u32, 6), st.captured_prompt[m0.at + 4]); // <|vision_end|>
+            try std.testing.expectEqual(@as(u32, 5), st.captured_prompt[m1.at - 1]); // <|vision_start|>
+            for (0..4) |k| try std.testing.expectEqual(@as(u32, 7), st.captured_prompt[m1.at + k]);
+            try std.testing.expectEqual(@as(u32, 6), st.captured_prompt[m1.at + 4]); // <|vision_end|>
+
+            // Total <|image_pad|> tokens == 8 (user's literal "<|image_pad|>" was NOT expanded).
+            var total_pads: usize = 0;
+            for (st.captured_prompt) |tid| if (tid == 7) {
+                total_pads += 1;
+            };
+            try std.testing.expectEqual(@as(usize, 8), total_pads);
+
+            // Prefix cache disabled for multimodal requests (Option A).
+            try std.testing.expect(st.captured_cache.cold);
+            try std.testing.expect(!st.captured_cache.keep);
+            try std.testing.expectEqual(@as(u32, 0), st.captured_cache.history_len);
+
+            // Request memory budget (including decoded media) is released immediately after submit.
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        }
+
+        // 2. Remote URL refused (SSRF defense) with 400 unsupported_image_uri.
+        {
+            var r = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"vlm-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/img.png"}}]}]}
+            );
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_image_uri") != null);
+        }
+
+        // 3. Engine returning media_rows == 0 fails closed with 400 invalid_image.
+        {
+            st.rows_per_image = 0;
+            defer st.rows_per_image = 3;
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+                .{png_1x1_red},
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "invalid_image") != null);
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        }
+
+        // 3b. More than 8 images in a single request fails closed with 400 image_too_large.
+        {
+            var body_buf: std.ArrayList(u8) = .empty;
+            defer body_buf.deinit(gpa);
+            try body_buf.appendSlice(gpa, "{\"model\":\"vlm-test\",\"messages\":[{\"role\":\"user\",\"content\":[");
+            for (0..9) |i| {
+                if (i > 0) try body_buf.append(gpa, ',');
+                try body_buf.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"");
+                try body_buf.appendSlice(gpa, png_1x1_red);
+                try body_buf.appendSlice(gpa, "\"}}");
+            }
+            try body_buf.appendSlice(gpa, "]}]}");
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body_buf.items);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "image_too_large") != null);
+        }
+
+        // 3c. B4: Exhausted process-wide request memory budget fails closed with 429 server_busy.
+        {
+            const saved_total = srv.request_budget.total_limit;
+            srv.request_budget.total_limit = 64;
+            defer srv.request_budget.total_limit = saved_total;
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+                .{png_1x1_red},
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 429), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "server_busy") != null);
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        }
+    }
+
+    // 3d. An image and a JSON schema in one request (#2414): both reach an engine that has both capabilities, and an
+    // engine without `grammar` gives a 400 that names `response_format`.
+    for ([_]bool{ true, false }) |has_grammar| {
+        st.reset();
+        st.grammar = has_grammar;
+        defer st.grammar = false;
+        var host_js = try qs.EngineHost.open(gpa, &vision_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "vlm-json",
+        }, 1700000000, null);
+        defer host_js.close();
+        var srv_js = try qs.HttpServer.bind(gpa, io, &host_js, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port_js = srv_js.boundPort();
+        const th_js = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv_js});
+        defer {
+            srv_js.stop();
+            th_js.join();
+            srv_js.deinit();
+        }
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"vlm-json\",\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"n\",\"schema\":{{\"type\":\"boolean\"}}}}}}," ++
+                "\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+            .{png_1x1_red},
+        );
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port_js, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        errdefer std.debug.print("grammar={} -> {d} {s}\n", .{ has_grammar, r.status, r.body });
+        if (has_grammar) {
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+            try std.testing.expectEqual(@as(usize, 1), st.captured_media.items.len);
+            try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, st.captured_media.items[0].rgb);
+            try std.testing.expectEqualStrings("{\"type\":\"boolean\"}", st.captured_schema.items);
+        } else {
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "response_format") != null);
+            try std.testing.expectEqual(@as(usize, 0), st.captured_media.items.len);
+        }
+        try std.testing.expectEqual(@as(usize, 0), srv_js.request_budget.currentTotalUsed());
+    }
+
+    // 4. Engine declaring Caps.images without media_rows hook fails closed with 400 unsupported_capability.
+    {
+        var host_nr = try qs.EngineHost.open(gpa, &vision_no_rows_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "vlm-norows",
+        }, 1700000000, null);
+        defer host_nr.close();
+
+        var srv_nr = try qs.HttpServer.bind(gpa, io, &host_nr, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port_nr = srv_nr.boundPort();
+        const th_nr = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv_nr});
+        defer {
+            srv_nr.stop();
+            th_nr.join();
+            srv_nr.deinit();
+        }
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"vlm-norows\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+            .{png_1x1_red},
+        );
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port_nr, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+    }
+}
+
+const GatedChatToolState = struct {
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    submitted: bool = false,
+    release: bool = false,
+    cancelled: bool = false,
+    stop_worker: bool = false,
+    pending_id: u64 = 0,
+    pending_prompt_len: u32 = 0,
+    pending_sink: qe.Sink = undefined,
+    emit_ids: []const u32 = &.{},
+
+    fn open(_: *const qe.Open, out_info: *qe.Info, out_verdict: *qe.Verdict) callconv(.c) ?*anyopaque {
+        const st = g_gated_chat_state orelse {
+            out_verdict.* = qe.Verdict.refuse(.failed, "missing gated chat state");
+            return null;
+        };
+        out_info.* = .{
+            .caps = .{ .tool_gate = true, .batches = true },
+            .context_window = 8_000_000,
+            .vocab_size = 256,
+            .max_concurrent = 4,
+        };
+        out_verdict.* = qe.Verdict.ok;
+        return @ptrCast(st);
+    }
+
+    fn close(raw: *anyopaque) callconv(.c) void {
+        const st: *GatedChatToolState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.release = true;
+        st.stop_worker = true;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+    }
+
+    fn workerMain(st: *GatedChatToolState) void {
+        st.mu.lockUncancelable(st.io);
+        while (!st.submitted and !st.stop_worker) {
+            st.cond.waitUncancelable(st.io, &st.mu);
+        }
+        if (st.stop_worker and !st.submitted) {
+            st.mu.unlock(st.io);
+            return;
+        }
+        while (!st.release and !st.cancelled and !st.stop_worker) {
+            st.cond.waitUncancelable(st.io, &st.mu);
+        }
+        const id = st.pending_id;
+        const plen = st.pending_prompt_len;
+        const sink = st.pending_sink;
+        const ids = st.emit_ids;
+        st.mu.unlock(st.io);
+
+        const pf: qe.Event = .{ .kind = .prefilled, .prompt_tokens = plen };
+        if (sink.event(sink.ctx, id, &pf) == .go) {
+            for (ids) |tid| {
+                var ev: qe.Event = .{ .kind = .tokens };
+                ev.setTokens(&.{tid});
+                if (sink.event(sink.ctx, id, &ev) != .go) break;
+            }
+        }
+        const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .prompt_tokens = plen };
+        _ = sink.event(sink.ctx, id, &fin);
+    }
+
+    fn submit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+        const st: *GatedChatToolState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.pending_id = id;
+        st.pending_prompt_len = @intCast(req.prompt.len);
+        st.pending_sink = sink;
+        st.submitted = true;
+        st.cancelled = false;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+        return qe.Verdict.ok;
+    }
+
+    fn cancel(raw: *anyopaque, _: u64) callconv(.c) void {
+        const st: *GatedChatToolState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.cancelled = true;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+    }
+};
+
+var g_gated_chat_state: ?*GatedChatToolState = null;
+
+const gated_chat_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = GatedChatToolState.open,
+    .close = GatedChatToolState.close,
+    .submit = GatedChatToolState.submit,
+    .cancel = GatedChatToolState.cancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = null,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+fn buildAsciiByteTokenizerJsonAlloc(gpa: Allocator) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(
+        \\{"version":"1.0","normalizer":null,"post_processor":null,
+        \\"added_tokens":[
+        \\  {"id":128,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\  {"id":129,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        \\],
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\"model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{
+        \\"Ġ":32,"Ċ":10,"ĉ":9,"č":13
+    );
+    for (33..127) |b| {
+        try w.writeByte(',');
+        const ch = [_]u8{@intCast(b)};
+        try std.json.Stringify.encodeJsonString(&ch, .{}, w);
+        try w.print(":{d}", .{b});
+    }
+    try w.writeAll(",\"<|im_start|>\":128,\"<|im_end|>\":129}}}");
+    return aw.toOwnedSlice();
+}
+
+test "quicktok-http: chat render parity with unknown keys, post-submit free with tools/stops, and 413/429" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tok_json = try buildAsciiByteTokenizerJsonAlloc(gpa);
+    defer gpa.free(tok_json);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer qt_tok.deinit();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+
+    const tpl_src =
+        \\{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}
+        \\{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{% if m.custom_tag %}[{{ m.custom_tag }}]{% endif %}{{ m.content }}<|im_end|>
+        \\{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+        \\{% endif %}{# <tool_call>
+        \\<function=NAME>
+        \\<parameter=KEY>VAL</parameter>
+        \\</function>
+        \\</tool_call> #}
+    ;
+    var qt_tpl = try qt.Template.open(gpa, tpl_src, null);
+    defer qt_tpl.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    // 1. Unknown top-level keys are skipped without building value trees, nested fields inside
+    // messages/tools/kwargs are preserved, developer role handling follows template references,
+    // and duplicate top-level keys are refused.
+    {
+        const rich_req =
+            \\{"model":"qt-mem-test",
+            \\"ignored_top_obj":{"a":[1,2,3,4,5],"nested":{"x":"extra"}},
+            \\"messages":[
+            \\  {"role":"developer","content":"be brief"},
+            \\  {"role":"assistant","content":"hi","reasoning_content":"plan","custom_tag":"keep"},
+            \\  {"role":"user","content":"weather?"}
+            \\],
+            \\"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"},"x_vendor":true}}],
+            \\"chat_template_kwargs":{"extra_kw":42},
+            \\"add_generation_prompt":true}
+        ;
+        var prep_arena = std.heap.ArenaAllocator.init(gpa);
+        defer prep_arena.deinit();
+        const parsed = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), rich_req, "qt-mem-test", 256, .{});
+        try std.testing.expect(parsed == .ok);
+        try std.testing.expectEqualStrings("qt-mem-test", parsed.ok.model);
+        try std.testing.expect(parsed.ok.has_tools);
+
+        // Template without `'developer'` rewrites role `developer` -> `system`.
+        const new_rendered = try chat_tpl.renderSlicesAlloc(gpa, prep_arena.allocator(), parsed.ok.slices, rich_req, 1700000000, true, .{ .find_generation_prompt = true });
+        const ref_rendered = try chat_tpl.renderSpansAlloc(prep_arena.allocator(), rich_req, 1700000000, true, .{ .find_generation_prompt = true });
+
+        try std.testing.expectEqualStrings(ref_rendered.spans.bytes, new_rendered.spans.bytes);
+        try std.testing.expectEqual(ref_rendered.spans.generation_prompt_at, new_rendered.spans.generation_prompt_at);
+        try std.testing.expectEqualSlices(qt.SpanRun, ref_rendered.spans.runs, new_rendered.spans.runs);
+        try std.testing.expect(std.mem.indexOf(u8, new_rendered.spans.bytes, "<think>plan</think>[keep]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, new_rendered.spans.bytes, "<|im_start|>system\nbe brief") != null);
+
+        // Template naming `'developer'` keeps role `developer` intact.
+        const dev_tpl_src =
+            \\{% for m in messages %}{% if m.role == 'developer' %}<|im_start|>developer
+            \\{{ m.content }}<|im_end|>
+            \\{% else %}<|im_start|>{{ m.role }}
+            \\{{ m.content }}<|im_end|>
+            \\{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+            \\{% endif %}
+        ;
+        var dev_qt_tpl = try qt.Template.open(gpa, dev_tpl_src, null);
+        defer dev_qt_tpl.deinit();
+        const dev_chat_tpl = qs.ChatTemplate.initQuicktok(&dev_qt_tpl, null);
+        const dev_rendered = try dev_chat_tpl.renderSlicesAlloc(gpa, prep_arena.allocator(), parsed.ok.slices, rich_req, 1700000000, false, .{});
+        const dev_ref = try dev_chat_tpl.renderSpansAlloc(prep_arena.allocator(), rich_req, 1700000000, false, .{});
+        try std.testing.expectEqualStrings(dev_ref.spans.bytes, dev_rendered.spans.bytes);
+        try std.testing.expect(std.mem.indexOf(u8, dev_rendered.spans.bytes, "<|im_start|>developer\nbe brief") != null);
+
+        const new_ids = try tok.encodeChatAlloc(prep_arena.allocator(), &new_rendered);
+        const ref_ids = try tok.encodeChatAlloc(prep_arena.allocator(), &ref_rendered);
+        try std.testing.expectEqualSlices(u32, ref_ids, new_ids);
+
+        // Duplicate top-level keys (known or unknown) are refused with 400.
+        const dup_known = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), "{\"model\":\"a\",\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qt-mem-test", 256, .{});
+        try std.testing.expect(dup_known == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, dup_known.err.status);
+
+        const dup_unknown = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), "{\"x\":1,\"x\":2,\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qt-mem-test", 256, .{});
+        try std.testing.expect(dup_unknown == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, dup_unknown.err.status);
+    }
+
+    // 2. Post-submit free with tools + named tool_choice + stop sequences + request log line.
+    {
+        const tool_call_text = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}</tool_call>STOPHERE";
+        const emit_ids = try tok.encodePlainAlloc(gpa, tool_call_text, false);
+        defer gpa.free(emit_ids);
+
+        var st: GatedChatToolState = .{ .io = io, .emit_ids = emit_ids };
+        g_gated_chat_state = &st;
+        defer g_gated_chat_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &gated_chat_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qt-mem-test",
+        }, 1700000000, null);
+        defer host.close();
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .request_memory_per_bytes = 256 * 1024,
+            .request_memory_total_bytes = 512 * 1024,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const engine_worker = try std.Thread.spawn(.{}, GatedChatToolState.workerMain, .{&st});
+        defer {
+            st.mu.lockUncancelable(io);
+            st.release = true;
+            st.stop_worker = true;
+            st.cond.broadcast(io);
+            st.mu.unlock(io);
+            engine_worker.join();
+        }
+
+        const req_body =
+            \\{"model":"qt-mem-test",
+            \\"messages":[{"role":"user","content":"weather in SF?"}],
+            \\"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}],
+            \\"tool_choice":{"type":"function","function":{"name":"get_weather"}},
+            \\"stop":["STOPHERE"]}
+        ;
+        const ClientOut = struct {
+            resp: ?HttpResp = null,
+            err: ?anyerror = null,
+            done: bool = false,
+        };
+        var cout: ClientOut = .{};
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(a: Allocator, io_in: std.Io, p: u16, body: []const u8, state: *GatedChatToolState, out: *ClientOut) void {
+                defer {
+                    state.mu.lockUncancelable(io_in);
+                    out.done = true;
+                    state.cond.broadcast(io_in);
+                    state.mu.unlock(io_in);
+                }
+                out.resp = postJson(a, io_in, p, "/v1/chat/completions", body) catch |e| {
+                    out.err = e;
+                    return;
+                };
+            }
+        }.run, .{ gpa, io, port, req_body, &st, &cout });
+
+        st.mu.lockUncancelable(io);
+        while (!st.submitted and !cout.done) st.cond.waitUncancelable(io, &st.mu);
+        const was_submitted = st.submitted;
+        st.mu.unlock(io);
+        if (!was_submitted) {
+            th.join();
+            if (cout.resp) |*r| {
+                std.debug.print("unexpected early response status={d} body={s}\n", .{ r.status, r.body });
+                r.deinit(gpa);
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        // Verify prepare memory (body, parsed tools/messages, rendered prompt, token IDs) is freed
+        // immediately after submit while the request is still running in the engine.
+        {
+            var waited: usize = 0;
+            while (waited < 400) : (waited += 1) {
+                if (srv.request_budget.currentTotalUsed() == 0) break;
+                io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        }
+
+        st.mu.lockUncancelable(io);
+        st.release = true;
+        st.cond.broadcast(io);
+        st.mu.unlock(io);
+
+        th.join();
+        if (cout.err) |e| return e;
+        var resp = cout.resp orelse return error.TestUnexpectedResult;
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"model\":\"qt-mem-test\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"name\":\"get_weather\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"finish_reason\":\"tool_calls\"") != null);
+        try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+    }
+}
+
+test "quicktok: large requests and dense minimal messages/tools fit under default limits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tok_json = try buildAsciiByteTokenizerJsonAlloc(gpa);
+    defer gpa.free(tok_json);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer qt_tok.deinit();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+
+    const tpl_src =
+        \\{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}
+        \\{{ m.content }}<|im_end|>
+        \\{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+        \\{% endif %}
+    ;
+    var qt_tpl = try qt.Template.open(gpa, tpl_src, null);
+    defer qt_tpl.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var st: GatedChatToolState = .{ .io = io };
+    g_gated_chat_state = &st;
+    defer g_gated_chat_state = null;
+    var host = try qs.EngineHost.open(gpa, &gated_chat_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qt-mem-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    const default_limits = qs.request_memory.resolveLimits(null, null, qs.http_server.DEFAULT_MAX_BODY_BYTES);
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_PER_REQUEST_LIMIT_BYTES, default_limits.per_request_bytes);
+
+    // 1. Long chat request with tools.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.appendSlice(wa, "{\"model\":\"qt-mem-test\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search documents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"");
+        try body.appendNTimes(wa, 'a', 1_000_000);
+        try body.appendSlice(wa, "\"}]}");
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        var err_arena = std.heap.ArenaAllocator.init(gpa);
+        defer err_arena.deinit();
+
+        const res = qs.chat_completions.prepareChatWithBudget(
+            io,
+            prep_arena.allocator(),
+            err_arena.allocator(),
+            wa,
+            &req_alloc,
+            &host,
+            &tok,
+            &chat_tpl,
+            body.items,
+            .{},
+            qs.diag.Clock.monotonic(),
+        );
+        switch (res) {
+            .ok => |p| {
+                try std.testing.expect(p.prompt_tokens.len >= 1_000_000);
+                try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes);
+                std.debug.print("request-memory peak (long chat): {d} bytes (limit={d})\n", .{ req_alloc.peak_used, default_limits.per_request_bytes });
+            },
+            .err => |e| {
+                std.debug.print("long chat request failed unexpectedly: {s}\n", .{e.message});
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // 2. Long token-ID array completion request.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.appendSlice(wa, "{\"model\":\"qt-mem-test\",\"prompt\":[");
+        for (0..1_000_000) |i| {
+            if (i > 0) try body.append(wa, ',');
+            try body.append(wa, '7');
+        }
+        try body.appendSlice(wa, "]}");
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        const parsed = try qs.openai.parseCompletionRequest(prep_arena.allocator(), body.items, "qt-mem-test", 256, .{});
+        try std.testing.expect(parsed == .ok);
+        try std.testing.expectEqual(@as(usize, 1_000_000), parsed.ok.prompt.tokens.len);
+        try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes);
+        std.debug.print("request-memory peak (token-id array): {d} bytes (limit={d})\n", .{ req_alloc.peak_used, default_limits.per_request_bytes });
+    }
+
+    var dense_failed = false;
+
+    // 3. Dense minimal `messages` body just under DEFAULT_MAX_BODY_BYTES at default limits.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        const prefix = "{\"model\":\"qt-mem-test\",\"messages\":[";
+        const elem = "{\"role\":\"user\",\"content\":\"a\"}";
+        const suffix = "]}";
+        const target_max = qs.http_server.DEFAULT_MAX_BODY_BYTES - 64;
+        const count = (target_max - prefix.len - suffix.len) / (elem.len + 1);
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.ensureTotalCapacity(wa, target_max);
+        body.appendSliceAssumeCapacity(prefix);
+        for (0..count) |i| {
+            if (i > 0) body.appendAssumeCapacity(',');
+            body.appendSliceAssumeCapacity(elem);
+        }
+        body.appendSliceAssumeCapacity(suffix);
+        try std.testing.expect(body.items.len <= qs.http_server.DEFAULT_MAX_BODY_BYTES);
+        try std.testing.expect(body.items.len > qs.http_server.DEFAULT_MAX_BODY_BYTES - 1024);
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        var err_arena = std.heap.ArenaAllocator.init(gpa);
+        defer err_arena.deinit();
+
+        const res = qs.chat_completions.prepareChatWithBudget(
+            io,
+            prep_arena.allocator(),
+            err_arena.allocator(),
+            wa,
+            &req_alloc,
+            &host,
+            &tok,
+            &chat_tpl,
+            body.items,
+            .{},
+            qs.diag.Clock.monotonic(),
+        );
+        std.debug.print("request-memory peak (dense minimal messages, count={d}, body={d}): {d} bytes (limit={d})\n", .{ count, body.items.len, req_alloc.peak_used, default_limits.per_request_bytes });
+        switch (res) {
+            .ok => try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes),
+            .err => |e| {
+                std.debug.print("dense minimal messages failed: status={d} msg={s}\n", .{ @backingInt(e.status), e.message });
+                dense_failed = true;
+            },
+        }
+    }
+
+    // 4. Dense minimal `tools` body just under DEFAULT_MAX_BODY_BYTES at default limits.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        const prefix = "{\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[";
+        const elem = "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}";
+        const suffix = "]}";
+        const target_max = qs.http_server.DEFAULT_MAX_BODY_BYTES - 64;
+        const count = (target_max - prefix.len - suffix.len) / (elem.len + 1);
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.ensureTotalCapacity(wa, target_max);
+        body.appendSliceAssumeCapacity(prefix);
+        for (0..count) |i| {
+            if (i > 0) body.appendAssumeCapacity(',');
+            body.appendSliceAssumeCapacity(elem);
+        }
+        body.appendSliceAssumeCapacity(suffix);
+        try std.testing.expect(body.items.len <= qs.http_server.DEFAULT_MAX_BODY_BYTES);
+        try std.testing.expect(body.items.len > qs.http_server.DEFAULT_MAX_BODY_BYTES - 1024);
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        var err_arena = std.heap.ArenaAllocator.init(gpa);
+        defer err_arena.deinit();
+
+        const res = qs.chat_completions.prepareChatWithBudget(
+            io,
+            prep_arena.allocator(),
+            err_arena.allocator(),
+            wa,
+            &req_alloc,
+            &host,
+            &tok,
+            &chat_tpl,
+            body.items,
+            .{},
+            qs.diag.Clock.monotonic(),
+        );
+        std.debug.print("request-memory peak (dense minimal tools, count={d}, body={d}): {d} bytes (limit={d})\n", .{ count, body.items.len, req_alloc.peak_used, default_limits.per_request_bytes });
+        switch (res) {
+            .ok => try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes),
+            .err => |e| {
+                std.debug.print("dense minimal tools failed: status={d} msg={s}\n", .{ @backingInt(e.status), e.message });
+                dense_failed = true;
+            },
+        }
+    }
+
+    try std.testing.expect(!dense_failed);
 }
