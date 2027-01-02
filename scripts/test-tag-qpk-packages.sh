@@ -646,12 +646,12 @@ out_s2a="$(cd "$R_DOTGIT/.git" && "$QPK_BIN" publish --apply --tag-only 2>&1)" |
 rc_s2b=0
 out_s2b="$(cd "$R_BARE" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_s2b=$?
 # qpk runs git with safe.bareRepository=explicit. A git that knows it refuses the bare repository, and qpk
-# prints git's words; an older git says that it is no worktree.
+# passes git's words on after its own two lines; an older git says that it is no worktree. The words of git
+# differ between its versions, so only qpk's lines are checked, and that a line of git follows them.
+bare_lines=$'qpk publish: git cannot read the current directory\nqpk: git exited with code 128\n'
 if [ "$rc_s2a" -ne 0 ] && grep -Fq "not inside a git worktree" <<< "$out_s2a" \
    && [ "$rc_s2b" -ne 0 ] \
-   && { grep -Fq "not inside a git worktree" <<< "$out_s2b" \
-        || { grep -Fq "qpk publish: git cannot read the current directory" <<< "$out_s2b" \
-             && grep -Fq "cannot use bare repository" <<< "$out_s2b"; }; } \
+   && { grep -Fq "not inside a git worktree" <<< "$out_s2b" || [[ "$out_s2b" == *"$bare_lines"?* ]]; } \
    && assert_zero_tags "T09 .git and bare refused" "$R_DOTGIT" "$R_BARE"; then
   pass "T09 design#2: qpk publish --apply inside .git and inside bare repo refused with zero tags"
 else
