@@ -182,6 +182,50 @@ test "#1656: a refused engine option names its recipe or flag" {
     try std.testing.expectEqualStrings("unknown engine option \"draft_model\"; the engine accepts: prefill_chunk (set in metal/default)", diag.message());
 }
 
+test "a refusal of the engine at open names where each setting in it was set" {
+    var resolved = try resolveWithFlag("{\"route\":\"hint8\"}");
+    defer resolved.deinit(gpa);
+    const cases = [_]struct { why: []const u8, added: []const u8 }{
+        .{ .why = "engine_options.prefill_chunk must be <= 4096", .added = " (engine_options.prefill_chunk is set in metal/apple10, recipes/metal/apple10.yaml)" },
+        .{
+            .why = "engine_options.draft_model needs engine_options.route = auto",
+            .added = " (engine_options.draft_model is set in metal/default, recipes/metal/default.yaml; engine_options.route is set in --engine-options)",
+        },
+        // A default, a longer name, another word and an engine that names no option: the text stays.
+        .{ .why = "serve.max_concurrent is too large", .added = "" },
+        .{ .why = "engine_options.prefill_chunks is unknown", .added = "" },
+        .{ .why = "the prefill_chunk does not fit", .added = "" },
+        .{ .why = "", .added = "" },
+    };
+    for (cases) |c| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try qs.recipes.writeOpenRefusal(&out.writer, &resolved, c.why);
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), c.why));
+        try std.testing.expectEqualStrings(c.added, out.written()[c.why.len..]);
+    }
+
+    for (resolved.traces) |*t| if (std.mem.eql(u8, t.key, "max_concurrent")) {
+        const flag = try gpa.dupe(u8, "flag");
+        gpa.free(t.source);
+        t.source = flag;
+    };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try qs.recipes.writeOpenRefusal(&out.writer, &resolved, "serve.max_concurrent is too large");
+    try expectContains(out.written(), " (max_concurrent is set in --max-concurrent)");
+}
+
+test "the start text lists the settings that are not a default, with their source" {
+    var resolved = try resolveWithFlag("{\"route\":\"hint8\"}");
+    defer resolved.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try qs.recipes.formatStartupLine(gpa, &out.writer, &resolved);
+    try expectContains(out.written(), "qsrv: settings: engine_options.draft_model=\"base-draft\" (metal/default), " ++
+        "engine_options.prefill_chunk=18432 (metal/apple10), engine_options.route=\"hint8\" (--engine-options); `qsrv recipe help` shows all options\n");
+}
+
 test "#1709: a long name or value does not hide where the option was set" {
     var schema = try parseSpecs(&SPECS);
     defer schema.deinit();

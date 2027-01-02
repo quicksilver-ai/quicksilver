@@ -1028,6 +1028,20 @@ pub const EngineHost = struct {
         }
     }
 
+    pub fn hasMediaRows(self: *const EngineHost) bool {
+        return switch (self.dispatch) {
+            .v2 => |t| t.media_rows != null,
+            .v1_compat => |a| a.table.media_rows != null,
+        };
+    }
+
+    pub fn mediaRows(self: *const EngineHost, m: *const qe.Media) u32 {
+        return switch (self.dispatch) {
+            .v2 => |t| if (t.media_rows) |f| f(self.handle, m) else 0,
+            .v1_compat => |a| if (a.table.media_rows) |f| f(self.handle, @ptrCast(m)) else 0,
+        };
+    }
+
     pub fn status(self: *const EngineHost) qe.Status {
         var out: qe.Status = .{};
         switch (self.dispatch) {

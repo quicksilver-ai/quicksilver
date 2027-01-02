@@ -1371,6 +1371,84 @@ pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
     },
 };
 
+pub const HEAD_NORM_ROPE_MLX_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .element,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "q_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "k_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "pos_arr", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        .{ .name = "hq", .spec = .scalar_u32, .required = true },
+        .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+        .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "pos_is_array", .spec = .scalar_u32, .required = true },
+        .{ .name = "trad", .spec = .scalar_u32, .required = true },
+        .{ .name = "eps", .spec = .scalar_f32, .required = true },
+        .{ .name = "log2_theta", .spec = .scalar_f32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 1,
+    .cpp_symbol = "HeadNormRopeMlxCore",
+    .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+};
+
+pub const meta_drf05_qkv_norm_rope_mlx: gen_table.GraphMeta = .{
+    .aot_backends = &.{},
+    .emit_device = false,
+    .group = .qwen4,
+};
+pub const graph_drf05_qkv_norm_rope_mlx: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf05_qkv_norm_rope_mlx",
+            .contract = HEAD_NORM_ROPE_MLX_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
+            .metal_std = .metal3_2,
+            .fn_const_params = &.{},
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .consumed_slots = tree.MapConsumedSlots.standard,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
+            .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+/// Refuses any contract that does not bind the additive MLX 0.33.0 core (`HeadNormRopeMlxCore`
+/// with `log2_theta` and without legacy `log_theta`), preventing silent fallback to legacy
+/// `HeadNormRopeCore`.
+pub fn requireHeadNormRopeMlxContract(node_contract: c.NodeContract) error{LegacyHeadNormRopeContract}!void {
+    if (!std.mem.eql(u8, node_contract.cpp_symbol, "HeadNormRopeMlxCore")) {
+        return error.LegacyHeadNormRopeContract;
+    }
+    var has_log2_theta = false;
+    for (node_contract.operands) |op| {
+        if (std.mem.eql(u8, op.name, "log_theta")) {
+            return error.LegacyHeadNormRopeContract;
+        }
+        if (std.mem.eql(u8, op.name, "log2_theta") and op.spec == .scalar_f32 and op.required) {
+            has_log2_theta = true;
+        }
+    }
+    if (!has_log2_theta) {
+        return error.LegacyHeadNormRopeContract;
+    }
+}
+
 pub const DEVICE_SMOKE_GRAPHS =
     gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS) ++
     mlx_compiled.MATRIX ++

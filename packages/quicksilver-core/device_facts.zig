@@ -832,12 +832,17 @@ pub fn formatBuiltInJoinKey(buf: []u8, info: *const hal.DeviceInfo) ?[]const u8 
 pub fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Error!quickdevice.probe.HostProbe {
     var failed: quickdevice.probe.FailedOverlay = .{};
     defer failed.deinit(std.heap.c_allocator);
+    var vis_diag: quickdevice.VisibleDeviceDiagnostic = .{};
     return quickdevice.probeHostDevices(std.heap.c_allocator, .{
         .query_metal = (builtin.os.tag == .macos and info.backend == .metal),
         .overlays = try config.overlaySources(),
         .failed_overlay = &failed,
+        .visible_devices = try config.visibleDevices(),
+        .visible_diag = &vis_diag,
     }) catch |err| {
-        if (failed.err != null) {
+        if (vis_diag.hasMessage()) {
+            setJoinDiag("quickdevice host probe failed" ++ what ++ ": {s}", .{vis_diag.message()});
+        } else if (failed.err != null) {
             setJoinDiag("quickdevice host probe failed" ++ what ++ ": {f}", .{&failed});
         } else {
             setJoinDiag("quickdevice host probe failed" ++ what ++ ": {s}", .{@errorName(err)});

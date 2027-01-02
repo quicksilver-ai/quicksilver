@@ -76,4 +76,4 @@ These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal
 
 Run `zig build quickgroup-common-test -Dprecompile-metal=false` in the repository root.
 
-It needs [op_contract](../op_contract/README.md), [qs_nonfinite](../qs_nonfinite/README.md) and [qsyaml](../qsyaml/README.md). Most kernel groups use it.
+It needs [op_contract](../op_contract/README.md), [qs_nonfinite](../qs_nonfinite/README.md) and [qsyaml](../qsyaml/README.md). Its `build.zig` also uses [quickdevice](../quickdevice/README.md). Most kernel groups use it.

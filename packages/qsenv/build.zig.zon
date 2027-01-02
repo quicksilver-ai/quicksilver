@@ -1,6 +1,6 @@
 .{
     .name = .qsenv,
-    .version = "0.1.2",
+    .version = "0.1.3",
     .fingerprint = 0x771eaafbbea46311,
     .minimum_zig_version = "0.17.1",
     .paths = .{
