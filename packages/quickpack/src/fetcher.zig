@@ -1560,6 +1560,33 @@ pub fn assertNoGitMetadataFd(allocator: Allocator, dir_fd: fsopen.Fd) FetchError
     return assertNoGitMetadataFdRec(allocator, dir_fd, 0);
 }
 
+/// Names each link below `dir_fd` whose target is an absolute path: a package keeps only relative links.
+fn printAbsoluteLinks(allocator: Allocator, dir_fd: fsopen.Fd, rel_prefix: []const u8, dep_name: []const u8, depth: usize) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    var it = fsopen.iterate(allocator, dir_fd) catch |err| return hashMapFsErr(err);
+    defer it.deinit();
+    while (try nextDirEntry(&it)) |ent| {
+        if (ent.kind != .symlink and ent.kind != .directory) continue;
+        const child_rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, ent.name });
+        defer allocator.free(child_rel);
+        if (ent.kind == .directory) {
+            var sub = fsopen.openDirBeneath(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+            defer sub.close();
+            try printAbsoluteLinks(allocator, sub.fd, child_rel, dep_name, depth + 1);
+            continue;
+        }
+        const target = fsopen.readLinkAt(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+        defer allocator.free(target);
+        if (target.len == 0 or target[0] == '/') std.debug.print(
+            "qpk: [HIGH] {f} (symlink-detected): the build of '{s}' left a link to '{f}'; a package may keep only links with a relative target inside it\n",
+            .{ manifest.ScreenText{ .text = child_rel }, dep_name, manifest.ScreenText{ .text = target } },
+        );
+    }
+}
+
 fn nextDirEntry(it: *fsopen.Iterator) FetchError!?fsopen.Entry {
     if (builtin.is_test and test_fail_readdir) {
         return FetchError.IoFailed;
@@ -3722,15 +3749,7 @@ pub fn findMatchingRecord(
                 if (!rec.isRange()) continue;
                 if (dep.source == .github or dep.source == .git) {
                     const tag = rec.tag orelse continue;
-                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse blk_custom: {
-                        // A release-pinned lock entry (`entry.tag == rec.tag` + `archive_sha256`)
-                        // may carry a custom `package.tag_prefix` (e.g. `qpk-v0.7.0` for `quickpack`).
-                        const locked_tag = entry.tag orelse break :blk_custom null;
-                        if (entry.archive_sha256 == null or !std.mem.eql(u8, locked_tag, tag)) break :blk_custom null;
-                        const dash_v = std.mem.lastIndexOf(u8, tag, "-v") orelse break :blk_custom null;
-                        if (dash_v == 0) break :blk_custom null;
-                        break :blk_custom semver.parseTagVersion(tag, &.{tag[0..dash_v]}, false);
-                    } orelse continue;
+                    const parsed = entry.edgeTagVersion(tag, scope_names, dep.subdir == null) orelse continue;
                     var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
                     defer parsed_range.deinit(allocator);
                     if (!parsed_range.matches(parsed.version)) continue;
@@ -6889,7 +6908,10 @@ fn runPackageBuild(
                     {
                         var clean_dir_h = store.Dir.openPath(allocator, build_clean) catch |err| return hashMapErr(err);
                         defer clean_dir_h.close();
-                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| {
+                            if (err == fsopen.Error.IsSymlink) try printAbsoluteLinks(allocator, work_dir_h.fd, "", dep.name, 0);
+                            return hashMapFsErr(err);
+                        };
                     }
                     try replaceDirFromStaging(allocator, build_clean, install_rel);
                     keep_build_clean = true;
@@ -7736,6 +7758,14 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(new_requester), new_want });
     }
 
+    fn refuseLongSlotName(dep: *const manifest.DepSpec, holder: []const u8, requester: []const u8) FetchError {
+        std.debug.print(
+            "qpk: '{s}/{s}' is needed in two versions, by '{s}' and by '{s}'. A name that needs a second version may have at most {d} bytes, and this one has {d}. Use a shorter name, or let both ask for the same version\n",
+            .{ dep.kind.sectionPrefix(), dep.name, manifest.displayFrom(holder), manifest.displayFrom(requester), manifest.MAX_SUFFIXED_BASE_NAME_LEN, dep.name.len },
+        );
+        return FetchError.DependencyVersionConflict;
+    }
+
     fn snapshotHasOptionalDep(self: *const GraphResolver, dep: *const manifest.DepSpec, requester_from: []const u8) bool {
         if (self.snapshot.isLegacy()) return false;
         for (self.snapshot.entries.items) |*e| {
@@ -7888,6 +7918,10 @@ const GraphResolver = struct {
                 return FetchError.DependencyVersionConflict;
             }
             if (isMultiSlotKind(dep.kind)) {
+                if (dep.name.len > manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
+                    const holder = if (occupant.requirements.items.len > 0) occupant.requirements.items[0].requester else occupant.name;
+                    return refuseLongSlotName(dep, holder, requester);
+                }
                 const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                 if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
             }
@@ -7916,13 +7950,15 @@ const GraphResolver = struct {
         if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !(self.options.allow_update and self.update_filter.len == 0)) {
             if (self.snapshot.findEntry(dep.name)) |snap_holder| {
                 if (snap_holder.slotKey()) |holder_key| {
-                    if (!std.mem.eql(u8, &holder_key, &slot_key)) {
+                    // A name too long for a suffix takes the plain name: if the old version is still needed, its
+                    // requester meets the refusal of a second version.
+                    if (!std.mem.eql(u8, &holder_key, &slot_key) and dep.name.len <= manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
                         // Yield plain name to the lock's existing holder so partial and full runs agree (M17).
                         const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                         if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
                     }
                 }
-            } else {
+            } else if (dep.name.len <= manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
                 // If snapshot holds THIS exact slot_key under its suffixed name (e.g. after `qpk remove`
                 // dropped the plain-name sibling), keep its suffixed name for stability.
                 const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
@@ -10647,6 +10683,27 @@ fn dropLeftoversAtTop(a: Allocator, stage: []const u8) FetchError!void {
     }
 }
 
+test "error-path: printAbsoluteLinks" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/sub/file", .data = "x" });
+    try tmp.dir.symLink(io, "/tmp", "pkg/sub/abs", .{});
+    try tmp.dir.symLink(io, "file", "pkg/sub/rel", .{});
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    var pkg = store.Dir.openPath(std.testing.allocator, root) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, fd: fsopen.Fd) !void {
+            try printAbsoluteLinks(a, fd, "", "p", 0);
+        }
+    }.body, .{pkg.fd});
+    try std.testing.expect(runs >= 3);
+}
+
 test "error-path: refuseExtraPackages" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -10920,6 +10977,10 @@ pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
         };
         if (!read.wasPresent()) return null;
         break :blk read.lock;
+    };
+    // A store of qpk before 0.7.0 is not damaged, but no rollback can restore it.
+    if (lf.isLegacy()) for (lf.entries.items) |*e| {
+        if (manifest.isV1TreeDigest(e.sha256)) return null;
     };
     _ = installedSection(a, store_root, &lf, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -12906,9 +12967,24 @@ pub fn rollback(
         .source = .walk,
         .max_bytes = manifest.lock_max_bytes,
     });
-    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot, process_scope.get());
+    const saved = std.mem.trim(u8, digest, " \t\r\n");
+    if (manifest.isV1TreeDigest(saved)) {
+        std.debug.print("qpk rollback: {s}: this slot predates qpk 0.7.0 and cannot be restored\n", .{slot});
+        return error.NoPreviousInstallation;
+    }
+    const expected_hex = try manifest.requireTreeDigestV2(saved, slot, process_scope.get());
     const actual = try sha256Path(allocator, stage);
-    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
+    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) {
+        std.debug.print("qpk rollback: the files in {s} changed after they were saved: their digest is {s}, not {s}. Run {f} to install {s} again; then {f} removes that folder\n", .{
+            slot,
+            &actual,
+            expected_hex,
+            process_scope.here(&.{ .{ .id = .clean }, .{ .id = .install, .args = &.{"--frozen"} } }),
+            manifest.LOCK_FILE,
+            process_scope.here(&.{.{ .id = .gc }}),
+        });
+        return error.HashMismatch;
+    }
 
     // The lock inside the store describes its files. `quickpack.lock` can be newer than the store
     // that it replaced, for example after `qpk lock` or `git pull` (#1801).

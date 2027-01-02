@@ -1381,6 +1381,23 @@ def main() -> int:
             assert not left, (case, left)
         print("PASS 22: a package with 64 levels of folders installs and goes away again")
 
+        # ── 23. A package with a file that its owner may not write is not stored, and the install says so ──
+        fixed_pkg = root / "pkg-read-only-file"
+        fixed_pkg.mkdir()
+        (fixed_pkg / "LICENSE").write_text(MIT_LICENSE)
+        (fixed_pkg / "fixed.txt").write_text("fixed\n")
+        (fixed_pkg / "fixed.txt").chmod(0o444)
+        fixed_home = root / "home-read-only-file"
+        proj_fixed = root / "proj-read-only-file"
+        write_project_manifest(proj_fixed, "read-only-file-app", fixed_pkg)
+        r_fixed = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_fixed, make_env(fixed_home))
+        note = ("qpk: note: 'demobuild' was not put into the shared store: it has a file or folder that its owner may not write, "
+                "so an install with --offline cannot take it from there\n")
+        assert r_fixed.stderr.count(note) == 1, r_fixed.stderr
+        fixed_bucket = fixed_home / "store" / "src"
+        assert not fixed_bucket.exists() or not any(fixed_bucket.iterdir()), list(fixed_bucket.iterdir())
+        print("PASS 23: a package that the shared store cannot keep is named")
+
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0
 

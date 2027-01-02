@@ -72,11 +72,11 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
 | quickgrammar | It has no release yet. Use a copy of this repository. |
-| mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickformats, quickmlx, quicktok, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
+| mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
-| quickllm, quickquant, quickweights, quickgroup-nax-bf16-host, quickgroup-nax-int8-host | Refused, because they do not build outside this repository yet. |
+| quickgroup-nax-bf16-host, quickgroup-nax-int8-host | Refused, because they do not build outside this repository yet. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
 For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-from-source). To use a library, continue with [Use a package from your project](#use-a-package-from-your-project).
@@ -153,7 +153,7 @@ If you change `.name`, the build stops and prints a new fingerprint. Copy it int
 
 ### Use a package that has no build.zig.zon
 
-quickllm, quickquant and quickweights have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
+quickgroup-nax-bf16-host and quickgroup-nax-int8-host have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This works for every other package too. For quicktok, the repository finds the tokenizer code. Start from the two files above.
 
 In `build.zig.zon`, replace the `.qsyaml` line with this one:
 

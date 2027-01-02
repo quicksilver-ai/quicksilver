@@ -942,7 +942,14 @@ fn runInstallWithGen(
 
     if (mode == .lock) {
         for (opts.positionals) |arg| {
-            if (manifest.looksLikeShorthandSpec(arg)) return error.InvalidArgs;
+            if (manifest.looksLikeShorthandSpec(arg)) {
+                std.debug.print("qpk lock: '{f}' is the address of a package, but lock takes only the names of packages in {s}; to add the package and lock it, run {f}\n", .{
+                    manifest.ScreenText{ .text = arg },
+                    manifest.MANIFEST_FILE,
+                    process_scope.here(&.{.{ .id = .add, .args = &.{arg} }}),
+                });
+                return error.InvalidArgs;
+            }
         }
     }
 
@@ -1024,7 +1031,7 @@ fn runInstallWithGen(
     defer registry_names.deinit(allocator);
     try registry_names.appendSlice(allocator, opts.registry_names);
     if (inline_specs.items.len > 0) {
-        var names: std.StringHashMapUnmanaged(void) = .empty;
+        var names: std.StringHashMapUnmanaged(package_arg.Spec) = .empty;
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
@@ -1038,7 +1045,24 @@ fn runInstallWithGen(
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
                 try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
-            if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
+            const slot = try names.getOrPut(allocator, dep.name);
+            if (slot.found_existing) {
+                const first = slot.value_ptr.*;
+                const first_arg = if (first.short) |entry| entry.short_name else first.text;
+                const arg = if (spec.short) |entry| entry.short_name else spec.text;
+                if ((first.short != null and spec.short != null) or std.mem.eql(u8, first.text, spec.text)) {
+                    std.debug.print("qpk install: '{s}' and '{s}' name the same package, '{s}'; give it once\n", .{ first_arg, arg, dep.name });
+                    return error.InvalidArgs;
+                }
+                std.debug.print("qpk install: '{s}' and '{s}' both want the name '{s}'; install one of them with {f}\n", .{
+                    first_arg,
+                    arg,
+                    dep.name,
+                    process_scope.here(&.{.{ .id = .add, .args = &.{ "<spec>", "--name", "<other-name>" } }}),
+                });
+                return error.DuplicateDependency;
+            }
+            slot.value_ptr.* = spec;
             try filter_names.append(allocator, dep.name);
             if (spec.from_registry) try registry_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
@@ -1436,7 +1460,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
 
-    if (dep_opt) |dep_name| {
+    if (dep_opt) |dep_arg| {
+        const dep_name = try declaredNameInProject(ctx, dep_arg);
         if (!manifest.isSafeName(dep_name)) {
             std.debug.print("qpk resolve: invalid dependency name '{s}'\n", .{dep_name});
             std.process.exit(1);
@@ -3044,6 +3069,15 @@ fn validatePublishPackage(
         defer needs_lock.deinit();
         if (commit_deps != null and !neighbours.inLock(pub_entries)) neighbours.keepLocked(&needs_lock);
         try fetcher.validatePublishLockSection(allocator, &needs_lock, &lf, pub_entries);
+        if (needs_lock.deps.items.len == 0) for (pub_entries) |*e| if (e.rootEdge() != null) {
+            std.debug.print("qpk publish: {s} still has dependency '{s}', which {s} no longer declares; run {f} and commit the lock\n", .{
+                manifest.LOCK_FILE,
+                e.name,
+                manifest.MANIFEST_FILE,
+                process_scope.here(&.{.{ .id = .lock }}),
+            });
+            return error.ResolutionDrift;
+        };
         // The same check as for `qpk install --frozen`, on the files of the commit.
         if (needs_lock.deps.items.len > 0) if (sel.section_key) |key| {
             const sec = lf.findSection(key) orelse return error.NoSectionForBackend;
@@ -3756,15 +3790,20 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
+    var filter_matched = false;
     for (discovered.items) |rel| {
         if (only_one) {
             const matches_filter = if (folder) |f| std.mem.eql(u8, rel, f) else for (filter_identities.items) |ident| {
                 if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, filter_pkg.?)) break true;
             } else false;
             if (!matches_filter) {
-                try skipped.append(allocator, try allocator.dupe(u8, rel));
+                try skipped.append(allocator, try std.fmt.allocPrint(allocator, "{s} (not selected by {s})", .{
+                    rel,
+                    if (folder != null) "--folder" else "--package",
+                }));
                 continue;
             }
+            filter_matched = true;
         }
 
         const pkg_path = if (std.mem.eql(u8, rel, "."))
@@ -3811,7 +3850,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         defer vres.deinit(allocator);
 
         if (!vres.publishable) {
-            try skipped.append(allocator, try allocator.dupe(u8, rel));
+            try skipped.append(allocator, try std.fmt.allocPrint(allocator, "{s} (publish: false)", .{rel}));
             continue;
         }
 
@@ -3842,6 +3881,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     if (first_err) |err| return err;
     if (packages.items.len == 0) {
+        if (filter_pkg) |name| if (!filter_matched) {
+            std.debug.print("qpk publish: --package '{s}' names no package of commit {s}; its packages are:", .{ name, wt.head });
+            for (filter_identities.items) |ident| std.debug.print(" {s}", .{ident.name});
+            std.debug.print("\n", .{});
+            return error.NotPublishable;
+        };
         std.debug.print("error: no publishable packages found\n", .{});
         return error.NotPublishable;
     }
@@ -3889,7 +3934,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 
     if (!check_only and !tag_only) {
-        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s}\n", .{s});
         for (packages.items) |p| {
             const pkg_tree = if (std.mem.eql(u8, p.rel, "."))
                 try allocator.dupe(u8, inspect_root)
@@ -4001,13 +4046,13 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 
     if (check_only) {
-        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s}\n", .{s});
         for (packages.items) |p| try writeStdoutFmt(allocator, io, "ok {s} ({s})\n", .{ p.tag, p.rel });
         try writeStdoutFmt(allocator, io, "tag-qpk-packages: {d} package manifest(s) valid\n", .{packages.items.len});
         return;
     }
 
-    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s}\n", .{s});
     for (packages.items) |p| try writeStdoutFmt(allocator, io, "publish-check {s}: ok\n", .{p.tag});
 
     for (tx_entries.items) |entry| {
@@ -4041,7 +4086,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     if (to_push.items.len > 0) {
         var push_buf: std.ArrayList(u8) = .empty;
         defer push_buf.deinit(allocator);
-        try push_buf.appendSlice(allocator, "git push origin");
+        try push_buf.appendSlice(allocator, "git push ");
+        try push_buf.appendSlice(allocator, remote);
         for (to_push.items) |t| {
             try push_buf.append(allocator, ' ');
             try push_buf.appendSlice(allocator, t);
