@@ -604,14 +604,17 @@ const Unread = struct {
         for (in, out) |letter, *o| {
             // Only 't' is no dense array: the transpose of 'm'.
             const from = if (letter == 't') 'm' else letter;
+            // By number: 'y' and 'Y' are one file on a Mac.
+            var buf: [8]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "{d}", .{from});
             if (!self.saved[from]) {
                 var inputs: Inputs = .{};
                 defer inputs.pool.deinit();
-                try self.files.save(&.{from}, &.{try inputs.get(from)});
+                try self.files.save(name, &.{try inputs.get(from)});
                 self.saved[from] = true;
             }
             var loaded: [1]Array = undefined;
-            try self.files.load(&.{from}, &loaded);
+            try self.files.load(name, &loaded);
             o.* = p.keep(loaded[0]);
             if (letter == 't') {
                 var x: Array = .{};

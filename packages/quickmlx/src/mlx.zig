@@ -17648,6 +17648,12 @@ fn readScalarBitsAsDType(vb: *LogicalBox, target_dt: ext.DType) ext.Error!u64 {
     };
 }
 
+/// True when `waiting` asks for the shape alone and the value of a fill is still pending. The call reads the value when it is made.
+fn fillValueWaits(value: *LogicalBox) bool {
+    const so = compile_trace.shape_only orelse return false;
+    return so.mode == .rule and value.isLazy();
+}
+
 pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     const vb = logicalBoxFromArr("mlx_full", val) orelse return failOp("mlx_full", "null array handle", &.{val});
     if (vb.isEmpty() or shape_num > ext.types.MAX_DIMS) return failOp("mlx_full", "empty array", &.{val});
@@ -17726,7 +17732,7 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     }
     if (vb.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[full] float64 is not supported on the GPU");
     const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_full", err_val, &.{val});
-    const can_cpu_scalar = (vb.meta().elemCount() == 1 and
+    const can_cpu_scalar = (vb.meta().elemCount() == 1 and !fillValueWaits(vb) and
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb.raw(), sess)) else false) and
         (vb.isLazy() or vb.hostPtrAfterEnsure() != null));
     if (can_cpu_scalar) {
@@ -18178,7 +18184,9 @@ pub fn mlx_pad(
 
     var pad_src_dt: ext.DType = src.meta().dtype;
     var pad_bits: u64 = 0;
-    if (pvb.meta().elemCount() == 1 and (pvb.isLazy() or pvb.hostPtrAfterEnsure() != null)) {
+    if (fillValueWaits(pvb)) {
+        // The shape does not depend on it.
+    } else if (pvb.meta().elemCount() == 1 and (pvb.isLazy() or pvb.hostPtrAfterEnsure() != null)) {
         const use_gpu_cast = (mode_id == 0 and !isCpuStream(s) and pvb.meta().dtype != .float64);
         pad_src_dt = if (use_gpu_cast) (toQsDType(pvb.meta().dtype) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })) else src.meta().dtype;
         pad_bits = readScalarBitsAsDType(pvb, pad_src_dt) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
