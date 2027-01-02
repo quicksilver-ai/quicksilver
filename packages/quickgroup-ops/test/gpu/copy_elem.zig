@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const ops_host = @import("quickgroup_ops_host");
 const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
@@ -5133,15 +5134,97 @@ test "gpu: #504 ops.gelu & ops.geluApprox 0-ULP parity (all 12 declared kernels,
         try io_ap_v.expectEqual(u16, got_ap[0..256]);
     }
 
-    // Exercise remaining 8 declared kernels (f16 & f32, both v=128 and vn=65536, exact & approx).
-    inline for (.{ .{ qs.DType.float16, m.mlx_dtype.float16, u16 }, .{ qs.DType.float32, m.mlx_dtype.float32, f32 } }) |spec| {
+    // Independent Stock MLX 0.33.0 `mx.compile` (`build_kernel`) reference under `.mlx_safe`
+    // (matches Stock MLX's compiled GELU 0-ULP on every dtype; eager `.mlx_stock` differs by 1-2 ULP
+    // on f16 `gelu` divide-by-const and f32 `gelu_approx` `pow(t, 3)`, see mlx_compat.zig).
+    const stock_compiled_gelu_msl = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        const mk = struct {
+            fn exact(comptime suf: []const u8, comptime t: []const u8) []const u8 {
+                return "\n[[host_name(\"ref_mlx_gelu_exact_" ++ suf ++ "\")]]\n" ++
+                    "[[kernel]] void ref_mlx_gelu_exact_" ++ suf ++ "(" ++
+                    "device const " ++ t ++ "* x [[buffer(0)]], " ++
+                    "device " ++ t ++ "* out [[buffer(1)]], " ++
+                    "constant const uint& size [[buffer(2)]], " ++
+                    "uint3 pos [[thread_position_in_grid]]) {\n" ++
+                    "  if (pos.x >= size) return;\n" ++
+                    "  " ++ t ++ " vx = x[pos.x];\n" ++
+                    "  " ++ t ++ " t1 = Divide()(vx, static_cast<" ++ t ++ ">(1.4142135623730951f));\n" ++
+                    "  " ++ t ++ " t2 = Erf()(t1);\n" ++
+                    "  " ++ t ++ " t3 = Add()(static_cast<" ++ t ++ ">(1.0f), t2);\n" ++
+                    "  " ++ t ++ " t4 = Multiply()(vx, t3);\n" ++
+                    "  out[pos.x] = Divide()(t4, static_cast<" ++ t ++ ">(2.0f));\n" ++
+                    "}\n";
+            }
+            fn approx(comptime suf: []const u8, comptime t: []const u8) []const u8 {
+                return "\n[[host_name(\"ref_mlx_gelu_approx_" ++ suf ++ "\")]]\n" ++
+                    "[[kernel]] void ref_mlx_gelu_approx_" ++ suf ++ "(" ++
+                    "device const " ++ t ++ "* x [[buffer(0)]], " ++
+                    "device " ++ t ++ "* out [[buffer(1)]], " ++
+                    "constant const uint& size [[buffer(2)]], " ++
+                    "uint3 pos [[thread_position_in_grid]]) {\n" ++
+                    "  if (pos.x >= size) return;\n" ++
+                    "  " ++ t ++ " vx = x[pos.x];\n" ++
+                    "  " ++ t ++ " t_lo = Maximum()(vx, static_cast<" ++ t ++ ">(-10.0f));\n" ++
+                    "  " ++ t ++ " t = Minimum()(t_lo, static_cast<" ++ t ++ ">(10.0f));\n" ++
+                    "  " ++ t ++ " t3 = Power()(t, static_cast<" ++ t ++ ">(3.0f));\n" ++
+                    "  " ++ t ++ " m1 = Multiply()(static_cast<" ++ t ++ ">(0.044715f), t3);\n" ++
+                    "  " ++ t ++ " a1 = Add()(t, m1);\n" ++
+                    "  " ++ t ++ " m2 = Multiply()(static_cast<" ++ t ++ ">(0.7978845608028654f), a1);\n" ++
+                    "  " ++ t ++ " th = Tanh()(m2);\n" ++
+                    "  " ++ t ++ " u = Add()(static_cast<" ++ t ++ ">(1.0f), th);\n" ++
+                    "  " ++ t ++ " hx = Multiply()(static_cast<" ++ t ++ ">(0.5f), vx);\n" ++
+                    "  " ++ t ++ " p1 = Multiply()(hx, u);\n" ++
+                    "  " ++ t ++ " ht = Multiply()(static_cast<" ++ t ++ ">(0.5f), t);\n" ++
+                    "  " ++ t ++ " du = Subtract()(u, u);\n" ++
+                    "  " ++ t ++ " p2 = Multiply()(ht, du);\n" ++
+                    "  out[pos.x] = Add()(p1, p2);\n" ++
+                    "}\n";
+            }
+        };
+        break :blk catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
+            mk.exact("f16", "float16_t") ++ mk.approx("f16", "float16_t") ++
+            mk.exact("f32", "float") ++ mk.approx("f32", "float");
+    };
+    const RefArg = enum { src, dst };
+    const RefRoute = enum { ref };
+    const RefDims = struct { n: u32 };
+    const refContract = struct {
+        fn make(comptime dt: qs.DType, comptime fn_name: [:0]const u8) qs.op_contract.OpContract(RefArg, RefRoute, RefDims, RefDims) {
+            const oc = qs.op_contract;
+            const h = struct {
+                fn dims(_: *const oc.Facts(RefArg), d: RefDims) oc.Error!oc.Need(RefArg, RefDims) {
+                    return .{ .dims = d, .elems = .initFill(d.n) };
+                }
+            };
+            return .{
+                .args = .init(.{
+                    .src = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+                    .dst = .{ .role = .buffer_rw, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+                }),
+                .kernels = .init(.{ .ref = &.{fn_name} }),
+                .dims = h.dims,
+            };
+        }
+    }.make;
+
+    // Exercise remaining 8 declared kernels (f16 & f32, both v=128 and vn=65536, exact & approx),
+    // 0-ULP bit-exact against Stock MLX 0.33.0 compiled `.mlx_safe` reference (plus eager `.mlx_stock`
+    // where eager and compiled share identical bits: f16 gelu_approx and f32 gelu).
+    inline for (.{ .{ qs.DType.float16, m.mlx_dtype.float16, u16, "f16" }, .{ qs.DType.float32, m.mlx_dtype.float32, f32, "f32" } }) |spec| {
         const dt = spec[0];
         const mdt = spec[1];
         const Elem = spec[2];
+        const suf = spec[3];
         const r_ex: ops_host.ops.GeluRoute = if (dt == .float16) .gelu_f16 else .gelu_f32;
         const r_ap: ops_host.ops.GeluRoute = if (dt == .float16) .gelu_approx_f16 else .gelu_approx_f32;
+        const fn_ex: [:0]const u8 = "ref_mlx_gelu_exact_" ++ suf;
+        const fn_ap: [:0]const u8 = "ref_mlx_gelu_approx_" ++ suf;
+        const pso_ex = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, stock_compiled_gelu_msl, fn_ex, .mlx_safe, &.none);
+        const pso_ap = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, stock_compiled_gelu_msl, fn_ap, .mlx_safe, &.none);
         inline for (.{ @as(i32, 128), @as(i32, 65536) }) |n_i32| {
             const n: usize = @intCast(n_i32);
+            const n_u32: u32 = @intCast(n_i32);
             const src = try case.mlxInput("src_t", dt, &.{n_i32}, .{
                 .layout = LS.fromContract(ops_host.ops.gelu_contract, .src, r_ex),
             });
@@ -5151,21 +5234,51 @@ test "gpu: #504 ops.gelu & ops.geluApprox 0-ULP parity (all 12 declared kernels,
             const d_ap = try case.output("d_ap", dt, &.{n_i32}, .{
                 .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, r_ap),
             });
+            const r_ex_out = try case.output("r_ex_ref", dt, &.{n_i32}, .{
+                .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, r_ex),
+            });
+            const r_ap_out = try case.output("r_ap_ref", dt, &.{n_i32}, .{
+                .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, r_ap),
+            });
+            const v_ex = try qs.op_contract.validate(&comptime refContract(dt, fn_ex), .ref, &.init(.{ .src = src.tensor.facts(), .dst = r_ex_out.tensor.facts() }), .{ .n = n_u32 });
+            const v_ap = try qs.op_contract.validate(&comptime refContract(dt, fn_ap), .ref, &.init(.{ .src = src.tensor.facts(), .dst = r_ap_out.tensor.facts() }), .{ .n = n_u32 });
+
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try ops_host.ops.gelu(ctx.dev, &ctx.pipelines, &enc, src.tensor, d_ex.tensor);
             try ops_host.ops.geluApprox(ctx.dev, &ctx.pipelines, &enc, src.tensor, d_ap.tensor);
+            try enc.bindPipeline(v_ex.ticket(), pso_ex);
+            try enc.setTensorReadOnly(src.tensor, 0);
+            try enc.setTensor(r_ex_out.tensor, 1);
+            try enc.setValue(u32, &n_u32, 2);
+            try enc.launchThreads(v_ex.ticket(), .{ n_u32, 1, 1 }, .{ @min(n_u32, pso_ex.max_tg_threads), 1, 1 });
+            try enc.bindPipeline(v_ap.ticket(), pso_ap);
+            try enc.setTensorReadOnly(src.tensor, 0);
+            try enc.setTensor(r_ap_out.tensor, 1);
+            try enc.setValue(u32, &n_u32, 2);
+            try enc.launchThreads(v_ap.ticket(), .{ n_u32, 1, 1 }, .{ @min(n_u32, pso_ap.max_tg_threads), 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
-            const ref_ex = try mlxRefGelu.exact(&case, src.mlx_arr.?, mdt, s);
-            defer _ = m.mlx_array_free(ref_ex);
-            const ref_ap = try mlxRefGelu.approx(&case, src.mlx_arr.?, mdt, s);
-            defer _ = m.mlx_array_free(ref_ap);
-            const w_ex: []const Elem = if (dt == .float16) @as([*]const u16, @ptrCast(m.mlx_array_data_float16(ref_ex).?))[0..n] else m.mlx_array_data_float32(ref_ex).?[0..n];
-            const w_ap: []const Elem = if (dt == .float16) @as([*]const u16, @ptrCast(m.mlx_array_data_float16(ref_ap).?))[0..n] else m.mlx_array_data_float32(ref_ap).?[0..n];
+            const w_ex = try r_ex_out.logical(Elem);
+            const w_ap = try r_ap_out.logical(Elem);
+            const g_ex = try d_ex.logical(Elem);
+            const g_ap = try d_ap.logical(Elem);
             try d_ex.expectEqual(Elem, w_ex);
             try d_ap.expectEqual(Elem, w_ap);
+            try r_ex_out.expectEqual(Elem, g_ex);
+            try r_ap_out.expectEqual(Elem, g_ap);
+
+            // Also cross-check 0-ULP against eager `.mlx_stock` where eager and compiled share identical bits.
+            if (dt == .float32) {
+                const eager_ex = try mlxRefGelu.exact(&case, src.mlx_arr.?, mdt, s);
+                defer _ = m.mlx_array_free(eager_ex);
+                try d_ex.expectEqual(f32, m.mlx_array_data_float32(eager_ex).?[0..n]);
+            } else {
+                const eager_ap = try mlxRefGelu.approx(&case, src.mlx_arr.?, mdt, s);
+                defer _ = m.mlx_array_free(eager_ap);
+                try d_ap.expectEqual(u16, @as([*]const u16, @ptrCast(m.mlx_array_data_float16(eager_ap).?))[0..n]);
+            }
         }
     }
 
