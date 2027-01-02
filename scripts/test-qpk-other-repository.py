@@ -8,7 +8,8 @@ ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk insta
 builds have no network. If the package says how an install builds it, qpk must do that.
 A package whose ranges also allow older public versions of our libraries is built a second time, with the
 lowest ones: if it needs something newer, its range must say so.
-Usage: test-qpk-other-repository.py [--all | package ...]
+Usage: test-qpk-other-repository.py [--qpk <tag>] [--all | package ...]
+--qpk installs with the qpk of that tag, for example qpk-v0.7.5, in place of the one of this commit.
 Without a name it tests the packages that are published. --all, or a name, also tests one with `publish: false`:
 it must pass here before it gets its first release.
 Needs Zig (also to build a qpk that knows the test key), git, and the network for our public versions and for
@@ -33,8 +34,9 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 SLUG = "quicksilver-ai/quicksilver"
-# The commands have install tests of their own: test-qpk-installer.sh and test-qsrv-install.py.
-COMMANDS = {"quickpack", "quickserve"}
+# The commands. A project installs their source and builds them in their own folder, as quickserve's README says, and
+# quickserve builds against quickpack. Ready-built: test-qpk-installer.sh and test-qsrv-install.py.
+COMMANDS = {"quickpack": "qpk", "quickserve": "qsrv"}
 # The module of a package, if it is not the name of the package with `_` for `-`.
 MODULES = {
     "quicksilver-core": "quicksilver",
@@ -143,6 +145,8 @@ class Package:
         # How an install builds it. Empty: it does not.
         build = re.search(r"^entrypoints:\n(?:(?: .*)?\n)*?    build: *(.+)$", text, re.M)
         self.build = build[1].strip(" \"'") if build else ""
+        if self.name in COMMANDS:
+            self.build = re.search(r"^scripts:\n(?:  .*\n)*?  build: *(.+)$", text, re.M)[1]
         if fields.get("standalone") == "false":
             self.entry += "    source_only: true\n"
             self.build = ""
@@ -168,22 +172,30 @@ fn beside(b: *std.Build) bool {
 pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
     const qsyaml = b.dependency(if (beside(b)) "qsyaml" else "own_qsyaml", args).module("qsyaml");
+    const quickpack = b.dependency(if (beside(b)) "quickpack" else "own_quickpack", args).module("quickpack_lookup");
     const mod = b.addModule("top", .{ .root_source_file = b.path("root.zig"), .target = args.target, .optimize = args.optimize });
     mod.addImport("qsyaml", qsyaml);
+    mod.addImport("quickpack_lookup", quickpack);
     b.getInstallStep().dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
 }
 """
 
 
-def packages_at_the_top(h, work: Path, qsyaml: Package) -> list[Package]:
-    """A package at the top of a third repository that uses one of ours: once as source, once with a build by qpk."""
+def packages_at_the_top(h, work: Path, packages: list[Package]) -> list[Package]:
+    """A package at the top of a third repository that uses two of ours: once as source, once with a build by qpk.
+    quickpack is one of them, because the folder where qpk builds must have it in the same place as a project."""
     folder = work / "top"
     folder.mkdir()
-    manifest = f"package:\n  name: top\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\nlibs:\n  qsyaml:\n    source: github\n{qsyaml.entry}"
+    used = [p for p in packages if p.name in ("qsyaml", "quickpack")]
+    assert len(used) == 2, used
+    manifest = "package:\n  name: top\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\nlibs:\n" + "".join(
+        f"  {p.name}:\n    source: github\n{p.entry}" for p in used)
     (folder / "quickpack.yaml").write_text(manifest)
-    (folder / "build.zig.zon").write_text(zon("top", '.qsyaml = .{ .path = "../qsyaml" }, .own_qsyaml = .{ .path = ".quickpack/libs/qsyaml" }'))
+    (folder / "build.zig.zon").write_text(zon("top", ", ".join(
+        f'.{p.name} = .{{ .path = "../{p.name}" }}, .own_{p.name} = .{{ .path = ".quickpack/libs/{p.name}" }}' for p in used)))
     (folder / "build.zig").write_text(TOP_BUILD)
-    (folder / "root.zig").write_text('pub const yaml = @import("qsyaml");\n\ntest {\n    _ = yaml;\n}\n')
+    (folder / "root.zig").write_text(
+        'pub const yaml = @import("qsyaml");\npub const lookup = @import("quickpack_lookup");\n\ntest {\n    _ = yaml;\n    _ = lookup;\n}\n')
     shutil.copy(ROOT / "LICENSE", folder / "LICENSE")
     ident = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
     h.run_cmd(["git", "init", "-q", "-b", "main"], cwd=folder)
@@ -201,15 +213,13 @@ def packages_at_the_top(h, work: Path, qsyaml: Package) -> list[Package]:
 
 
 def read_packages(h) -> list[Package]:
-    """The libraries that have a build of their own."""
+    """The packages that have a build of their own."""
     names = set(h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages"], cwd=ROOT).stdout.splitlines())
     found = []
     for name in sorted(names):
         folder = name.removesuffix("/quickpack.yaml")
         if folder != name and f"{folder}/build.zig.zon" in names:
-            package = Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, folder)
-            if package.name not in COMMANDS:
-                found.append(package)
+            found.append(Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, folder))
         elif folder != name and Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, folder).published:
             print(f"NOTE: {folder} is published and has no build of its own, so it is not tested")
     return found
@@ -364,13 +374,19 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
     if p.build:
         # qpk needs the network for its install, so its command runs once more in a copy of the installed packages.
         steps.append(["sh", "-c", f"cp -R .quickpack ../again && chmod -R u+w ../again && cd ../again/{SECTIONS[p.kind]}/{p.name} && rm -rf zig-out && {p.build}"])
-    for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
+    command = COMMANDS.get(p.name)
+    if command:
+        steps.append([str(user / "again" / SECTIONS[p.kind] / p.name / "zig-out/bin" / command), "--version"])
+    else:
+        steps += [["zig", "build"], [str(app / "zig-out/bin/app")]]
+    for cmd in steps:
         alone = cmd[0] in ("sh", "zig")
         r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
         text = (r.stdout + r.stderr).strip()
         if r.returncode == 0:
             # `qpk lock` writes a lock without builds, and --frozen does what the lock says. So only a plain install builds.
-            if p.build and cmd[1:2] == ["install"] and "--frozen" not in cmd and f"qpk: building '{p.name}'" not in text:
+            # A project does not build a command: only an install for the user does.
+            if p.build and not command and cmd[1:2] == ["install"] and "--frozen" not in cmd and f"qpk: building '{p.name}'" not in text:
                 return False, f"FAIL: {p.label}: qpk {' '.join(cmd[1:])} did not build it"
             continue
         known = BROKEN.get(p.name)
@@ -381,7 +397,7 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
     if p.name in BROKEN:
         return False, f"FAIL: {p.name} builds now. Remove its row in BROKEN"
     notes = ("" if p.published else " (publish: false)") + ("" if offline else " (the network was not taken away)")
-    return True, f"PASS: {p.label}: {r.stderr.strip()}{notes}"
+    return True, f"PASS: {p.label}: {(r.stderr + r.stdout).strip()}{notes}"
 
 
 def main() -> int:
@@ -391,7 +407,9 @@ def main() -> int:
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     # Else git leaves a process behind that tidies the repository while the next command uses it.
     os.environ.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false", GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
-    packages, wanted = read_packages(h), sys.argv[1:]
+    packages, wanted, old_qpk = read_packages(h), sys.argv[1:], None
+    if wanted[:1] == ["--qpk"]:
+        old_qpk, wanted = wanted[1], wanted[2:]
     if wanted == ["--all"]:
         wanted = [p.name for p in packages]
     unknown = (set(wanted) | set(BROKEN) | set(MODULES) | KERNEL_FILES) - {p.name for p in packages}
@@ -401,8 +419,14 @@ def main() -> int:
     servers = []
     try:
         h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(work / "key")])
+        qpk_source = ROOT
+        if old_qpk:
+            # Users of an older qpk install the new releases too.
+            qpk_source = work / "old-qpk"
+            h.run_cmd(["git", "clone", "-q", "--depth", "1", "--branch", old_qpk, f"https://github.com/{SLUG}.git", str(qpk_source)])
+            print(f"NOTE: the packages are installed by {old_qpk}", flush=True)
         h.run_cmd(["zig", "build", "qpk", "-Dprecompile-metal=false", f"-Dtest-release-key={h.public_key(str(work / 'key'))}",
-                   "--prefix", str(work / "tk")], cwd=ROOT)
+                   "--prefix", str(work / "tk")], cwd=qpk_source)
         source = work / "source.git"
         h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(ROOT), str(source)])
 
@@ -418,7 +442,7 @@ def main() -> int:
         runs = [(p, bare, port) for p in tested]
         for p, its_bare, its_releases in with_lowest_versions(h, work, source, packages, tested):
             runs.append((p, its_bare, serve(work / "lowest" / p.name, its_bare, its_releases)))
-        runs += [(p, bare, port) for p in packages_at_the_top(h, work, next(p for p in packages if p.name == "qsyaml"))]
+        runs += [(p, bare, port) for p in packages_at_the_top(h, work, packages)]
         # At most three at a time, because each one starts a build.
         offline = without_network()
         with ThreadPoolExecutor(3) as pool:

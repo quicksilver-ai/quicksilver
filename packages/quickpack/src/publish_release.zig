@@ -2302,6 +2302,20 @@ fn isAuxiliaryAssetName(base: []const u8) bool {
         std.mem.eql(u8, base, "install-qpk.sh");
 }
 
+/// The name of the archive that `install-qpk.sh --from-source` builds: qpk with the packages that it needs, for a
+/// computer without qpk. The source archive of the package is another file, which `qpk publish` packs.
+fn isBootstrapArchiveName(base: []const u8, version: []const u8) bool {
+    const rest = if (std.mem.startsWith(u8, base, "quickpack-")) base["quickpack-".len..] else return false;
+    return std.mem.startsWith(u8, rest, version) and std.mem.eql(u8, rest[version.len..], "-bootstrap.tar.gz");
+}
+
+test "isBootstrapArchiveName" {
+    try std.testing.expect(isBootstrapArchiveName("quickpack-0.7.8-bootstrap.tar.gz", "0.7.8"));
+    for ([_][]const u8{ "quickpack-0.7.80-bootstrap.tar.gz", "quickpack-0.7-bootstrap.tar.gz", "qpk-0.7.8-bootstrap.tar.gz", "quickpack-0.7.8-source.tar.gz", "quickpack-0.7.8-bootstrap.tar.gz.tar.gz" }) |name| {
+        try std.testing.expect(!isBootstrapArchiveName(name, "0.7.8"));
+    }
+}
+
 fn stageAndValidateExtraAssets(
     a: Allocator,
     io: std.Io,
@@ -2577,7 +2591,7 @@ fn stageAndValidateExtraAssets(
         // No `.meta.json` receipt: ONLY allow explicit non-tarball release helpers
         // (`provenance.json`, `install-qpk.sh`) or standalone `qpk`
         // installer tarballs (containing `bin/qpk` or root `qpk` for `qpk-*` without
-        // `quickpack.yaml`) as `.auxiliary`. Refuse everything else (including `.tgz`,
+        // `quickpack.yaml`, or the source for `isBootstrapArchiveName`) as `.auxiliary`. Refuse everything else (including `.tgz`,
         // raw binaries, or package `.tar.gz` missing its receipt) (#1641).
         if (isAuxiliaryAssetName(base)) {
             const base_dup = try a.dupe(u8, base);
@@ -2610,8 +2624,12 @@ fn stageAndValidateExtraAssets(
                 (fsopen.statOptional(a, pdir.fd, "bin/qpk", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
             const has_qpk_bin_root = is_qpk_named_tar and
                 (fsopen.statOptional(a, pdir.fd, "qpk", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
-            if (!has_manifest and (has_qpk_bin_sub or has_qpk_bin_root)) {
-                release_fetch.scanArchiveTree(a, probe_dir, &.{ "qpk", "quickdevice", "bin/qpk", "bin/quickdevice" }, base) catch |err| return switch (err) {
+            const has_bootstrap = is_qpk_pkg and isBootstrapArchiveName(base, expected_pkg_version) and
+                (fsopen.statOptional(a, pdir.fd, "packages/quickpack/build.zig", .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
+            if (!has_manifest and (has_qpk_bin_sub or has_qpk_bin_root or has_bootstrap)) {
+                // The bootstrap archive holds only source, so no native program is allowed in it.
+                const programs: []const []const u8 = if (has_bootstrap) &.{} else &.{ "qpk", "quickdevice", "bin/qpk", "bin/quickdevice" };
+                release_fetch.scanArchiveTree(a, probe_dir, programs, base) catch |err| return switch (err) {
                     release_fetch.Error.OutOfMemory => error.OutOfMemory,
                     else => error.InvalidAsset,
                 };

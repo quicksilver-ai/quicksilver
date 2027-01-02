@@ -113,21 +113,20 @@ scripts/prepare-qpk-release.sh \
   --publish-args "$work/publish-args.txt" \
   --summary "$summary"
 
-# expect_args <file> <dir> <package> <source archive or ""> <asset>...: the exact arguments for `qpk publish`.
+# expect_args <file> <dir> <package> <asset>...: the exact arguments for `qpk publish`, which packs the source itself.
 expect_args() {
-  local file="$1" dir="$2" package="$3" source="$4" name
-  shift 4
+  local file="$1" dir="$2" package="$3" name
+  shift 3
   {
     printf '%s\n' --package "$package"
-    if [[ -n "$source" ]]; then printf '%s\n' --source-archive "$dir/$source"; fi
     for name in "$@"; do printf '%s\n' --asset "$dir/$name"; done
   } > "$work/want-args.txt"
   diff "$work/want-args.txt" "$file"
 }
-expect_args "$work/publish-args.txt" "$dist" quickpack "quickpack-$version-source.tar.gz" \
+expect_args "$work/publish-args.txt" "$dist" quickpack \
   "qpk-$version-darwin-arm64.tar.gz" "qpk-$version-linux-arm64.tar.gz" "qpk-$version-linux-x86_64.tar.gz" \
-  provenance.json install-qpk.sh
-grep -Fq "quickpack-$version-source.tar.gz" "$summary"
+  "quickpack-$version-bootstrap.tar.gz" provenance.json install-qpk.sh
+grep -Fq "quickpack-$version-bootstrap.tar.gz" "$summary"
 grep -Fq "provenance.json" "$summary"
 grep -Fq "install-qpk.sh" "$summary"
 test -x "$work/extract-bin/qpk"
@@ -233,7 +232,7 @@ prepare_qsrv() {
 }
 prepare_qsrv "$qsrv_dist" --tag "qsrv-v$qsrv_version" --publish-args "$work/qsrv-args.txt"
 # `qpk publish` packs the source of quickserve itself.
-expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "" \
+expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve \
   "qsrv-$qsrv_version-darwin-arm64.tar.gz" "qsrv-$qsrv_version-linux-arm64.tar.gz" "qsrv-$qsrv_version-linux-x86_64.tar.gz" \
   provenance.json
 test -x "$work/extract-bin-qsrv/qpk"
@@ -370,7 +369,7 @@ refuse_prepared wrong-version "disagrees with packages/quickpack/quickpack.yaml"
 refuse_prepared dry-run-and-yes "--dry-run and --yes do not go together" --tag "qpk-v$version" --sign-key "$work/release-key" --yes
 
 # Publishing is confirmed in a terminal, or with --yes.
-publishes="stand-in qpk: publish --apply --yes --package quickpack --source-archive "
+publishes="stand-in qpk: publish --apply --yes --package quickpack --asset "
 out=$("${publish_command[@]}" --tag "qpk-v$version" --sign-key "$work/release-key" --yes 2>&1 < /dev/null)
 grep -Fq -- "$publishes" <<<"$out"
 if out=$("${publish_command[@]}" --tag "qpk-v$version" --sign-key "$work/release-key" 2>&1 < /dev/null) ||
@@ -580,6 +579,11 @@ package:
 
 licenses:
   waive:
+    # The path in the archive that qpk packs, and the one in an archive that --source-archive gives.
+    - package: quickpack
+      path: src/scanner_fixture.zig
+      sha256: "$fx_sha"
+      reason: "negative SPDX fixture"
     - package: quickpack
       path: packages/quickpack/src/scanner_fixture.zig
       sha256: "$fx_sha"
@@ -611,7 +615,7 @@ cp "$dist/provenance.json" "$fx_dist/provenance.json"
 cp "$dist/install-qpk.sh" "$fx_dist/install-qpk.sh"
 git -C "$fx_repo" archive --format=tar.gz HEAD -- \
   LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh \
-  > "$fx_dist/quickpack-$version-source.tar.gz"
+  > "$fx_dist/quickpack-$version-bootstrap.tar.gz"
 
 sed "s|$dist/|$fx_dist/|" "$work/publish-args.txt" > "$work/fx-publish-args.txt"
 python3 scripts/rehearse-qpk-release.py \
@@ -627,8 +631,9 @@ if [[ -e "$root/release.pub" || -e "$root/ephemeral-sign" ]]; then
 fi
 echo "PASS 4: rehearse-qpk-release.py end-to-end loopback rehearsal (including isolated zig build) passed with zero repo mutations"
 
-# 5. What `qpk publish --source-archive` and `--package` refuse.
-src_arc="$fx_dist/quickpack-$version-source.tar.gz"
+# 5. What `qpk publish --source-archive` and `--package` refuse. Our releases do not use the flag.
+src_arc="$work/quickpack-$version-source.tar.gz"
+cp "$fx_dist/quickpack-$version-bootstrap.tar.gz" "$src_arc"
 qpk_bin="$work/extract-bin/qpk"
 
 expect_fail() {
