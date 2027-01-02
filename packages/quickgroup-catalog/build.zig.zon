@@ -1,6 +1,6 @@
 .{
     .name = .quickgroup_catalog,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x37fff7d55b1c93e7,
     .minimum_zig_version = "0.17.1",
     .paths = .{""},

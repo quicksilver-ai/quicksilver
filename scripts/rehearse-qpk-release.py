@@ -360,17 +360,15 @@ def main():
     qpk = os.path.abspath(args.qpk)
     assert os.access(qpk, os.X_OK), f"missing executable qpk: {qpk}"
 
-    # The same arguments as in the real publish: package, source archive, assets.
+    # The same arguments as in the real publish: package and assets. `qpk publish` packs the source itself.
     with open(args.publish_args, "r", encoding="utf-8") as f:
         publish_args = f.read().splitlines()
     assert len(publish_args) % 2 == 0, publish_args
-    values = {"--package": [], "--source-archive": [], "--asset": []}
+    values = {"--package": [], "--asset": []}
     for flag, value in zip(publish_args[::2], publish_args[1::2]):
         values[flag].append(value)
-    (package,), src_archives = values["--package"], values["--source-archive"]
-    # Without a source archive, `qpk publish` packs the folder of the package itself.
-    assert len(src_archives) == (1 if package == "quickpack" else 0), src_archives
-    prepared = {os.path.basename(p): p for p in [*src_archives, *values["--asset"]]}
+    (package,) = values["--package"]
+    prepared = {os.path.basename(p): p for p in values["--asset"]}
     for p in prepared.values():
         assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
 
@@ -426,7 +424,7 @@ def main():
         if package == "quickserve":
             run_cmd(["bash", "scripts/quicktok/prepare-publish.sh", qpk], cwd=clone_dir, env=chk_env)
         r_chk = run_cmd(
-            [qpk, "publish", "--check", "--package", package, *(a for p in src_archives for a in ("--source-archive", p))],
+            [qpk, "publish", "--check", "--package", package],
             cwd=clone_dir,
             env=chk_env,
             check=False,
@@ -460,10 +458,9 @@ def main():
         later = run_cmd(["git", "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}"], cwd=clone_dir).stdout.strip()
         run_cmd(["git", "push", "--no-verify", "origin", f"{later}:refs/heads/main"], cwd=clone_dir)
         run_cmd(["git", "checkout", "--detach"], cwd=clone_dir)
-        if package == "quickserve":
-            # The packages that it names are public before it. Here each one has its tag at the same commit.
-            for other in other_release_tags(repo, package):
-                run_cmd(["git", "push", "--no-verify", "origin", f"{head_sha}:refs/tags/{other}"], cwd=clone_dir)
+        # The packages that it names are public before it. Here each one has its tag at the same commit.
+        for other in other_release_tags(repo, package):
+            run_cmd(["git", "push", "--no-verify", "origin", f"{head_sha}:refs/tags/{other}"], cwd=clone_dir)
 
         r_pub = run_cmd(
             [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_key],
@@ -520,13 +517,13 @@ def main():
 
         meta = json.load(open(rel["assets"]["release.json"], "r", encoding="utf-8"))
         assert meta["schema"] == 1 and meta["package"] == package and meta["tag"] == tag and meta["commit"] == head_sha, meta
+        # A source install takes the folder alone and then the packages that it names. This holds for every package.
+        assert meta["source_layout"] == "package_root", meta
         print(f"rehearse-qpk-release: PASS loopback publish of {tag} ({len(got_uploaded)} assets, SHA256SUMS + sig verified)")
         if package != "quickpack":
             # What a user gets from such a release: scripts/test-qsrv-install.py.
             hosts = sorted((a["os"], a["arch"]) for a in meta["assets"] if a["kind"] == "prebuilt")
             assert hosts == [("linux", "arm64"), ("linux", "x86_64"), ("macos", "arm64")], meta["assets"]
-            # A source install takes the folder alone and then the packages that it names.
-            assert meta["source_layout"] == "package_root", meta
             named = {d["package"]: d["commit"] for d in meta["dependencies"]}
             assert {"quickpack", "quicktok", "fsopen"} <= named.keys() and set(named.values()) == {head_sha}, meta
             return

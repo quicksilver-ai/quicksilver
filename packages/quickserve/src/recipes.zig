@@ -559,7 +559,8 @@ fn validateSamplingDefaultsObject(
 
     var validated: qe.Sampling = .{};
     if (openai.parseSamplingDefaultsFields(obj, 0, &validated)) |err_resp| {
-        if (diag) |d| d.set("invalid serve.defaults ({s}): {s}", .{ err_resp.param orelse "defaults", err_resp.message });
+        const source = if (from_recipe) "serve.defaults" else "--defaults";
+        if (diag) |d| d.set("invalid {s} ({s}): {s}", .{ source, err_resp.param orelse "defaults", err_resp.message });
         return error.InvalidDefaults;
     }
 
@@ -1832,11 +1833,84 @@ pub fn formatStartupLine(
         }
     }
 
+    try writeSettingsInForce(writer, resolved);
+
     if (resolved.chain.len == 0 and resolved.root_mismatches.len > 0) {
         for (resolved.root_mismatches) |mm| {
             try writer.print("qsrv: root recipe '{s}' did not match: {s}\n", .{ mm.recipe_name, mm.reason });
         }
     }
+}
+
+fn isDefaultSource(source: []const u8) bool {
+    return std.mem.eql(u8, source, "default") or std.mem.eql(u8, source, "device-alloc-ceiling");
+}
+
+/// Where the value that `t` traces was set, as a user can change it: the flag, or the name of the recipe.
+fn settingSource(t: *const ValueTrace) []const u8 {
+    if (!std.mem.eql(u8, t.source, "flag")) return t.source;
+    if (optionTraceName(t) != null) return optionSourceLabel(t.source);
+    if (std.mem.eql(u8, t.key, "context")) return "--context";
+    if (std.mem.eql(u8, t.key, "max_concurrent")) return "--max-concurrent";
+    return "the command line";
+}
+
+/// One line with each engine option, the context and the number of requests that do not have their default,
+/// and where each one comes from. The engine says itself when a variable of the environment changes one.
+fn writeSettingsInForce(writer: *std.Io.Writer, resolved: *const ResolvedServe) std.Io.Writer.Error!void {
+    var n: usize = 0;
+    for (resolved.traces) |*t| {
+        if (isDefaultSource(t.source)) continue;
+        if (optionTraceName(t) == null and !std.mem.eql(u8, t.key, "context") and !std.mem.eql(u8, t.key, "max_concurrent")) continue;
+        try writer.writeAll(if (n == 0) "qsrv: settings: " else ", ");
+        n += 1;
+        if (qe.isOneLineText(t.key) and qe.isOneLineText(t.effective_value)) {
+            try writer.print("{s}={s} ({s})", .{ t.key, t.effective_value, settingSource(t) });
+        } else {
+            try writer.print("one that cannot be shown in a line ({s})", .{settingSource(t)});
+        }
+    }
+    if (n > 0) try writer.writeAll("; `qsrv recipe help` shows all options\n");
+}
+
+fn isNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// Whether `text` holds `name` as a whole word.
+fn namesSetting(text: []const u8, name: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| : (from = at + 1) {
+        const end = at + name.len;
+        if ((at == 0 or !isNameByte(text[at - 1])) and (end == text.len or !isNameByte(text[end]))) return true;
+    }
+    return false;
+}
+
+/// Writes the reason of an engine that refused to open. For each setting that the reason names as
+/// `engine_options.<option>` or `serve.<setting>`, it adds where the value was set. Another reason stays as it is.
+pub fn writeOpenRefusal(writer: *std.Io.Writer, resolved: *const ResolvedServe, why: []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(why);
+    var n: usize = 0;
+    for (resolved.traces) |*t| {
+        if (isDefaultSource(t.source)) continue;
+        const named = if (optionTraceName(t) != null) namesSetting(why, t.key) else blk: {
+            const serve = "serve.";
+            var from: usize = 0;
+            break :blk while (std.mem.indexOfPos(u8, why, from, serve)) |at| : (from = at + 1) {
+                const rest = why[at + serve.len ..];
+                if (std.mem.startsWith(u8, rest, t.key) and (rest.len == t.key.len or !isNameByte(rest[t.key.len]))) break true;
+            } else false;
+        };
+        if (!named) continue;
+        try writer.writeAll(if (n == 0) " (" else "; ");
+        n += 1;
+        try writer.print("{s} is set in {s}", .{ t.key, settingSource(t) });
+        for (resolved.chain) |c| {
+            if (std.mem.eql(u8, c.name, t.source)) try writer.print(", {s}", .{c.path});
+        }
+    }
+    if (n > 0) try writer.writeByte(')');
 }
 
 /// Format `qsrv recipe show` (human text or `--json`).
@@ -2646,9 +2720,9 @@ pub const ResolveProjectModelOptions = struct {
     memory_budget_bytes: u64 = 0,
     /// Optional budget-source hint (`ResolvedServe.memoryBudgetHint()`) appended when no candidate fits.
     memory_budget_hint: []const u8 = "",
-    /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@hint8"`).
+    /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@variant"`).
     recipe_label: ?[]const u8 = null,
-    /// Optional owning engine package directory (e.g. `.quickpack/models/qwen4`) for optional-weight lookup.
+    /// Optional owning engine package directory (e.g. `.quickpack/models/<engine>`) for optional-weight lookup.
     engine_package_dir: ?[]const u8 = null,
     /// Active backend endpoint forwarded to `qpk install --weight <name> --endpoint <ep>`.
     endpoint: ?[]const u8 = null,
@@ -3194,15 +3268,17 @@ fn setRootNotBuiltDiag(diag: ?*Diagnostic, backend: []const u8, scope: qpl.Scope
     setDiag(diag, "root model package library is missing for backend '{s}'; run {f} (or pass --engine builtin)", .{ backend, builtText(scope) });
 }
 
-/// The installed model engines for `backend`, built or not. Null if nothing is installed here.
+/// The installed model engines for `backend`, built or not. Null if nothing is installed here. `arch` is
+/// that of the lock section that `checkLock` checks.
 fn listModelEngines(
     allocator: Allocator,
     io: std.Io,
     project: *const EffectiveProjectDir,
     backend: []const u8,
+    arch: []const u8,
     diag: ?*Diagnostic,
 ) qpl.LookupError!?[][]u8 {
-    return qpl.listEntrypointPackages(allocator, io, project.path, .model, backend) catch |err| switch (err) {
+    return qpl.listEntrypointPackages(allocator, io, project.path, .model, backend, arch) catch |err| switch (err) {
         error.StoreMissing => null,
         else => {
             setDiag(diag, "failed to scan .quickpack/models/ ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, project.scope) });
@@ -3219,6 +3295,7 @@ fn setEngineMissingDiag(
     project: *const EffectiveProjectDir,
     name: []const u8,
     backend: []const u8,
+    arch: []const u8,
     diag: ?*Diagnostic,
 ) qpl.LookupError!void {
     var root = qpl.resolveRootEntrypoint(allocator, io, project.path, null, name, backend) catch |err| switch (err) {
@@ -3228,7 +3305,7 @@ fn setEngineMissingDiag(
     };
     if (root) |*ep| ep.deinit(allocator);
 
-    const installed_opt = try listModelEngines(allocator, io, project, backend, diag);
+    const installed_opt = try listModelEngines(allocator, io, project, backend, arch, diag);
     defer if (installed_opt) |list| qpl.freeStringSlice(allocator, list);
     const installed: []const []u8 = if (installed_opt) |list| list else &.{};
     for (installed) |engine| {
@@ -3260,11 +3337,11 @@ test "error-path: listModelEngines, setEngineMissingDiag" {
     const project: EffectiveProjectDir = .{ .path = dir, .scope = .project };
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, here: *const EffectiveProjectDir) !void {
-            const engines = (try listModelEngines(a, std.testing.io, here, "cuda", null)).?;
+            const engines = (try listModelEngines(a, std.testing.io, here, "cuda", "x86_64", null)).?;
             defer qpl.freeStringSlice(a, engines);
             try std.testing.expectEqual(@as(usize, 1), engines.len);
             var diag: Diagnostic = .{};
-            try setEngineMissingDiag(a, std.testing.io, here, "beta", "cuda", &diag);
+            try setEngineMissingDiag(a, std.testing.io, here, "beta", "cuda", "x86_64", &diag);
             try std.testing.expectEqualStrings("engine 'beta' is not installed (installed here for backend 'cuda': alpha); run `qpk install beta`", diag.message());
         }
     }.body, .{&project});
@@ -3283,12 +3360,13 @@ fn resolveInstalledEnginePackage(
     project: *const EffectiveProjectDir,
     name: []const u8,
     backend: []const u8,
+    arch: []const u8,
     require_built: bool,
     is_models_store: bool,
     diag: ?*Diagnostic,
 ) !ResolvedEnginePackage {
     const project_dir = project.path;
-    if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend)) |ep_val| {
+    if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend, arch)) |ep_val| {
         var ep = ep_val;
         defer ep.deinit(allocator);
         const name_dup = try allocator.dupe(u8, name);
@@ -3309,7 +3387,7 @@ fn resolveInstalledEnginePackage(
             } else |_| {}
         }
         if (!is_models_store and (err == error.NotInstalled or err == error.StoreMissing))
-            try setEngineMissingDiag(allocator, io, project, name, backend, diag)
+            try setEngineMissingDiag(allocator, io, project, name, backend, arch, diag)
         else
             setEngineResolveDiag(diag, is_models_store, name, backend, err, project.scope);
         return err;
@@ -3336,15 +3414,26 @@ fn formatCardLabel(w: *std.Io.Writer, chip: []const u8, id: []const u8) !void {
     }
 }
 
+fn multiGpuSelectionHint(vendor: qd.Vendor) []const u8 {
+    return switch (vendor) {
+        .amd => "set " ++ qd.devmatch.rocr_env_name ++ "=0 (or " ++ qd.devmatch.hip_env_name ++ "=0) to pick one AMD GPU, or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        .nvidia => "set " ++ qd.devmatch.cuda_env_name ++ "=0 (with " ++ qd.devmatch.cuda_device_order_env_name ++ "=PCI_BUS_ID if the cards differ) to pick one NVIDIA GPU, or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        .apple => "expose one Apple GPU or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        else => "expose one GPU or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+    };
+}
+
 /// Fails closed when the chosen GPU backend has two or more GPUs of the same maker on this host
-/// (#2200): `qsrv` cannot yet pass a chosen card to the engine, so opening the engine could use
-/// a different card than the one whose recipe and memory budget were selected.
+/// (#2200, #2439): `qsrv` cannot pass a chosen card to the engine without a vendor visibility
+/// variable, so opening the engine could use a different card than the one whose recipe and
+/// memory budget were selected.
 ///
 /// Single owner for AMD, NVIDIA, and Apple alike:
 /// - `cpu` backend is unaffected (never opens a GPU).
-/// - Hosts with one GPU per maker (e.g. 1 NVIDIA + 1 AMD) are unaffected.
-/// - Hosts with 2+ GPUs of the chosen backend's maker return `error.MultipleGpusOfSameVendor`,
-///   naming every card of that maker in `diag_out`.
+/// - Hosts with one visible GPU per maker (including after `ROCR_VISIBLE_DEVICES`,
+///   `HIP_VISIBLE_DEVICES`, or `CUDA_VISIBLE_DEVICES` filtering) are unaffected.
+/// - Hosts with 2+ visible GPUs of the chosen backend's maker return `error.MultipleGpusOfSameVendor`,
+///   naming every card of that maker and the vendor visibility variable in `diag_out`.
 pub fn enforceSingleGpuForVendor(
     allocator: Allocator,
     resolution: *const qd.DeviceResolution,
@@ -3389,18 +3478,19 @@ pub fn enforceSingleGpuForVendor(
         written += 1;
     }
 
+    const hint = multiGpuSelectionHint(chosen_vendor);
     if (chosen_vendor != .unknown) {
         const vname = chosen_vendor.asString();
         setDiag(
             diag_out,
-            "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-            .{ count, vname, resolution.backend, aw.written(), vname, vname },
+            "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — {s}",
+            .{ count, vname, resolution.backend, aw.written(), vname, hint },
         );
     } else {
         setDiag(
             diag_out,
-            "found {d} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple GPUs of one maker — expose one GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-            .{ count, resolution.backend, aw.written() },
+            "found {d} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple GPUs of one maker — {s}",
+            .{ count, resolution.backend, aw.written(), hint },
         );
     }
     return error.MultipleGpusOfSameVendor;
@@ -3440,10 +3530,11 @@ fn checkPromptOnlyAmbiguousVendor(
         formatCardLabel(&aw.writer, dc.chip, dc.device_id) catch return error.OutOfMemory;
     }
     const vname = vendor.asString();
+    const hint = multiGpuSelectionHint(vendor);
     setDiag(
         diag_out,
-        "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-        .{ choices.len, vname, first_backend, aw.written(), vname, vname },
+        "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — {s}",
+        .{ choices.len, vname, first_backend, aw.written(), vname, hint },
     );
     return error.MultipleGpusOfSameVendor;
 }
@@ -3643,6 +3734,7 @@ pub fn resolveProjectBackend(
                 &eff_proj,
                 opts.engine_arg,
                 res.backend,
+                res.profile.arch.asString(),
                 opts.require_built_engine,
                 false,
                 opts.diag,
@@ -3679,7 +3771,7 @@ pub fn resolveProjectBackend(
             is_builtin_engine = false;
             pkg_dir = try allocator.dupe(u8, active_project_dir);
         } else {
-            if (try listModelEngines(allocator, io, &eff_proj, res.backend, opts.diag)) |candidates| {
+            if (try listModelEngines(allocator, io, &eff_proj, res.backend, res.profile.arch.asString(), opts.diag)) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
                 const store_label: []const u8 = if (eff_proj.scope == .user) "user-global store" else ".quickpack/models/";
                 const chosen_opt: ?[]const u8 = if (candidates.len == 1)
@@ -3719,6 +3811,7 @@ pub fn resolveProjectBackend(
                         &eff_proj,
                         chosen,
                         res.backend,
+                        res.profile.arch.asString(),
                         opts.require_built_engine,
                         true,
                         opts.diag,

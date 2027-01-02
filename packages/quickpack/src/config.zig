@@ -210,6 +210,31 @@ pub fn serializeConfigYamlAlloc(a: Allocator, data: *const ConfigData) Allocator
     return try buf.toOwnedSlice(a);
 }
 
+const ReadsAs = struct {
+    want: *const ConfigData,
+
+    pub fn verify(self: ReadsAs, a: Allocator, text: []const u8) user_file.CheckError!void {
+        var got = parseConfigYaml(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ReadsDifferently;
+        defer got.deinit(a);
+        const same_key = if (self.want.signing_key) |want|
+            got.signing_key != null and std.mem.eql(u8, want, got.signing_key.?)
+        else
+            got.signing_key == null;
+        if (!same_key or !std.meta.eql(self.want.sign, got.sign)) return error.ReadsDifferently;
+    }
+};
+
+/// `InvalidConfigValue`: `parseConfigYaml` would not read `data` back.
+fn writeConfig(a: Allocator, update: *const user_file.Update, data: *const ConfigData) Error!void {
+    const yaml = try serializeConfigYamlAlloc(a, data);
+    defer a.free(yaml);
+    update.write(a, yaml, ReadsAs{ .want = data }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
+        error.ReadsDifferently, error.TooLarge => error.InvalidConfigValue,
+    };
+}
+
 pub fn loadConfigFile(a: Allocator, abs_path: []const u8) Error!ConfigData {
     const raw = (try user_file.readAlloc(a, std.fs.path.dirname(abs_path) orelse ".", std.fs.path.basename(abs_path), MAX_CONFIG_BYTES)) orelse return .{};
     defer a.free(raw);
@@ -248,9 +273,9 @@ pub fn setKey(
     }
     const path = try resolveTargetPathAlloc(a, io, home_env, repo_dir, scope, tool_env);
     defer a.free(path);
-    var update = try user_file.Update.begin(a, std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path));
+    var update = try user_file.Update.begin(a, std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path), MAX_CONFIG_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_CONFIG_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     var data = try parseConfigYaml(a, raw orelse "");
     defer data.deinit(a);
@@ -263,9 +288,7 @@ pub fn setKey(
         },
         .publish_sign => data.sign = parseBoolValue(text).?,
     }
-    const yaml = try serializeConfigYamlAlloc(a, &data);
-    defer a.free(yaml);
-    try update.write(a, yaml);
+    try writeConfig(a, &update, &data);
 }
 
 pub fn unsetKey(
@@ -280,9 +303,9 @@ pub fn unsetKey(
     const key = ConfigKey.parse(key_name) orelse return error.UnknownConfigKey;
     const path = try resolveTargetPathAlloc(a, io, home_env, repo_dir, scope, tool_env);
     defer a.free(path);
-    var update = try user_file.Update.begin(a, std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path));
+    var update = try user_file.Update.begin(a, std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path), MAX_CONFIG_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_CONFIG_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     var data = try parseConfigYaml(a, raw orelse "");
     defer data.deinit(a);
@@ -303,11 +326,7 @@ pub fn unsetKey(
             }
         },
     }
-    if (changed) {
-        const yaml = try serializeConfigYamlAlloc(a, &data);
-        defer a.free(yaml);
-        try update.write(a, yaml);
-    }
+    if (changed) try writeConfig(a, &update, &data);
     return changed;
 }
 
@@ -365,7 +384,7 @@ pub fn resolveEffectivePublishConfig(
     return eff;
 }
 
-test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOptionalAlloc, parseConfigYaml, loadConfigFile, resolveTargetPathAlloc, setKey, unsetKey, resolveEffectivePublishConfig" {
+test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOptionalAlloc, parseConfigYaml, ReadsAs.verify, writeConfig, loadConfigFile, resolveTargetPathAlloc, setKey, unsetKey, resolveEffectivePublishConfig" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -437,6 +456,12 @@ test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOption
             if (try localConfigPathOptionalAlloc(alloc, io_arg, rdir, .{ .path_override = "/nonexistent" })) |lp| alloc.free(lp);
             var d = try parseConfigYaml(alloc, "publish:\n  sign: true\n");
             defer d.deinit(alloc);
+            try ReadsAs.verify(.{ .want = &d }, alloc, "publish:\n  sign: true\n");
+            {
+                var update = try user_file.Update.begin(alloc, std.fs.path.dirname(gp).?, CONFIG_FILE_NAME, MAX_CONFIG_BYTES);
+                defer update.end();
+                try writeConfig(alloc, &update, &d);
+            }
             var d2 = try loadConfigFile(alloc, gp);
             defer d2.deinit(alloc);
             const tp = try resolveTargetPathAlloc(alloc, io_arg, he, rdir, .global, .{ .path_override = "/nonexistent" });
@@ -458,6 +483,28 @@ test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOption
         }
     }.body, .{ io, home_env, repo_dir, tool_env });
     try std.testing.expect(both_runs >= 4);
+}
+
+test "qpk config set refuses a value that it could not read back, and the file stays (#2362)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(home);
+    const home_env: home_env_mod.HomeEnv = .{ .home = home };
+    const path = try globalConfigPathAlloc(a, home_env);
+    defer a.free(path);
+
+    const good = "/keys/\"a\\b\" # \u{00F6}";
+    try setKey(a, io, home_env, ".", .global, "publish.signing_key", good, .{});
+    const too_long: [MAX_CONFIG_BYTES]u8 = @splat('k');
+    for ([_][]const u8{ "/home/j\xF6rg/key", "/a\x01b", "/a\x7Fb", "/a\u{2028}b", &too_long }) |bad| {
+        try std.testing.expectError(error.InvalidConfigValue, setKey(a, io, home_env, ".", .global, "publish.signing_key", bad, .{}));
+        var data = try loadConfigFile(a, path);
+        defer data.deinit(a);
+        try std.testing.expectEqualStrings(good, data.signing_key.?);
+    }
 }
 
 test "qpk config set and unset wait for a command that changes the same file" {
@@ -493,7 +540,7 @@ test "qpk config set and unset wait for a command that changes the same file" {
         }
     };
     for ([_]?[]const u8{ "true", null }) |value| {
-        var update = try user_file.Update.begin(a, std.fs.path.dirname(path).?, CONFIG_FILE_NAME);
+        var update = try user_file.Update.begin(a, std.fs.path.dirname(path).?, CONFIG_FILE_NAME, MAX_CONFIG_BYTES);
         var other: Other = .{ .he = home_env, .io = io, .value = value };
         const thread = std.Thread.spawn(.{}, Other.run, .{&other}) catch |err| {
             update.end();
@@ -501,7 +548,8 @@ test "qpk config set and unset wait for a command that changes the same file" {
         };
         std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
         const waited = !other.done.load(.acquire);
-        const written = update.write(a, if (value == null) "publish:\n  signing_key: \"/k\"\n  sign: true\n" else "publish:\n  signing_key: \"/k\"\n");
+        const held: ConfigData = .{ .signing_key = @constCast("/k"), .sign = if (value == null) true else null };
+        const written = writeConfig(a, &update, &held);
         update.end();
         thread.join();
         try written;

@@ -189,6 +189,12 @@ pub fn build(b: *std.Build) void {
         .root_module = qpk_short_names_scan_mod,
     });
 
+    const qpk_own_license_check_mod = createQpkModule(b, b.path("src/own_license_check.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false, null);
+    const qpk_own_license_check_exe = b.addExecutable(.{
+        .name = "qpk-own-license-check",
+        .root_module = qpk_own_license_check_mod,
+    });
+
     const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true, null);
     const qpk_fault_exe = b.addExecutable(.{
         .name = "qpk-fault-cli",
@@ -331,6 +337,7 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-release-sums", qpk_release_sums_exe.getEmittedBin());
+    b.addNamedLazyPath("qpk-own-license-check", qpk_own_license_check_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-short-names-scan", qpk_short_names_scan_exe.getEmittedBin());
     b.addNamedLazyPath("quickdevice-cli", qd_dep.namedLazyPath("quickdevice-cli"));
 

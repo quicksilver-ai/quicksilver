@@ -538,13 +538,13 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     const kv_kernels = mu.kv_kernels;
     const compiled_kernels = mu.compiled_kernels;
 
-    try std.testing.expectEqual(@as(usize, 47), ops_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 59), ops_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 2), mlx_nax_qmm_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), llm_linear_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), ext_llm_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 4), kv_kernels.USED_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 13), compiled_kernels.USED_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 79), mu.CORE_RUNTIME_DECLARED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 91), mu.CORE_RUNTIME_DECLARED_KERNELS.len);
     try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_b2_swiglu_vv_bf16"));
     try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_bf16"));
     try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_u1_celu1_v_f32"));
@@ -554,12 +554,14 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     const u_ops = mu.findDeclared(&ops_kernels.OPS_MATMUL, "qs_fus__ops_bf16_gemm_nt") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("qs_fus__ops_bf16_gemm_nt", u_ops.fn_name.?);
     try std.testing.expectEqual(@as(?mu.Unit, null), mu.findDeclared(&ops_kernels.OPS_MATMUL, "qs_fus__nax_bf16_gemm_nt_nax"));
+    const u_gelu = mu.findDeclared(&ops_kernels.OPS_GELU, "qs_fus__mlx_u1_gelu_v_bf16") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("qs_fus__mlx_u1_gelu_v_bf16", u_gelu.fn_name.?);
 
     const u_nax = mu.getDeclared(&ops_kernels.NAX_OPS, "qs_fus__nax_bf16_gemm_nt_nax");
     try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_nax", u_nax.fn_name.?);
 
     const summary = mu.declaredDispatchSummary();
-    try std.testing.expectEqual(@as(usize, 79), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 91), summary.declared_core);
     try std.testing.expect(summary.dispatched_core >= 2);
 }
 

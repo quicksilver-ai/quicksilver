@@ -27,6 +27,7 @@ const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 
 /// Single-owner math-mode and Metal-std definitions re-exported from `packages/quicksilver-core/backend/math_mode.zig`.
+pub const MIN_MACOS = math_mode.MIN_MACOS;
 pub const MetalStd = math_mode.MetalStd;
 pub const MathMode = math_mode.MathMode;
 pub const MetalApiMathMode = math_mode.MetalApiMathMode;
@@ -65,6 +66,39 @@ pub const BufferSlot = kg_fusion_msl.BufferSlot;
 /// Build-generated KGDAG launch parameter structs emitted by `qs-fusion-gen` from
 /// `quickgroup_fusion.mlx_compiled_graphs` single-owner `HostParamsType`s (`#519`, `#1351`).
 pub const MlxElemContigParams = kg_fusion_msl.MlxElemContigParams;
+
+/// Single-owner launch chooser for KGDAG contiguous elementwise kernels (`qs_fus__mlx_u1_*` /
+/// `qs_fus__mlx_b2_*`, `MlxElemContigParams`). Both `quickgroup-ops-host` (`ops.gelu*`) and
+/// `quickmlx` (`kgdag_compiled`) consume this chooser so WPT, wide (`vn`/`vvn`) threshold,
+/// and 1D launch geometry cannot drift apart.
+pub const MLX_ELEM_WPT_THRESHOLD: u32 = 1 << 16;
+
+/// Upper bound on total elements handled by 32-bit KGDAG index math (`base + WPT` never wraps `u32`).
+pub const MLX_ELEM_MAX_CONTIG_ELEMS: u32 = std.math.maxInt(u32) - 4;
+
+pub const MlxElemContigLaunch = struct {
+    wide: bool,
+    wpt: u32,
+    nthreads: u32,
+    tg: u32,
+};
+
+pub fn mlxElemContigWpt(elem_bytes: usize, wide: bool) u32 {
+    if (!wide) return 1;
+    return switch (elem_bytes) {
+        2 => 4, // bf16 / f16
+        4 => 2, // f32
+        else => 1,
+    };
+}
+
+pub fn planMlxElemContigLaunch(total: u32, elem_bytes: usize, max_tg_threads: u32) MlxElemContigLaunch {
+    const wide = total >= MLX_ELEM_WPT_THRESHOLD;
+    const wpt = mlxElemContigWpt(elem_bytes, wide);
+    const nthreads: u32 = @intCast((@as(u64, total) + wpt - 1) / wpt);
+    const tg: u32 = @min(nthreads, max_tg_threads);
+    return .{ .wide = wide, .wpt = wpt, .nthreads = nthreads, .tg = tg };
+}
 pub const MlxSwigluOaiContigParams = kg_fusion_msl.MlxSwigluOaiContigParams;
 pub const MlxGdnGParams = kg_fusion_msl.MlxGdnGParams;
 pub const MlxStrided1Params = kg_fusion_msl.MlxStrided1Params;

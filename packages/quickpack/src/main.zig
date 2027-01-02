@@ -378,6 +378,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     try manifest_edit.putDep(allocator, &m, &dep, explicit_build != null);
     dep_owned = false;
+    // For a key that the user accepted, so that whoever takes this package gets the same one.
+    try trust.nameTrustedKeys(allocator, m.findDep(dep_name).?, publishers.known.entries);
     const proposed = try manifest_edit.proposeAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     if (no_install) {
@@ -1148,6 +1150,7 @@ fn runInstallWithGen(
             fm.expected,
             offline,
             if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
+            is_user_scope,
         );
         if (replay == .warm and !opts.rebuild) {
             replay = try resolution.replayOnThisMachine(allocator, io, fm.section, ctx.cli_env.toolEnv(), ctx.cli_env.homeEnv(), effective_run_builds and !offline);
@@ -1194,7 +1197,7 @@ fn runInstallWithGen(
             // lock, so the manifest and the patches must still be those of the lock (#1940). The
             // other packages stay as they are; the store need not hold them.
             const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
-            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null, is_user_scope);
         }
     }
 
@@ -1463,6 +1466,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     var active_os_owned: ?[]u8 = null;
     defer if (active_os_owned) |ao| allocator.free(ao);
+    var active_arch_owned: ?[]u8 = null;
+    defer if (active_arch_owned) |aa| allocator.free(aa);
 
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
@@ -1485,6 +1490,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             recipe.printDeviceSummaryLine(triple, &tc.probe);
             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
             active_os_owned = try allocator.dupe(u8, triple.os);
+            active_arch_owned = try allocator.dupe(u8, triple.arch);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
                 if (d.matchesEndpoint(triple.backend)) {
@@ -1579,9 +1585,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                             recipe.printDeviceSummaryLine(triple, &tc.probe);
                             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
                             active_os_owned = try allocator.dupe(u8, triple.os);
+                            active_arch_owned = try allocator.dupe(u8, triple.arch);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const section_key = dep_manifest.sectionKeyForBackend(&lf, ep_for_dep, active_os_owned.?);
+                        const section_key = dep_manifest.sectionKeyForBackend(&lf, ep_for_dep, active_os_owned.?, active_arch_owned.?);
                         const ref = dep_manifest.findPackageRef(&lf, section_key, null, dep_name);
                         const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, ref) catch |err| {
                             if (err == error.IoFailed) {
@@ -2078,8 +2085,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
+    const user_dir = try bin_links.detectUserScopeGlobalDir(allocator, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_dir) |g| allocator.free(g);
     var own: VerifyCommand = .{
         .ctx = ctx,
+        .user_scope = user_dir != null,
         .section = active_sec,
         .project = if (m_opt) |*m| m else null,
         .triple = triple,
@@ -2104,6 +2114,7 @@ const VerifyCommand = struct {
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
+    user_scope: bool,
     /// The build inputs of the package that is checked now; null if it is not built.
     inputs: ?@import("approval.zig").Inputs = null,
     /// What the machine gives a build now; read for the first package that was built.
@@ -2116,7 +2127,7 @@ const VerifyCommand = struct {
 
     pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
         const resolution = @import("resolution.zig");
-        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple);
+        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple, self.user_scope);
     }
 
     pub fn package(self: *VerifyCommand, found: fetcher.VerifiedPackage) !void {
@@ -2983,6 +2994,7 @@ fn validatePublishPackage(
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
     const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .kind = m.package_kind orelse .lib, .name = m.name, .deps = m.deps.items };
+    if (origin_slug) |own| try publish_gate.requireNamedKeys(m.name, own, m.deps.items);
 
     // A supplied archive brings the packages of its repository itself.
     var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
@@ -3148,6 +3160,16 @@ fn validatePublishPackage(
         .fd = pkg_dir_h.fd,
         .path = @constCast(validate_dir),
     };
+    const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    // The path is where the package lies in `proj_dir_view`. A supplied archive also holds other packages, which have
+    // their own `package.license`. Its files of this package are those of the commit (`verifySuppliedSourceArchive`).
+    const at_top = pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, ".");
+    const own_path = if (unpacked_archive_path != null and !at_top)
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ proj_dir_view.path, pkg_rel })
+    else
+        try allocator.dupe(u8, proj_dir_view.path);
+    defer allocator.free(own_path);
+    const own_dir_view: store.Dir = .{ .allocator = allocator, .fd = pkg_dir_h.fd, .path = own_path };
     var gate = try publish_gate.publishLicenseGate(allocator, io, .{
         .project_name = m.name,
         .project_version = m.version,
@@ -3158,6 +3180,7 @@ fn validatePublishPackage(
         .policy = policy_opt,
         .manifest_opt = &m,
         .mode = .publish,
+        .own_dir = if (is_official_repo) &own_dir_view else null,
     });
     defer gate.deinit();
     gate.print(.publish);
@@ -3226,13 +3249,7 @@ fn validatePublishPackage(
     };
 
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
-    const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
-    if (is_official_repo) {
-        if (!publish_gate.isOfficialLicense(lic_s)) {
-            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages, or 'Apache-2.0 AND MIT' with code from MLX (found '{s}')\n", .{lic_s});
-            return error.InvalidLicensePolicy;
-        }
-    } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
+    if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
         std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
     }
@@ -3947,6 +3964,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             packages.items[0].tag_prefix,
             asset_pkg_dir,
             inspect_root,
+            gitlinks.items,
             remote_slug,
             stage_dir,
             extra_assets,
@@ -3979,6 +3997,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 .commit = wt.head,
                 .pkg_dir = pkg_tree,
                 .repo_root_tree = inspect_root,
+                .gitlinks = gitlinks.items,
                 .package_kind = p.package_kind,
                 .tag_prefix = p.tag_prefix,
                 .commit_deps = if (p.commit_deps) |*deps| deps.released else &.{},
@@ -4919,7 +4938,11 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             else => return err,
         };
     }
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const users = try @import("replaced.zig").findUsers(arena.allocator(), ctx.io, null);
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.writeJournalCfg(ctx.cli_env.homeEnv()));
+    users.print();
     if (user_scope_gdir) |gdir| {
         if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", command_text.text(.user, &.{.{ .id = .clean }}));
         try activation.checkpoint("pause:clean-before-links");
@@ -5032,7 +5055,7 @@ fn cmdConfigSet(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     config.setKey(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", scope, key_name, val, ctx.cli_env.toolEnv()) catch |err| {
         switch (err) {
             config.Error.UnknownConfigKey => std.debug.print("qpk config: unknown key '{s}' (supported: publish.signing_key, publish.sign)\n", .{key_name}),
-            config.Error.InvalidConfigValue => std.debug.print("qpk config: invalid value '{s}' for '{s}'\n", .{ val, key_name }),
+            config.Error.InvalidConfigValue => std.debug.print("qpk config: invalid value '{s}' for '{s}' (publish.sign is true or false; publish.signing_key is a path in UTF-8 without line breaks or control characters)\n", .{ val, key_name }),
             config.Error.NotInGitRepo => std.debug.print("qpk config: --local requires running inside a git repository\n", .{}),
             config.Error.HomeNotSet => std.debug.print("qpk config: HOME is not set\n", .{}),
             else => std.debug.print("qpk config: failed to write config ({s})\n", .{@errorName(err)}),
@@ -5079,6 +5102,7 @@ fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}' (wildcards, patterns, and whitespace are forbidden)\n", .{publisher}),
             trust.Error.SshKeygenNotFound => std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
             trust.Error.InvalidSshKey => std.debug.print("qpk trust: invalid SSH public key '{s}'\n", .{key_arg}),
+            trust.Error.AllowedSignersFull => std.debug.print("qpk trust: allowed_signers would be larger than {d} KiB, and qpk could not read it again; remove a publisher first\n", .{trust.MAX_ALLOWED_SIGNERS_BYTES / 1024}),
             else => std.debug.print("qpk trust: failed to add publisher '{s}' ({s})\n", .{ publisher, @errorName(err) }),
         }
         return err;
@@ -5106,6 +5130,24 @@ fn cmdTrustList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     for (entries) |e| {
         try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\t{s}\t{s}\n", .{ e.owner, e.key_type, e.fingerprint });
     }
+    const revoked = trust.loadRevokedKeys(ctx.gpa, ctx.cli_env.homeEnv()) catch |err| {
+        std.debug.print("qpk trust: failed to read {s} ({s})\n", .{ trust.REVOKED_KEYS_FILE_NAME, @errorName(err) });
+        return err;
+    };
+    defer ctx.gpa.free(revoked);
+    for (revoked) |*fp| try writeStdoutFmt(ctx.gpa, ctx.io, "(revoked)\t-\t{s}\n", .{fp});
+}
+
+fn cmdTrustRevoke(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
+    const fp = parsed.positional(0).?;
+    const added = trust.revokeKey(ctx.gpa, ctx.cli_env.homeEnv(), fp) catch |err| {
+        switch (err) {
+            trust.Error.InvalidTrustOverride => std.debug.print("qpk trust: '{s}' is not the fingerprint of a key (expected SHA256:<base64>, as {f} shows it)\n", .{ fp, command_text.text(.user, &.{.{ .id = .trust_list }}) }),
+            else => std.debug.print("qpk trust: failed to revoke the key ({s})\n", .{@errorName(err)}),
+        }
+        return err;
+    };
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}\n", .{ if (added) "revoked" else "already revoked", fp });
 }
 
 fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
@@ -5140,6 +5182,7 @@ fn printKeyError(spec: []const u8, err: publisher_keys.Error) void {
         error.InvalidSshKey => std.debug.print("qpk key: '{s}' is not an OpenSSH key\n", .{spec}),
         error.KeyFileReadableByOthers => std.debug.print("qpk key: other users can read the signing key '{s}'; run `chmod 600` on it first\n", .{spec}),
         error.SshKeygenNotFound => std.debug.print("qpk key: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
+        error.InvalidConfigValue => std.debug.print("qpk key: the path '{s}' cannot be saved: it must be UTF-8 without line breaks or control characters\n", .{spec}),
         error.NotInGitRepo => std.debug.print("qpk key: --local requires running inside a git repository\n", .{}),
         error.HomeNotSet => std.debug.print("qpk key: HOME is not set\n", .{}),
         else => std.debug.print("qpk key: cannot use the key '{s}' ({s})\n", .{ spec, @errorName(err) }),
@@ -5505,6 +5548,7 @@ fn runCommand(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         .trust_add => cmdTrustAdd(ctx, parsed),
         .trust_list => cmdTrustList(ctx, parsed),
         .trust_remove => cmdTrustRemove(ctx, parsed),
+        .trust_revoke => cmdTrustRevoke(ctx, parsed),
         .key_generate => cmdKeyGenerate(ctx, parsed),
         .key_select => cmdKeySelect(ctx, parsed),
         .key_list => cmdKeyList(ctx, parsed),

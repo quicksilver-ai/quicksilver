@@ -49,10 +49,10 @@ run_from_source_rehearsal() {
   local install_dir="$5"
   local key="$6"
   local rev_commit="$7"
-  local source_prefix="$8" # quickpack, or qpk as in the releases before 0.7.0 (#2023)
+  local archive_name="$8" # quickpack-<version>-bootstrap, or the name in an older release
 
   scripts/qpk-source-archive.sh --check-workflow
-  scripts/qpk-source-archive.sh "$rel_dir/$source_prefix-$ver-source.tar.gz"
+  scripts/qpk-source-archive.sh "$rel_dir/$archive_name.tar.gz"
   printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$ver" "$rev_commit" "$dev_ver" > "$rel_dir/provenance.json"
   cp scripts/install-qpk.sh "$rel_dir/install-qpk.sh"
   list_and_sign "$rel_dir" "$key"
@@ -97,7 +97,9 @@ if [[ "${1:-}" == "--from-source-only" ]]; then
   install_dir="$work/bin with spaces"
   mkdir -p "$release" "$install_dir"
   make_key "$work/release-key"
-  run_from_source_rehearsal "$work" "$release" "$version" "$device" "$install_dir" "$work/release-key" "$commit" qpk
+  # The release has the source archive of the package too. It holds only its own folder, so it cannot build alone.
+  git archive --format=tar.gz -o "$release/quickpack-$version-source.tar.gz" HEAD:packages/quickpack
+  run_from_source_rehearsal "$work" "$release" "$version" "$device" "$install_dir" "$work/release-key" "$commit" "quickpack-$version-bootstrap"
 else
 version=${1:?version}
 target=${2:?target}
@@ -116,7 +118,7 @@ mkdir -p "$release" "$QPK_INSTALL_DIR"
 name="qpk-$version-$target.tar.gz"
 cp "zig-out/packages/$name" "$release/"
 scripts/qpk-source-archive.sh --check-workflow
-scripts/qpk-source-archive.sh "$release/quickpack-$version-source.tar.gz"
+scripts/qpk-source-archive.sh "$release/quickpack-$version-bootstrap.tar.gz"
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
 commit=$(git rev-parse HEAD)
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$commit" "$device" > "$release/provenance.json"
@@ -204,12 +206,15 @@ expect_failure
 expect_message 'install-qpk.sh: unexpected error: FileNotFoundError: '
 mv "$work/SHA256SUMS.sig" "$release/SHA256SUMS.sig"
 case_name=tampered-source
-source_archive="$release/quickpack-$version-source.tar.gz"
-mv "$source_archive" "$work/original.tar.gz"
-head -c 40 "$work/original.tar.gz" > "$source_archive"
+bootstrap_archive="$release/quickpack-$version-bootstrap.tar.gz"
+mv "$bootstrap_archive" "$work/original.tar.gz"
+head -c 40 "$work/original.tar.gz" > "$bootstrap_archive"
 expect_failure --from-source
-mv "$work/original.tar.gz" "$source_archive"
+rm "$bootstrap_archive"
 case_name=two-source-archives
+# A release before 0.7.8 has no bootstrap archive. Its source archive has one of two names.
+source_archive="$release/quickpack-$version-source.tar.gz"
+mv "$work/original.tar.gz" "$source_archive"
 cp "$source_archive" "$release/qpk-$version-source.tar.gz"
 sign_release
 expect_failure --from-source
@@ -286,7 +291,7 @@ case_name=malformed-provenance-commit
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"main","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
 sign_release
 expect_failure --from-source
-run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/release-key" "$commit" quickpack
+run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/release-key" "$commit" "quickpack-$version-source"
 
 # Restore the valid binary archive (unsafe-archive test above replaced it) before crash tests.
 cp "zig-out/packages/$name" "$release/$name"

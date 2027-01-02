@@ -92,7 +92,7 @@ named=" "
 while IFS= read -r flag && IFS= read -r value; do
   case "$flag" in
     --package) [[ "$value" == "$package" ]] || fail "the prepared files are of $value, not of $package" ;;
-    --source-archive | --asset)
+    --asset)
       name="${value##*/}"
       [[ -s "$dist/$name" ]] || fail "the prepared files do not have $name"
       named+="$name "

@@ -756,14 +756,28 @@ fn parseCmakeProject(a: Allocator, text: []const u8) Allocator.Error!CmakeMeta {
 pub const ZigZonMeta = struct {
     name: ?[]u8 = null,
     version: ?[]u8 = null,
+    /// The files and folders that Zig keeps when it fetches the package. "" is the whole folder.
+    paths: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn deinit(self: *ZigZonMeta, a: Allocator) void {
         if (self.name) |s| a.free(s);
         if (self.version) |s| a.free(s);
+        for (self.paths.items) |s| a.free(s);
+        self.paths.deinit(a);
+    }
+
+    /// True if a fetch by Zig keeps the file `rel`.
+    pub fn keeps(self: *const ZigZonMeta, rel: []const u8) bool {
+        for (self.paths.items) |raw| {
+            const p = std.mem.trimEnd(u8, raw, "/");
+            if (p.len == 0 or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, rel)) return true;
+            if (rel.len > p.len and rel[p.len] == '/' and std.mem.startsWith(u8, rel, p)) return true;
+        }
+        return false;
     }
 };
 
-/// Parses top-level `.name` (enum literal or string literal) and `.version` from `build.zig.zon`
+/// Parses top-level `.name` (enum literal or string literal), `.version` and `.paths` from `build.zig.zon`
 /// using Zig's standard `std.zig.Ast` / `std.zig.ZonGen` ZON parser (no hand line scanning).
 pub fn parseZigZon(a: Allocator, text: []const u8) (Allocator.Error || error{InvalidAdapter})!ZigZonMeta {
     if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidAdapter;
@@ -803,6 +817,19 @@ pub fn parseZigZon(a: Allocator, text: []const u8) (Allocator.Error || error{Inv
                         },
                         else => {},
                     }
+                } else if (std.mem.eql(u8, fname, "paths") and meta.paths.items.len == 0) {
+                    const list = switch (val_node) {
+                        .array_literal => |range| range,
+                        else => continue,
+                    };
+                    for (0..list.len) |i| switch (list.at(@intCast(i)).get(&zoir)) {
+                        .string_literal => |s| {
+                            const path = try a.dupe(u8, s);
+                            errdefer a.free(path);
+                            try meta.paths.append(a, path);
+                        },
+                        else => {},
+                    };
                 }
             }
             return meta;
@@ -1325,6 +1352,8 @@ pub fn asksForChange(dep: *const manifest.DepSpec, f: manifest.DepField) bool {
         .archive_limits => false,
         .version, .rev, .ref_from_default, .optional, .source_only, .path_anchored, .local_files => false,
         .files_from, .unusable_file, .size, .size_bytes, .citation, .bibtex, .endpoints => false,
+        // Who signs a release. The files of the closure come from the release of the package itself.
+        .publisher_keys => false,
     };
 }
 
@@ -1447,7 +1476,7 @@ fn dropBuildNeighbours(
             continue;
         }
         const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, first), &try manifest.baseIdentityDigest(a, dep)) and
-            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev);
+            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev) and sameKeys(first, dep);
         if (!same) {
             std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
             return error.InvalidAdapter;
@@ -1466,6 +1495,17 @@ fn dropBuildNeighbours(
         var twice = m.deps.orderedRemove(k);
         twice.deinit(a);
     }
+}
+
+/// Whether both name the same keys, or neither names one.
+fn sameKeys(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
+    if (x.publisher_keys.items.len != y.publisher_keys.items.len) return false;
+    for (x.publisher_keys.items) |key| {
+        for (y.publisher_keys.items) |other| {
+            if (std.mem.eql(u8, key, other)) break;
+        } else return false;
+    }
+    return true;
 }
 
 /// Makes `dep` cover the endpoints of `other` too.
@@ -1597,10 +1637,10 @@ pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
-    try fsopen.replaceFile(allocator, d.fd, ADAPTED_MANIFEST_FILE, data, .{
+    try fsopen.replaceVerifiedFile(allocator, d.fd, ADAPTED_MANIFEST_FILE, data, .{
         .source = .project,
-        .max_bytes = 0,
-    });
+        .max_bytes = manifest.manifest_max_bytes,
+    }, manifest.GeneratedCheck{ .package = adapted.manifest.?.name });
 }
 
 /// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Returns false and changes
@@ -1647,6 +1687,32 @@ test "ADAPTER_REVISION: a change of what an adapter writes needs a new revision"
     all.final(&digest);
     try std.testing.expectEqual(@as(u32, 1), ADAPTER_REVISION);
     try std.testing.expectEqualStrings("a68d33d5d73df8622cb4e33f9474dec59d3bcfa4583851cb4097c25d04e6f84a", &std.fmt.bytesToHex(digest, .lower));
+}
+
+test "an adapter whose manifest qpk could not read back is refused before the file is written (#2362)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Makefile", .data = "all:\n" });
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(dir);
+    const near = "kind: make\nbuild: make\nlibrary: l.so\nextra_deps:\n  a-b: {kind: lib, source: github, repo: acme/x, version: \"^1.0.0\"}\n";
+    for ([_]struct { []const u8, bool }{
+        .{ "kind: make\nbuild: \"\"\nlibrary: l.so\n", false },
+        // Two names with the same `QPK_*` variables.
+        .{ near ++ "  a_b: {kind: lib, source: github, repo: acme/y, version: \"^1.0.0\"}\n", false },
+        .{ near, true },
+    }) |case| {
+        var overlay = try AdapterOverlay.parseFromYaml(a, case[0]);
+        defer overlay.deinit(a);
+        var adapted = try detectAndSynthesize(a, io, dir, "pkg", .lib, &overlay);
+        defer adapted.deinit(a);
+        const written = writeAdaptedManifest(a, io, dir, &adapted);
+        if (case[1]) try written else try std.testing.expectError(error.ManifestNotReadBack, written);
+        const found = try fsopen.statAnyOptional(a, tmp.dir.handle, ADAPTED_MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 });
+        try std.testing.expectEqual(case[1], found != null);
+    }
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {

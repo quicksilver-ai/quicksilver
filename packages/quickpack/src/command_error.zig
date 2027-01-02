@@ -209,6 +209,12 @@ const rows = [_]Row{
         .tip = "take it back from version control, or move it away and lock again",
     },
     .{
+        // The lock on the disk is good, and to lock again gives the same one.
+        .names = &.{"LockNotReadBack"},
+        .what = "qpk made a quickpack.lock that it cannot read itself, so it did not write it",
+        .tip = "report it as an error in qpk; if a package is named above, another version of it may work until then",
+    },
+    .{
         .names = &.{"UnsupportedDigestAlgorithm"},
         .what = "a digest has a form that this qpk does not know",
         .tip = "a newer qpk may have written it; update qpk",
@@ -483,6 +489,27 @@ const rows = [_]Row{
         .tip = "correct it, or remove it and add the publishers again",
     },
     .{
+        .names = &.{"AllowedSignersFull"},
+        .what = "the file with the publishers that you trust has no room for another key",
+        .next = &.{.{ .id = .trust_list }},
+        .tip = "then remove a publisher that you do not need",
+    },
+    .{
+        .names = &.{"InvalidRevokedKeys"},
+        .what = "the file with the keys that you revoked is not valid",
+        .tip = "correct the line that is named above",
+    },
+    .{
+        .names = &.{"RevokedKeysFull"},
+        .what = "the file with the keys that you revoked has no room for another key",
+        .tip = "remove notes that you do not need from `revoked_keys`, beside `allowed_signers`",
+    },
+    .{
+        .names = &.{ "RevokedKey", "KeyNotAllowed" },
+        .what = "a release is signed with a key that is not allowed here",
+        .next = &.{.{ .id = .trust_list }},
+    },
+    .{
         .names = &.{ "InvalidPublisherName", "InvalidTrustOverride", "OfficialPublisherReserved", "TrustedKeyNotFound" },
         .what = "this publisher or key cannot be used here",
         .next = &.{.{ .id = .trust_list }},
@@ -656,6 +683,11 @@ const rows = [_]Row{
         .tip = "correct its version, the range or `publish:`, or publish that one first",
     },
     .{
+        .names = &.{"PublisherKeyMissing"},
+        .what = "the package needs one of another publisher, and does not say which key signs it",
+        .tip = "add `publisher_key:` to the entry of that dependency",
+    },
+    .{
         .names = &.{"ConfirmationRequired"},
         .what = "the command needs your answer, and there is no terminal",
         .tip = "add `--yes`",
@@ -701,6 +733,11 @@ const rows = [_]Row{
         .names = &.{ "ArchiveDigestMismatch", "InvalidReleaseMetadata", "ReleasePageLimitExceeded" },
         .what = "a release is incomplete, or its files are not the expected ones",
         .tip = "use another version, or tell its author",
+    },
+    .{
+        .names = &.{"InvalidVisibleDevice"},
+        .what = "a GPU visibility variable selects a device that cannot be resolved on this machine",
+        .tip = "unset the variable or use an index the message lists",
     },
 };
 
@@ -796,6 +833,14 @@ test "command_error: the message names the command, the reason and the error" {
         "qpk: the command cannot be used in this way\n  If no line above says what to do: run `qpk help`\nerror: InvalidArgs\n",
         "{f}",
         .{Message{ .command = null, .name = "InvalidArgs", .row = findRow("InvalidArgs").? }},
+    );
+    // The advice does not touch the good lock on the disk, and does not ask to lock again (#2362).
+    try std.testing.expectFmt(
+        "qpk lock: qpk made a quickpack.lock that it cannot read itself, so it did not write it\n" ++
+            "  If no line above says what to do: report it as an error in qpk; if a package is named above, another version of it may work until then\n" ++
+            "error: LockNotReadBack\n",
+        "{f}",
+        .{Message{ .command = .lock, .name = "LockNotReadBack", .row = findRow("LockNotReadBack").? }},
     );
     try std.testing.expectEqual(@as(u8, 2), findRow("UnknownTargetTriple").?.exit_code);
 }
