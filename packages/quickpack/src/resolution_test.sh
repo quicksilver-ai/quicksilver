@@ -914,7 +914,7 @@ grep -Fq "lrmatrix -> fixture" log
 "$qpk" path fixture >log 2>&1
 grep -Fq ".quickpack/libs/fixture" log
 # Notices are published, so `qpk notices` refuses a lock that nothing confirms (#2077).
-check_lock_err "notices:v1_v2entries" IncompleteResolution "qpk notices: " "qpk cannot confirm the entries of quickpack.lock" "$qpk" notices
+check_lock_err "notices:v1_v2entries" UnconfirmedLockEntries "qpk notices: " "qpk cannot confirm the entries of quickpack.lock" "$qpk" notices
 # Migration pin: `qpk update` and `qpk lock` still read and migrate a v1 lock.
 cp v1_v2entries.lock quickpack.lock
 "$qpk" update --endpoint cpu --device apple-m4 >log 2>&1

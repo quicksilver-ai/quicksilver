@@ -2258,7 +2258,7 @@ fn refuseUnprovenSection(
     std.debug.print("{s}: qpk cannot confirm the entries of {s}, so it writes nothing from them; run {f} first, which compares them\n", .{
         cmd, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}),
     });
-    return error.IncompleteResolution;
+    return error.UnconfirmedLockEntries;
 }
 
 fn printDigestMismatch(cmd: []const u8, e: *const manifest.LockEntry, mm: fetcher.DigestMismatch) void {

@@ -1213,7 +1213,7 @@ sys.exit(rc)
         for command in (("notices",), ("citations",)):
             with self.subTest(command=command):
                 r = self.call(*command, reject=True)
-                self.assertTrue(r.stderr.endswith("\nerror: IncompleteResolution\n"), r.stderr[-600:])
+                self.assertTrue(r.stderr.endswith("\nerror: UnconfirmedLockEntries\n"), r.stderr[-600:])
                 self.assertNotIn(secret, r.stdout+r.stderr)
                 installed.write_text(bad)
                 r = self.call(*command)
@@ -1303,7 +1303,7 @@ sys.exit(rc)
             with self.subTest(args=args):
                 r = self.call(*args, reject=True)
                 self.assertIn("qpk cannot confirm the entries of quickpack.lock", r.stderr)
-                self.assertTrue(r.stderr.endswith("\nerror: IncompleteResolution\n"), r.stderr[-600:])
+                self.assertTrue(r.stderr.endswith("\nerror: UnconfirmedLockEntries\n"), r.stderr[-600:])
                 self.assertEqual(r.stdout, "")
                 self.assertFalse(any(path.exists() for path in written))
         self.assertNotIn("cannot confirm", self.call("licenses").stderr)
