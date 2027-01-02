@@ -258,7 +258,8 @@ fn validateGraphLanes(lanes: []const GraphLaneSpan, n_cmds: usize) Error!void {
 }
 
 /// Attaches multi-stream fork/join spans to the next `ReplayGraph` capture on `stream`.
-/// Consumed and cleared automatically by the next `encReplayBatch` call on `stream`.
+/// Consumed and cleared automatically by the next `encReplayBatch` call on `stream`. Later replays of the
+/// same commands without spans launch the graph that has them, so a caller attaches them only once.
 /// Passing an empty slice clears any previously staged spans.
 pub fn setNextReplayGraphLanes(stream: device.Stream, lanes: []const GraphLaneSpan) Error!void {
     try requireCuda(stream.vt, "setNextReplayGraphLanes");
@@ -1946,6 +1947,8 @@ const FakeDriver = struct {
     var graph_uploads: u32 = 0;
     var last_instantiate_flags: u64 = 0;
     var graph_launches: u32 = 0;
+    var graph_launch_status: c_int = 0;
+    var record_status: c_int = 0;
     var event_records: u32 = 0;
     var stream_waits: u32 = 0;
     var graph_execs_live: std.atomic.Value(i32) = .init(0);
@@ -2074,7 +2077,10 @@ const FakeDriver = struct {
         graph_uploads += 1;
         return 0;
     }
-    fn graphLaunch(_: H, st: H) callconv(.c) c_int { graph_launches += 1; return putsWorkOn(st); }
+    fn graphLaunch(_: H, st: H) callconv(.c) c_int {
+        graph_launches += 1;
+        return if (graph_launch_status != 0) graph_launch_status else putsWorkOn(st);
+    }
     fn graphDestroy(_: H) callconv(.c) c_int { graph_destroys += 1; _ = graphs_live.fetchSub(1, .acq_rel); return 0; }
     fn graphExecDestroy(_: H) callconv(.c) c_int { _ = graph_execs_live.fetchSub(1, .acq_rel); return 0; }
     fn memsetD8AsyncFake(addr: u64, val: u8, bytes: usize, st: H) callconv(.c) c_int {
@@ -2113,6 +2119,8 @@ const FakeDriver = struct {
         graph_uploads = 0;
         last_instantiate_flags = 0;
         graph_launches = 0;
+        graph_launch_status = 0;
+        record_status = 0;
         event_records = 0;
         stream_waits = 0;
         graph_execs_live.store(0, .release);
@@ -2219,7 +2227,7 @@ const FakeDriver = struct {
     fn record(ev: H, st: H) callconv(.c) c_int {
         event_records += 1;
         logOp(.{ .kind = .event_record, .stream = st, .handle = ev });
-        return putsWorkOn(st);
+        return if (record_status != 0) record_status else putsWorkOn(st);
     }
     fn streamWaitEvent(st: H, ev: H, _: u32) callconv(.c) c_int {
         stream_waits += 1;
@@ -3881,14 +3889,21 @@ test "cuda: a pinned graph launches into the owner's event without a command, an
     const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
     var pinned = try pinOneLaunch(s, k.raw);
     var done = try GpuEvent.init(fakeDevice(&vtable, d));
+    // New lanes for the same commands: the cache captures again and drops the pinned graph.
+    try setNextReplayGraphLanes(fakeStream(&vtable, s), &.{.{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 1, .lane = 1 }});
+    var again = try pinOneLaunch(s, k.raw);
+    try std.testing.expect(again.graph != pinned.graph);
+    again.deinit();
+    try std.testing.expectEqual(@as(i32, 2), FakeDriver.graph_execs_live.load(.acquire));
     kernelRelease(k.raw);
     streamRelease(s);
 
     FakeDriver.clearOps();
+    const events = FakeDriver.events.load(.acquire);
     for (0..3) |_| try pinned.launch(&done);
-    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.graph_captures);
     try std.testing.expectEqual(@as(u32, 3), FakeDriver.graph_launches);
-    try std.testing.expectEqual(@as(i32, 1), FakeDriver.events.load(.acquire)); // No marker of its own.
+    try std.testing.expectEqual(events, FakeDriver.events.load(.acquire)); // No marker of its own.
     try std.testing.expectEqual(@as(usize, 3), FakeDriver.op_log_len);
     for (FakeDriver.op_log[0..3]) |op| {
         try std.testing.expectEqual(FakeDriver.OpKind.event_record, op.kind);
@@ -3928,6 +3943,36 @@ test "cuda: a pinned graph stays allocated if the GPU is not proven done" {
     try FakeDriver.expectAllFreed();
 }
 
+test "cuda: a pinned launch that fails returns the error, and deinit still waits for the GPU before it frees" {
+    // The launch itself fails, or only the record of the owner's event after it.
+    for ([_]bool{ false, true }) |launched| {
+        const d = try FakeDriver.device();
+        const s = try streamCreate(d);
+        const cubin = fakeCubin(8);
+        const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+        var pinned = try pinOneLaunch(s, k.raw);
+        var done = try GpuEvent.init(fakeDevice(&vtable, d));
+        kernelRelease(k.raw);
+        streamRelease(s);
+
+        FakeDriver.clearOps();
+        if (launched) FakeDriver.record_status = 700 else FakeDriver.graph_launch_status = 700;
+        try std.testing.expectError(error.CommandBufferCommitFailed, pinned.launch(&done));
+        try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_launches);
+        // After a failed launch nobody touches `done`.
+        try std.testing.expectEqual(@as(usize, @intFromBool(launched)), FakeDriver.op_log_len);
+
+        // The fake synchronize fails if the launch still held the lock of the stream.
+        const syncs = FakeDriver.stream_syncs;
+        pinned.deinit();
+        try std.testing.expectEqual(syncs + 1, FakeDriver.stream_syncs);
+        try std.testing.expectEqual(@as(i32, 0), FakeDriver.graph_execs_live.load(.acquire));
+        done.deinit();
+        deviceRelease(d);
+        try FakeDriver.expectAllFreed();
+    }
+}
+
 test "cuda: only an encoder with one graph can be pinned, and only an event of the same device ends a launch" {
     const d = try FakeDriver.device();
     const s = try streamCreate(d);
@@ -3938,6 +3983,8 @@ test "cuda: only an encoder with one graph can be pinned, and only an event of t
     try std.testing.expectError(error.InvalidShape, PinnedGraph.init(&enc));
     try FakeDriver.stageLaunch(as(Command, c));
     try std.testing.expectError(error.InvalidShape, PinnedGraph.init(&enc));
+    as(Command, c).failure = error.BufferSlotOverflow;
+    try std.testing.expectError(error.BufferSlotOverflow, PinnedGraph.init(&enc));
     cmdRelease(c);
     var metal_vt = vtable;
     metal_vt.kind = .metal;
