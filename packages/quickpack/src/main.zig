@@ -2243,6 +2243,24 @@ fn selectTargetLockSection(
     return .{ .entries = sec.entries.items, .section_key = sec.key, .target_os = sec.os };
 }
 
+/// Notices and citations are published, so the commands that write them refuse a lock section that nothing confirms.
+fn refuseUnprovenSection(
+    ctx: *Ctx,
+    gen: *const activation.Generation,
+    lf: *const manifest.Lockfile,
+    section_key: ?[]const u8,
+    cmd: []const u8,
+) !void {
+    var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena.deinit();
+    const sec = if (section_key) |key| lf.findSection(key) else null;
+    if (try fetcher.keptEntriesProven(arena.allocator(), ctx.io, gen, lf, sec, ctx.cli_env.toolEnv())) return;
+    std.debug.print("{s}: qpk cannot confirm the entries of {s}, so it writes nothing from them; run {f} first, which compares them\n", .{
+        cmd, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}),
+    });
+    return error.IncompleteResolution;
+}
+
 fn printDigestMismatch(cmd: []const u8, e: *const manifest.LockEntry, mm: fetcher.DigestMismatch) void {
     if (mm.section) |sk| {
         std.debug.print("{s}: FAIL {s}: installed package does not match locked digest for section {s} (expected {s}, got {s}{s})\n", .{
@@ -2376,6 +2394,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         "qpk licenses",
         true,
     );
+    if (write_notices) try refuseUnprovenSection(ctx, &gen, &lf, sel.section_key, "qpk licenses");
     const entries = sel.entries;
     var opened_st = try store.Store.openOptional(allocator, ".", .live);
     defer opened_st.deinit(allocator);
@@ -2476,6 +2495,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         "qpk notices",
         true,
     );
+    try refuseUnprovenSection(ctx, &gen, &lf, sel.section_key, "qpk notices");
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
@@ -2560,6 +2580,7 @@ fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         "qpk citations",
         true,
     );
+    try refuseUnprovenSection(ctx, &gen, &lf, sel.section_key, "qpk citations");
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
