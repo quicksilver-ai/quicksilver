@@ -50,6 +50,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "json.parseFromTokenSourceLeaky", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "json.Value.jsonParse", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "json.Value.jsonParseFromValue", .kind = .owned, .owner_row_id = "JSON-1" },
+    .{ .path = "json.Scanner.initCompleteInput", .kind = .owned, .owner_row_id = "JSON-1" },
     .{ .path = "log", .kind = .subtree },
     .{ .path = "macho", .kind = .subtree },
     .{ .path = "math", .kind = .subtree },
@@ -2484,6 +2485,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "qsrv bench starts each run's server child from this same qsrv executable",
                 .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/media.zig", .decl = "decodePngWithOptionsAlloc" },
+                .name = "std.compress.flate.Decompress.init",
+                .count = 1,
+                .reason = "in-memory inflate of a PNG IDAT, no file access",
+                .remover = "none: PNG IDAT inflate",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },

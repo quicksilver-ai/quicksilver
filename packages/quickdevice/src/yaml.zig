@@ -651,7 +651,7 @@ pub fn validateCompleteProfile(p: *const DeviceProfile, diag: ?*ProfileDiagnosti
     }
     for (p.overrides) |kv| {
         if (!prof.isSafeCIdent(kv.key)) {
-            setDiag(diag, kv.key, "invalid override key (must be a C identifier [A-Za-z_][A-Za-z0-9_]*)");
+            setDiag(diag, kv.key, prof.INVALID_OVERRIDE_KEY);
             return YamlError.InvalidValue;
         }
         if (!prof.isSafeEnvVal(kv.value)) {

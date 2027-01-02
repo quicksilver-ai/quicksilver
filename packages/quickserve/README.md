@@ -32,7 +32,7 @@ A `qpk` built from `main` can also download the source of one commit into your p
 
 ```sh
 qpk add github:quicksilver-ai/quicksilver//packages/quickserve@<commit>
-cd .quickpack/libs/quickserve/packages/quickserve
+cd .quickpack/libs/quickserve
 zig build -Doptimize=ReleaseFast
 ```
 
@@ -189,7 +189,7 @@ If several of them fit, `qsrv` asks you on a terminal. In a script it stops and 
 
 `context` is a request to the engine. An engine that reports its own context length keeps that one. `qsrv` prints the length in use when it starts.
 
-**Engine options.** Set them in a recipe under `serve.engine_options`, or with `--engine-options '{"name":value}'`. `qsrv recipe help` lists them if the engine declares them. `qsrv` then checks names and values before it loads the tokenizer or the model. An engine that declares no list checks them itself when it opens the model.
+**Engine options.** Set them in a recipe under `serve.engine_options`, or with `--engine-options '{"name":value}'`. `qsrv recipe help` lists them if the engine declares them. `qsrv` then checks names and values before it loads the tokenizer or the model. An engine that declares no list checks them itself when it opens the model. The start line `settings:` lists the engine options, the context and the number of requests that do not have their default, each with the recipe or option that set it. If the engine refuses one of them, the message names that place too.
 
 ## Errors and limits
 
@@ -215,7 +215,7 @@ When the server does not start:
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
-| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | `qsrv` does not yet pick among several GPUs of the same maker. Turn off or remove the other cards of that maker, or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). Visibility variables such as `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` do not help here because device probing reads `/sys` and `/proc` directly. |
+| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | Pick one GPU with the vendor's visibility variable: `ROCR_VISIBLE_DEVICES=0` (or `HIP_VISIBLE_DEVICES=0`) on AMD, or `CUDA_VISIBLE_DEVICES=0` on NVIDIA (also set `CUDA_DEVICE_ORDER=PCI_BUS_ID` if the NVIDIA cards differ). Or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). |
 
 When a request fails, the body contains an `error` object with a message:
 
@@ -227,9 +227,9 @@ When a request fails, the body contains an `error` object with a message:
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
-| 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
+| 413 | The body is larger than `--max-body-bytes` (default 4 MiB), or the request exceeds the per-request memory limit (`--request-memory-mb`, default 512 MiB). |
 | 417 | The `Expect` header has a value other than `100-continue`. |
-| 429 | The queue of the engine is full. Each engine sets its own queue limit. The response includes `Retry-After: 1`; send the request again later. There is no server-side time limit for waiting in the queue. |
+| 429 | The queue of the engine is full, or waiting requests have reached the total request memory limit (`--request-memory-total-mb`, default 1024 MiB; half of that is reserved for requests still sending their body). Each engine sets its own queue limit. The response includes `Retry-After: 1`; send the request again later. There is no server-side time limit for waiting in the queue. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |

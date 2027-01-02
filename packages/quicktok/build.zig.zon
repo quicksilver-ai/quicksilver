@@ -1,6 +1,6 @@
 .{
     .name = .quicktok,
-    .version = "0.1.2",
+    .version = "0.1.3",
     .fingerprint = 0xcd3b9dd2ff9e93ce,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -10,6 +10,7 @@
         "quickpack.lock",
         "quickpack.yaml",
         "CITATIONS.md",
+        "NOTICE",
         "THIRD_PARTY_NOTICES.md",
     },
     .dependencies = .{

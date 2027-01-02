@@ -382,6 +382,10 @@ pub fn canonicalBackendName(raw: []const u8) ?[]const u8 {
 /// Canonical env var names re-exported from `qsenv` (single owner inside `quickdevice`).
 pub const endpoint_env_name: []const u8 = qsenv.name(.endpoint);
 pub const quickdevice_file_env_name: []const u8 = qsenv.name(.quickdevice_file);
+pub const rocr_env_name: []const u8 = qsenv.name(.rocr_visible_devices);
+pub const hip_env_name: []const u8 = qsenv.name(.hip_visible_devices);
+pub const cuda_env_name: []const u8 = qsenv.name(.cuda_visible_devices);
+pub const cuda_device_order_env_name: []const u8 = qsenv.name(.cuda_device_order);
 
 /// Comma-separated list of all recognized backend shorthands derived from `backend_catalog`.
 pub const valid_backends_list: []const u8 = blk: {

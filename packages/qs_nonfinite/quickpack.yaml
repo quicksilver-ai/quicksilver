@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 package:
   name: qs_nonfinite
-  version: 0.1.1
+  version: 0.1.2
   kind: lib
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   header: qs_nonfinite.h
   description: "Kernel header that keeps NaN and infinity, and the source scanner that finds calls which lose them"
 
