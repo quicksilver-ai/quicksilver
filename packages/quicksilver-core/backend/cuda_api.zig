@@ -16,7 +16,9 @@ pub const Driver = struct {
     cuDevicePrimaryCtxRelease_v2: *const fn (c_int) callconv(.c) c_int,
     cuCtxPushCurrent_v2: *const fn (H) callconv(.c) c_int,
     cuCtxPopCurrent_v2: *const fn (*H) callconv(.c) c_int,
+    cuCtxGetStreamPriorityRange: *const fn (*c_int, *c_int) callconv(.c) c_int,
     cuStreamCreate: *const fn (*H, u32) callconv(.c) c_int,
+    cuStreamCreateWithPriority: *const fn (*H, u32, c_int) callconv(.c) c_int,
     cuStreamDestroy_v2: *const fn (H) callconv(.c) c_int,
     cuStreamSynchronize: *const fn (H) callconv(.c) c_int,
     cuMemGetInfo_v2: *const fn (*usize, *usize) callconv(.c) c_int,
@@ -56,6 +58,7 @@ pub const Driver = struct {
 };
 
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub const CU_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY: u64 = 8;
 
 pub const TensorMap = extern struct {
     opaque_words: [16]u64 align(64) = @splat(0),

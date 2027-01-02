@@ -1270,6 +1270,18 @@ pub const Encoder = struct {
         return res;
     }
 
+    fn pinHoldsLocked(st: *CmdState, _: void) Error!hold_mod.PinnedHolds {
+        // A commit moves the holds out of the command buffer.
+        if (st.phase == .committed) return Error.UnsupportedOperation;
+        return hold_mod.PinnedHolds.init(st.hold_ctx, &st.holds);
+    }
+
+    /// Takes a second set of the holds that a commit of this command buffer would keep until the GPU is done.
+    pub fn pinHolds(self: *const Encoder) Error!hold_mod.PinnedHolds {
+        const res = g_cmd_states.withLocked(self.handle, {}, pinHoldsLocked) orelse return Error.UnsupportedOperation;
+        return res;
+    }
+
     /// Debug-only: true iff `addGraphHold` was attached to the command buffer owning this encoder.
     pub fn hasGraphHoldForDebug(self: *const Encoder) bool {
         if (comptime !DEBUG_VERIFY_HOLDS) return true;
