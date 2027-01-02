@@ -6353,7 +6353,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     var where: LockDiagnostic = .{ .scope = null };
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.decodeForReaderPolicy(a, bad_algo_lock, false, &where));
     try std.testing.expectEqualStrings("sha256", where.at.keyName().?);
-    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk",where.at.detail);
+    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk", where.at.detail);
 }
 
 test "hashField frames u64 little-endian length then bytes" {

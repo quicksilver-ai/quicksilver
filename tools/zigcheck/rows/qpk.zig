@@ -51,7 +51,7 @@ const READBACK_LOCKS = [_]root.Allow{
     unchecked("fetcher.zig", "publishStage", "writeFileDurable", 2, "the lock, which its callers have read or `Lockfile.fileTextAlloc` has read back; the old lock, byte for byte"),
     unchecked("fetcher.zig", "rollback", "writeFileDurable", 1, "the present lock, byte for byte"),
     unchecked("project_lock.zig", "acquireWrite", "writePidLine", 1, "a process number, which only a message shows"),
-    unchecked("history.zig", "displaced","writeFileDurable", 1, "a digest in hex"),
+    unchecked("history.zig", "displaced", "writeFileDurable", 1, "a digest in hex"),
     unchecked("history.zig", "passOn", "writeFileDurable", 1, "only whether the file is there counts"),
     unchecked("history.zig", "writePointer", "writeFileDurable", 1, "the name of a folder that qpk made, or that `validId` has accepted"),
     unchecked("history.zig", "drop", "writeFileDurable", 1, "the name of a folder that `validId` has accepted"),

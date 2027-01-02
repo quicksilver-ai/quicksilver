@@ -212,7 +212,7 @@ const rows = [_]Row{
         // The lock on the disk is good, and to lock again gives the same one.
         .names = &.{"LockNotReadBack"},
         .what = "qpk made a quickpack.lock that it cannot read itself, so it did not write it",
-        .tip = "use another version of the package that is named above, and report this as an error in qpk",
+        .tip = "report it as an error in qpk; if a package is named above, another version of it may work until then",
     },
     .{
         .names = &.{"UnsupportedDigestAlgorithm"},
@@ -807,7 +807,7 @@ test "command_error: the message names the command, the reason and the error" {
     // The advice does not touch the good lock on the disk, and does not ask to lock again (#2362).
     try std.testing.expectFmt(
         "qpk lock: qpk made a quickpack.lock that it cannot read itself, so it did not write it\n" ++
-            "  If no line above says what to do: use another version of the package that is named above, and report this as an error in qpk\n" ++
+            "  If no line above says what to do: report it as an error in qpk; if a package is named above, another version of it may work until then\n" ++
             "error: LockNotReadBack\n",
         "{f}",
         .{Message{ .command = .lock, .name = "LockNotReadBack", .row = findRow("LockNotReadBack").? }},
