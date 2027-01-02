@@ -179,9 +179,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.qpk_ref }}
-      - if: inputs.build_qpk
-        run: |
-          bash scripts/ci/install-zig.sh ${{ matrix.target }}
+      - run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - if: inputs.build_qpk
         run: zig build qpk quickdevice -Dprecompile-metal=false -Doptimize=ReleaseFast
       - name: Run each command, also after a red one
