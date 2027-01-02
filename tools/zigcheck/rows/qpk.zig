@@ -1104,6 +1104,34 @@ pub const rows = [_]Row{
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "setProcessScope" }} } },
     },
+    // #2090: a printed command takes the carried options of the running one from `command_text`, and a site
+    // changes them only through its overrides (`with`, `withDevice`, `forScope`, `ofBackend`). So the names of
+    // the carried options that decide a target or an archive stay in the parser, the printer and the readers
+    // of the command line, and the prose that stood for them is gone. It checks each string literal, not only
+    // those in the arguments of `text`/`here`: the owners below read the command line, and their own
+    // printed commands are not checked. The help text of `project_init.zig` names `[--endpoint <...>]` inside a
+    // longer string, which `exact` does not match. Four named exceptions print `qpk install` or `qpk lock` for
+    // another section without its target, because a section has no option for its system and processor: the
+    // rows PreviousDamaged/PreviousTooOld and InvalidHistory of `command_error.zig`, and the rollback lines of
+    // `fetcher.zig` (`unsealAfterRollback` and the line about other sections); each names the section itself.
+    .{
+        .id = "QPK-CMD-5",
+        .added_by = "command-text-2090",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/cli_args.zig" },
+            .{ .path = "packages/quickpack/src/command_text.zig" },
+            .{ .path = "packages/quickpack/src/process_scope.zig", .decl = "invocationOf" },
+            .{ .path = "packages/quickpack/src/declaration.zig", .decl = "classify" },
+            .{ .path = "packages/quickpack/src/main.zig" },
+            .{ .path = "packages/quickserve/src/recipes.zig", .decl = "buildQpkInstallWeightArgv" },
+        },
+        .include_tests = false,
+        .rule = .{ .strings_match_only_in_owners = .{
+            .exact = &.{ "--endpoint", "--device", "--from-source", "--trust-publisher", "--local" },
+            .contains = &.{ "with the same target", "same qpk add", "same `qpk add", "for that target", "with the same key" },
+        } },
+    },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
         .id = "QPK-CMD-1",
@@ -1720,6 +1748,33 @@ test "QPK-CMD-2/4: a message gets its qpk command from command_text, and only ma
         var r = try zc.checkSource(a, case[1], case[2], &single, th.NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(case[3], r.findings.items.len);
+    }
+}
+
+test "QPK-CMD-5: a carried option or the prose for it is refused outside the owners" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const fetcher = "packages/quickpack/src/fetcher.zig";
+    const recipes = "packages/quickserve/src/recipes.zig";
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ fetcher, "fn f() void { _ = process_scope.here(&.{.{ .id = .lock, .args = &.{\"--from-source\"} }}); }\n", 1 },
+        .{ fetcher, "fn f(x: []const u8) void { _ = process_scope.here(&.{.{ .id = .lock, .args = &.{ \"--endpoint\", x } }}); }\n", 1 },
+        .{ recipes, "const flag = \"--device\";\nfn f() void { _ = qpl.commandText(.user, &.{.{ .id = .install, .args = &.{flag} }}); }\n", 1 },
+        .{ fetcher, "fn f(p: anytype) void { p(\"run `qpk approve` with the same target\\n\", .{}); }\n", 1 },
+        .{ fetcher, "fn f(p: anytype) void { p(\"run the same `qpk add` again\\n\", .{}); }\n", 1 },
+        .{ fetcher, "fn f() void { _ = process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}); }\n", 0 },
+        .{ fetcher, "test \"t\" { try eql(\"--endpoint\", x); }\n", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        var row = th.findLiveRow("QPK-CMD-5") orelse return error.MissingRow;
+        row.owners = &.{};
+        const single = [_]zc.Row{row};
+        try th.expectCleanParse(a, case[1]);
+        var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[2], r.findings.items.len);
     }
 }
 
