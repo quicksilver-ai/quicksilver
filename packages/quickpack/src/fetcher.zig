@@ -12650,8 +12650,13 @@ pub fn installTransactional(
 
     // Promote `no_build` -> `build` BEFORE receipt pruning whenever a full default-build
     // `qpk install` executed at least one build (#1271), and stamp root edges with `"build"`.
+    // A package with a build that is ready-built here counts too. Otherwise a machine that has no
+    // archive for it, or an older qpk, would leave its library out of a `--frozen` install without a word.
+    const has_build = any_ran_build_flag or (options.run_builds and for (working_lock.entries.items) |*entry| {
+        if (entry.built) break true;
+    } else false);
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
-    if (did_full_walk and !preserve_mode and section_mode == .no_build and any_ran_build_flag) {
+    if (did_full_walk and !preserve_mode and section_mode == .no_build and has_build) {
         if (filter.len != 0 and prior_mode_opt == .no_build) {
             std.debug.print(
                 "qpk: switching section '{s}' from no-build to build mode (running full install for section)\n",
@@ -12673,8 +12678,7 @@ pub fn installTransactional(
     }
 
     // The walk marks entries before it knows if any build runs. The section mode is final here,
-    // so derive the marks from it, as `verify` does. Without a build the section stays
-    // `no-build`, also when a ready-built package has a build command (#1836).
+    // so derive the marks from it, as `verify` does (#1836).
     for (working_lock.entries.items) |*entry| {
         entry.built = manifest.deriveEntryBuilt(section_mode, entry.built, false);
     }
@@ -12740,6 +12744,17 @@ pub fn installTransactional(
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
     try dropLeftoversAtTop(allocator, stage);
     try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse, .cmd = "qpk" }, {});
+    if (options.expected_fingerprint != null and !options.report_skipped_builds) {
+        const view: manifest.LockSection = .{
+            .key = section_key,
+            .backend = @constCast(triple.backend),
+            .os = @constCast(triple.os),
+            .arch = @constCast(triple.arch),
+            .build_mode = section_mode,
+            .entries = working_lock.entries,
+        };
+        try @import("resolution.zig").requireLibraries(allocator, io, stage, &view, m, triple);
+    }
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`

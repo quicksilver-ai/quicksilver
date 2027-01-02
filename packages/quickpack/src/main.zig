@@ -1168,6 +1168,7 @@ fn runInstallWithGen(
             .warm => {
                 if (!opts.rebuild) {
                     const live = manifest.STORE_DIR;
+                    if (!no_build) try resolution.requireLibraries(allocator, io, live, fm.section, m, triple);
                     try fetcher.refuseExtraPackages(allocator, live, fm.section, "qpk install");
                     try fetcher.runtimeLibrariesForSectionCmd(allocator, live, fm.section, "qpk install");
                     try fetcher.refreshStoreLock(allocator, io, gen, fm.section, .{
