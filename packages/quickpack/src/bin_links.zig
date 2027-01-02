@@ -24,6 +24,7 @@ const command_text = @import("command_text.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
+const receipt = @import("receipt.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1384,7 +1385,7 @@ pub fn validateStagedGlobalBins(
             ledger = try loadLedgerAlloc(a, global_dir);
             ledger_loaded = true;
         }
-        try validatePackageBinsInRoot(
+        validatePackageBinsInRoot(
             a,
             if (anchor_opt) |*anc| anc else null,
             &ledger,
@@ -1395,7 +1396,20 @@ pub fn validateStagedGlobalBins(
             re.name,
             pm,
             &batch_owners,
-        );
+        ) catch |err| {
+            if (err != error.BinTargetNotFound) return err;
+            // The package is fine: this command ran no build, so the file that the build makes is missing.
+            var stage_dir = try store.Dir.openPath(a, stage_root);
+            defer stage_dir.close();
+            var staged = try receipt.Receipt.readOptionalFromStoreFd(a, stage_dir.fd);
+            defer staged.deinit();
+            if (!receipt.lacksBuild(re, &staged)) return err;
+            std.debug.print("qpk: {s} is not built, and this command runs no builds; run {f}, which builds it\n", .{
+                re.name,
+                command_text.text(.user, &.{.{ .id = .update, .args = &.{re.name} }}),
+            });
+            return error.CommandNotBuilt;
+        };
     }
 }
 

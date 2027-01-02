@@ -1599,7 +1599,7 @@ fi
 rm -f "$proj_pkg/extra.txt"
 
 # 28. #1624 (rows 2 & 7, D5): `--no-build` refuses in user scope on built `bin:` targets
-#     with BinTargetNotFound (preserving live v1 and `build_mode: build`), while project-scope
+#     with CommandNotBuilt and the step that builds them (preserving live v1 and `build_mode: build`), while project-scope
 #     `--no-build` succeeds, prints skipped-build notice, preserves `build_mode: build`, and
 #     allows both warm and cold `install --frozen` afterward.
 nb_inst_rc=0
@@ -1608,8 +1608,9 @@ nb_upd_rc=0
     "$qpk" install -g --no-build >"$work/nb-inst.log" 2>&1) || nb_inst_rc=$?
 (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
     "$qpk" update -g --no-build upd-built-pkg >"$work/nb-upd.log" 2>&1) || nb_upd_rc=$?
-if [ "$nb_inst_rc" -ne 0 ] && grep -q 'BinTargetNotFound' "$work/nb-inst.log" \
-    && [ "$nb_upd_rc" -ne 0 ] && grep -q 'BinTargetNotFound' "$work/nb-upd.log" \
+nb_step='qpk: upd-built-pkg is not built, and this command runs no builds; run `qpk update -g upd-built-pkg`, which builds it'
+if [ "$nb_inst_rc" -ne 0 ] && grep -Fqx "$nb_step" "$work/nb-inst.log" && [ "$(tail -n 1 "$work/nb-inst.log")" = "error: CommandNotBuilt" ] \
+    && [ "$nb_upd_rc" -ne 0 ] && grep -Fqx "$nb_step" "$work/nb-upd.log" && [ "$(tail -n 1 "$work/nb-upd.log")" = "error: CommandNotBuilt" ] \
     && [ "$("$lock_bin/demo-cli")" = "built-v1" ] \
     && ! grep -q 'build_mode: no-build' "$lock_qh/global/quickpack.lock" \
     && (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" lock >"$work/nb-lock.log" 2>&1) \

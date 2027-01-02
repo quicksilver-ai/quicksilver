@@ -573,6 +573,12 @@ const rows = [_]Row{
         .next = &.{.{ .id = .install }},
     },
     .{
+        .names = &.{"CommandNotBuilt"},
+        .what = "a command of a package comes from its build, and this command runs no builds",
+        .next = &.{.{ .id = .update, .args = &.{"<name>"} }},
+        .tip = "or run the command again without --no-build",
+    },
+    .{
         .names = &.{"PinnedFilesOfAnotherVersion"},
         .what = "quickpack.yaml has checksums that belong to another version",
         .tip = "change the version and the checksums there by hand",

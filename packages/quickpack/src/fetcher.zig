@@ -1900,18 +1900,11 @@ pub const DigestOutcome = union(enum) {
     }
 };
 
-/// Every build leaves a receipt, so a missing one means that no build ran. This reads no files;
-/// `verifyLockedDigest` also checks them.
-pub fn lacksBuild(entry: *const manifest.LockEntry, receipt_opt: ?*const receipt_mod.Receipt) bool {
-    const rec = receipt_opt orelse return entry.built;
-    return entry.built and rec.find(entry.kind, entry.name) == null;
-}
-
 /// Names each entry that is not built, with the command that builds it.
 pub fn printNotBuilt(cmd: []const u8, entries: []const manifest.LockEntry, receipt_opt: ?*const receipt_mod.Receipt) usize {
     var n: usize = 0;
     for (entries) |*e| {
-        if (!lacksBuild(e, receipt_opt)) continue;
+        if (!receipt_mod.lacksBuild(e, receipt_opt)) continue;
         std.debug.print("{s}: {s} is not built; run {f}\n", .{ cmd, e.name, process_scope.here(&.{.{ .id = .install }}) });
         n += 1;
     }
@@ -1933,7 +1926,7 @@ pub fn verifyLockedDigest(
     receipt_opt: ?*const receipt_mod.Receipt,
 ) !DigestOutcome {
     const expected_prepared = try manifest.validateLockedPin(entry);
-    const not_built = lacksBuild(entry, receipt_opt);
+    const not_built = receipt_mod.lacksBuild(entry, receipt_opt);
     const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
         // Built entry in Lock v5: when a matching `.quickpack/.qpk-receipt` entry exists,
         // ALWAYS verify against it (`receipt.prepared_sha256 == lock.prepared_sha256` and
