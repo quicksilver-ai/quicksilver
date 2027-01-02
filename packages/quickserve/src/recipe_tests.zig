@@ -5777,7 +5777,7 @@ test "recipes: unknown recipe keys and newer schema versions suggest upgrading q
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
     }
 
-    // 3. Unknown key passed via CLI `--defaults` does NOT tell the user to upgrade qsrv.
+    // 3. A refused `--defaults` names the flag, not the recipe key, and does NOT tell the user to upgrade qsrv.
     {
         var apple10 = try qd.testProfile(gpa, .{
             .vendor = qd.Vendor.apple,
@@ -5792,18 +5792,28 @@ test "recipes: unknown recipe keys and newer schema versions suggest upgrading q
         defer apple10.deinit(gpa);
 
         var empty_set: qd.RecipeSet = .{};
-        var diag: qs.recipes.Diagnostic = .{};
-        try std.testing.expectError(
-            error.UnknownServeKey,
-            qs.recipes.resolveServeConfig(gpa, .{
+        for ([_]struct { json: []const u8, err: anyerror, text: []const u8 }{
+            .{ .json = "{\"bogus\":1}", .err = error.UnknownServeKey, .text = "unknown key 'bogus' in --defaults" },
+            .{ .json = "{\"top_p\":2}", .err = error.InvalidDefaults, .text = "invalid --defaults (top_p): " },
+        }) |row| {
+            var diag: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(row.err, qs.recipes.resolveServeConfig(gpa, .{
                 .device = &apple10,
                 .backend = "metal",
                 .set = &empty_set,
-                .flags = .{ .defaults_json = "{\"bogus\":1}" },
-            }, &diag),
+                .flags = .{ .defaults_json = row.json },
+            }, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.text) != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), "newer qsrv") == null);
+        }
+
+        // The same bad value in a recipe names the recipe key.
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidDefaults,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  defaults:\n    top_p: 2\n", "", &diag),
         );
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown key 'bogus' in --defaults") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "newer qsrv") == null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "invalid serve.defaults (top_p): ") != null);
     }
 
     // 4. formatRecipeLoadFailure appends the upgrade hint on unknown recipe keys & unsupported schema, and omits it otherwise.
