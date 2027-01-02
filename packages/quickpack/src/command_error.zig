@@ -477,6 +477,12 @@ const rows = [_]Row{
         .tip = "correct it, or remove it and add the publishers again",
     },
     .{
+        .names = &.{"AllowedSignersFull"},
+        .what = "the file with the publishers that you trust has no room for another key",
+        .next = &.{.{ .id = .trust_list }},
+        .tip = "then remove a publisher that you do not need",
+    },
+    .{
         .names = &.{ "InvalidPublisherName", "InvalidTrustOverride", "OfficialPublisherReserved", "TrustedKeyNotFound" },
         .what = "this publisher or key cannot be used here",
         .next = &.{.{ .id = .trust_list }},

@@ -140,6 +140,14 @@ fn canonicalPathOrDup(a: Allocator, path: []const u8) Allocator.Error![]u8 {
     return try a.dupe(u8, if (trimmed.len == 0) "/" else trimmed);
 }
 
+/// The ledger and the shell start files hold this path in one line, so it cannot have a line break or a tab.
+fn refuseControlBytes(path: []const u8) error{InvalidHome}!void {
+    for (path) |c| if (std.ascii.isControl(c)) {
+        std.debug.print("qpk: the command folder '{f}' has a line break or another control character in its path; set QPK_INSTALL_DIR to another folder\n", .{std.ascii.hexEscape(path, .lower)});
+        return error.InvalidHome;
+    };
+}
+
 /// Single-owner audited `.typed` anchor for the user command bin directory
 /// (`QPK_INSTALL_DIR` or `$HOME/.local/bin`). Enforces the shared absolute-path rule.
 fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!?BinAnchor {
@@ -161,6 +169,7 @@ fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!
         std.debug.print("qpk: command bin directory must be an absolute path (got '{s}')\n", .{bin_path});
         return error.InvalidHome;
     }
+    try refuseControlBytes(bin_path);
 
     if (create) {
         var dir = fsopen.makeDirBeneath(a, fsopen.CWD, bin_path, .{
@@ -169,6 +178,8 @@ fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!
         }) catch |err| return mapFsErr(err, bin_path);
         errdefer dir.close();
         const canon = try canonicalPathOrDup(a, bin_path);
+        errdefer a.free(canon);
+        try refuseControlBytes(canon);
         return .{ .bin_path = bin_path, .canon_bin_path = canon, .dir = dir };
     } else {
         const dir_opt = fsopen.openDirOptional(a, fsopen.CWD, bin_path, .{
@@ -179,6 +190,8 @@ fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!
             var dir = dir_val;
             errdefer dir.close();
             const canon = try canonicalPathOrDup(a, bin_path);
+            errdefer a.free(canon);
+            try refuseControlBytes(canon);
             return .{ .bin_path = bin_path, .canon_bin_path = canon, .dir = dir };
         }
         a.free(bin_path);
@@ -187,9 +200,6 @@ fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!
 }
 
 fn loadLedgerAlloc(a: Allocator, global_dir: []const u8) Error!Ledger {
-    var ledger: Ledger = .{};
-    errdefer ledger.deinit(a);
-
     var gdir = store.Dir.openPath(a, global_dir) catch |err| {
         std.debug.print("qpk: failed to open user package directory '{s}' ({s})\n", .{ global_dir, @errorName(err) });
         return error.IoFailed;
@@ -200,9 +210,14 @@ fn loadLedgerAlloc(a: Allocator, global_dir: []const u8) Error!Ledger {
         .source = .project,
         .max_bytes = LEDGER_MAX_BYTES,
     }) catch |err| return mapFsErr(err, global_dir);
-    const bytes = bytes_opt orelse return ledger;
+    const bytes = bytes_opt orelse return .{};
     defer a.free(bytes);
+    return parseLedgerAlloc(a, bytes);
+}
 
+fn parseLedgerAlloc(a: Allocator, bytes: []const u8) Allocator.Error!Ledger {
+    var ledger: Ledger = .{};
+    errdefer ledger.deinit(a);
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
@@ -218,6 +233,22 @@ fn loadLedgerAlloc(a: Allocator, global_dir: []const u8) Error!Ledger {
     }
     return ledger;
 }
+
+const LedgerCheck = struct {
+    want: []const LedgerEntry,
+    /// The lines of the text, as indexes into `want`.
+    order: []const usize,
+
+    pub fn verify(self: LedgerCheck, a: Allocator, text: []const u8) error{ OutOfMemory, LedgerReadsDifferently }!void {
+        var got = try parseLedgerAlloc(a, text);
+        defer got.deinit(a);
+        if (got.entries.items.len != self.order.len) return error.LedgerReadsDifferently;
+        for (self.order, got.entries.items) |i, e| {
+            const w = self.want[i];
+            if (!std.mem.eql(u8, w.pkg_name, e.pkg_name) or !std.mem.eql(u8, w.cmd_name, e.cmd_name) or !std.mem.eql(u8, w.bin_dir, e.bin_dir)) return error.LedgerReadsDifferently;
+        }
+    }
+};
 
 fn saveLedger(a: Allocator, global_dir: []const u8, ledger: *const Ledger) Error!void {
     var gdir = store.Dir.openPath(a, global_dir) catch |err| {
@@ -251,10 +282,16 @@ fn saveLedger(a: Allocator, global_dir: []const u8, ledger: *const Ledger) Error
         try out.append(a, '\n');
     }
 
-    fsopen.replaceFile(a, gdir.fd, LEDGER_FILE, out.items, .{
+    fsopen.replaceVerifiedFile(a, gdir.fd, LEDGER_FILE, out.items, .{
         .source = .project,
-        .max_bytes = 0,
-    }) catch |err| return mapFsErr(err, global_dir);
+        .max_bytes = LEDGER_MAX_BYTES,
+    }, LedgerCheck{ .want = ledger.entries.items, .order = order }) catch |err| switch (err) {
+        error.LedgerReadsDifferently => {
+            std.debug.print("qpk: the list of command links in '{s}' would not be read back as it is meant, so it is not changed\n", .{global_dir});
+            return error.IoFailed;
+        },
+        else => |e| return mapFsErr(e, global_dir),
+    };
 }
 
 fn canonicalWithSlash(a: Allocator, path: []const u8) Allocator.Error!?[]u8 {
@@ -1881,6 +1918,26 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
         syncPackageBins(a, .{ .install_dir = "rel/bin" }, global_dir, .lib, "pkg-a", &pm_a_v2),
     );
 
+    // A folder that does not fit in one line of the ledger is refused before it is made or anything is linked (#2362).
+    for ([_][]const u8{ "a\nb", "a\tb", "ab\r" }, [_][]const u8{ "plain1", "plain2", "plain3" }) |name, link| {
+        const odd = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, name });
+        defer a.free(odd);
+        try std.testing.expectError(
+            error.InvalidHome,
+            syncPackageBins(a, .{ .home = root_abs, .install_dir = odd }, global_dir, .lib, "pkg-a", &pm_a_v2),
+        );
+        try std.testing.expect((try fsopen.statAnyOptional(a, fsopen.CWD, odd, .{ .source = .typed, .max_bytes = 0 })) == null);
+        // The same folder behind a link.
+        try tmp.dir.createDirPath(io, name);
+        try tmp.dir.symLink(io, name, link, .{});
+        const plain = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, link });
+        defer a.free(plain);
+        try std.testing.expectError(
+            error.InvalidHome,
+            syncPackageBins(a, .{ .home = root_abs, .install_dir = plain }, global_dir, .lib, "pkg-a", &pm_a_v2),
+        );
+    }
+
     // 10. Dirty marker round-trip and reconcileGlobalBins against empty roots
     try std.testing.expect(!try hasBinsDirty(a, global_dir));
     try markBinsDirty(a, global_dir);
@@ -1965,6 +2022,23 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
         }
     }.body, .{ io, he, global_dir, &pm_a_v2, dual_path });
     try std.testing.expect(runs >= 1);
+}
+
+test "error-path: parseLedgerAlloc, LedgerCheck.verify" {
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var ledger = try parseLedgerAlloc(a, "one\tx\t/bin\ntwo\ty\t/bin\n");
+            defer ledger.deinit(a);
+            const check: LedgerCheck = .{ .want = ledger.entries.items, .order = &.{ 1, 0 } };
+            try LedgerCheck.verify(check, a, "two\ty\t/bin\none\tx\t/bin\n");
+            for ([_][]const u8{ "", "two\ty\t/bin\n", "one\tx\t/bin\ntwo\ty\t/bin\n", "two\ty\t/bin\none\tx\t/bi\nn\n" }) |other| {
+                if (LedgerCheck.verify(check, a, other)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.LedgerReadsDifferently) return err;
+            }
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: unlinkIfOurs, unlinkUnfinished, openRecordedDir, unlinkInOtherDirs, unlinkRecorded" {
