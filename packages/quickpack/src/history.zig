@@ -483,14 +483,14 @@ pub fn collect(
         var gen = try fetcher.openGenerationRead(allocator, io);
         defer gen.deinit();
         const pids = try otherPrograms(allocator);
-        defer allocator.free(pids);
+        defer if (pids) |p| allocator.free(p);
         return collectLocked(allocator, io, pids, true);
     }
     var gen = try fetcher.openGenerationWriteLinksLater(allocator, io, home_env);
     defer gen.deinit();
     if (!gen.holdsWriteLock()) return error.LockRequired;
     const pids = try otherPrograms(allocator);
-    defer allocator.free(pids);
+    defer if (pids) |p| allocator.free(p);
     var report = try collectLocked(allocator, io, pids, false);
     report.leftovers += gen.swept;
     // Unlike other commands, first make space: the repair of command links writes files. If the disk
@@ -500,17 +500,20 @@ pub fn collect(
     return report;
 }
 
-fn otherPrograms(a: Allocator) Allocator.Error![]const i32 {
+/// The most that one search for users of the older versions may take. Without its answer `gc` removes none.
+const USERS_LIMIT_MS = 10 * running.LIMIT_MS;
+
+/// Null: the system does not tell.
+fn otherPrograms(a: Allocator) Allocator.Error!?[]const i32 {
     return running.others(a) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        std.debug.print("qpk gc: could not check which programs still use an older version\n", .{});
-        return &.{};
+        return null;
     };
 }
 
 /// Keeps each slot that one of `pids` still uses (#2386). A program that holds a folder open, or works in
-/// it, still finds the old files there after an update.
-fn keepUsed(a: Allocator, io: std.Io, slots: *Slots, pids: []const i32) !void {
+/// it, still finds the old files there after an update. If not every program was checked, all slots stay.
+fn keepUsed(a: Allocator, io: std.Io, slots: *Slots, pids: ?[]const i32, limit_ms: u32) !void {
     const top = try fsopen.canonicalPath(a, ".");
     while (true) {
         var folders: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -521,22 +524,26 @@ fn keepUsed(a: Allocator, io: std.Io, slots: *Slots, pids: []const i32) !void {
             try unused.append(a, slot);
         }
         if (folders.items.len == 0) return;
-        const found = try running.look(a, io, pids, folders.items, running.LIMIT_MS);
+        const found: running.Found = if (pids) |p| try running.look(a, io, p, folders.items, limit_ms) else .{ .complete = false };
         for (found.programs) |*program| {
             const slot = unused.items[program.folder];
             if (slot.keep) continue;
             slot.keep = true;
             std.debug.print("qpk gc: kept {s}: {f} (process {d}) still uses it\n", .{ slot.path, manifest.ScreenText{ .text = program.name }, program.pid });
         }
-        if (!found.complete) std.debug.print("qpk gc: could not check all running programs\n", .{});
+        if (!found.complete) {
+            std.debug.print("qpk gc: could not check all running programs, so all older versions stay; run it again later\n", .{});
+            for (unused.items) |slot| slot.keep = true;
+            return;
+        }
         // `look` names one folder for each program, and it can use more.
-        if (found.programs.len == 0 or !found.complete) return;
+        if (found.programs.len == 0) return;
     }
 }
 
 /// The caller holds the project lock: exclusive, or shared for a dry run. `pids` are the programs that can
-/// use a slot.
-fn collectLocked(allocator: Allocator, io: std.Io, pids: []const i32, dry_run: bool) !Report {
+/// use a slot, or null if the system does not tell.
+fn collectLocked(allocator: Allocator, io: std.Io, pids: ?[]const i32, dry_run: bool) !Report {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -632,7 +639,7 @@ fn collectLocked(allocator: Allocator, io: std.Io, pids: []const i32, dry_run: b
     while (roots.next()) |entry| {
         if (entry.value_ptr.keep) protect(&slots, entry.value_ptr.parent);
     }
-    try keepUsed(a, io, &slots, pids);
+    try keepUsed(a, io, &slots, pids, USERS_LIMIT_MS);
     var sweep = slots.iterator();
     while (sweep.next()) |entry| {
         const slot = entry.value_ptr.*;
@@ -736,6 +743,8 @@ test "install, gc and rollback agree on the slots that are too old or damaged" {
         const own: i32 = @intCast(std.c.getpid());
         try std.testing.expectEqual(Report{ .kept = 7, .leftovers = 1 }, try collectLocked(gpa, io, &.{own}, true));
     }
+    // Nobody knows if a program still needs the orphan.
+    try std.testing.expectEqual(Report{ .kept = 7, .leftovers = 1 }, try collectLocked(gpa, io, null, true));
     // With a broken pointer in any slot, nobody knows what is still wanted.
     try cwd.writeFile(io, .{ .sub_path = root ++ "/qpk-FITS01/store/" ++ pointer_name, .data = "../outside" });
     try std.testing.expectEqual(Report{ .kept = 7, .leftovers = 1 }, try collectLocked(gpa, io, &.{}, true));
@@ -872,7 +881,7 @@ test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf,
             try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-USER01/mine", .data = "x" });
             const report = try collectLocked(a, io_in, &.{}, true);
             try std.testing.expectEqual(Report{ .eligible = 3, .kept = 3, .leftovers = 1 }, report);
-            a.free(try otherPrograms(a));
+            a.free((try otherPrograms(a)).?);
             {
                 var used = std.heap.ArenaAllocator.init(a);
                 defer used.deinit();
@@ -883,9 +892,13 @@ test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf,
                 for ([_][]const u8{ "qpk-HALF01", "qpk-EMPTY1" }) |id| {
                     try slots.put(b, id, .{ .path = try child(b, root, id), .parent = null, .keep = false, .published = false });
                 }
-                try keepUsed(b, io_in, &slots, &.{@intCast(std.c.getpid())});
+                const own: i32 = @intCast(std.c.getpid());
+                try keepUsed(b, io_in, &slots, &.{own}, 60_000);
                 try std.testing.expect(slots.get("qpk-HALF01").?.keep);
                 try std.testing.expect(!slots.get("qpk-EMPTY1").?.keep);
+                // No time to look at every program.
+                try keepUsed(b, io_in, &slots, &.{own}, 0);
+                try std.testing.expect(slots.get("qpk-EMPTY1").?.keep);
             }
             var old: std.heap.ArenaAllocator = .init(a);
             defer old.deinit();

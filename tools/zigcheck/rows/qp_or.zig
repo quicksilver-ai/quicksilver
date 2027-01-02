@@ -1542,8 +1542,8 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "otherPrograms" },
                 .name = "catch",
                 .count = 1,
-                .reason = "gc goes on without the process check and prints that the check is missing (#2386)",
-                .remover = "none: the check only keeps more",
+                .reason = "the answer is null; keepUsed then keeps every older version and prints why (#2386)",
+                .remover = "none: absence is the answer",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/replaced.zig", .decl = "findUsers" },

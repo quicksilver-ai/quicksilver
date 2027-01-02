@@ -86,14 +86,10 @@ fn changed(a: Allocator, next: ?Next) ![]const Package {
     const entries: []const manifest.LockEntry = blk: {
         if (read.lock.isLegacy()) break :blk read.lock.entries.items;
         const sections = read.lock.sections.items;
-        // Before the first install, the folder can be there without a lock.
-        if (sections.len == 0) return &.{};
         if (sections.len == 1) break :blk sections[0].entries.items;
-        // The lock also has the sections of other targets, whose packages are not in this store.
-        if (next) |n| {
-            const sec = read.lock.findSection(n.section_key orelse "") orelse return error.NoSectionForBackend;
-            break :blk sec.entries.items;
-        }
+        // The lock also has the sections of other targets, whose packages are not in this store. If this
+        // command changes the target, nobody knows which section it was. Before the first install there is none.
+        if (next) |n| if (read.lock.findSection(n.section_key orelse "")) |sec| break :blk sec.entries.items;
         var all: std.ArrayListUnmanaged(manifest.LockEntry) = .empty;
         for (sections) |*sec| try all.appendSlice(a, sec.entries.items);
         break :blk all.items;
@@ -219,9 +215,18 @@ test "error-path: changed, findUsers" {
     try std.testing.expect(runs >= 2);
 
     {
-        try tmp.dir.deleteFile(io, store.STORE_LOCK_DISPLAY_PATH);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
+        // Two targets in the lock, and the command changes to a third one: every package goes.
+        var other: []const u8 = text[std.mem.indexOf(u8, text, "  cpu/").?..];
+        for ([_][2][]const u8{ .{ "cpu/linux/x86_64", "cpu/macos/arm64" }, .{ "os: linux", "os: macos" }, .{ "arch: x86_64", "arch: arm64" } }) |r| {
+            other = try std.mem.replaceOwned(u8, arena.allocator(), other, r[0], r[1]);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = store.STORE_LOCK_DISPLAY_PATH, .data = try std.mem.concat(arena.allocator(), u8, &.{ text, other }) });
+        const all = try changed(arena.allocator(), .{ .root = "next", .section_key = "metal/macos/arm64", .entries = &.{} });
+        try std.testing.expectEqual(@as(usize, 6), all.len);
+
+        try tmp.dir.deleteFile(io, store.STORE_LOCK_DISPLAY_PATH);
         const first = try findUsers(arena.allocator(), io, .{ .root = "next", .section_key = "cpu/linux/x86_64", .entries = &.{} });
         try std.testing.expect(first.found.complete and first.packages.len == 0);
     }
