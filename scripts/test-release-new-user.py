@@ -274,12 +274,11 @@ class Candidates:
                 receipts = [json.loads(p.read_text()) for p in sorted(dist.glob("*.meta.json"))]
             files = [p for p in dist.iterdir() if not p.name.endswith(".meta.json")]
             source = f"{package}-{self.versions[name]}-source.tar.gz"
+            # The run makes no source archive: `qpk publish` packs it.
+            h.pack_package_source(str(self.source(QS)), package, str(self.work / f"{package}-source"), str(self.work / source))
+            release = self.add(name, [*files, self.work / source], source, receipts)
             if name == "qpk":
-                self.qpk_release = self.add(name, files, source, receipts, f"packages/{package}")
-            else:
-                # The run makes no source archive of qsrv: `qpk publish` packs it.
-                h.pack_package_source(str(self.source(QS)), package, str(self.work / f"{package}-source"), str(self.work / source))
-                self.add(name, [*files, self.work / source], source, receipts)
+                self.qpk_release = release
 
     def qwen4(self):
         source = self.work / f"qwen4-{self.versions['qwen4']}-source.tar.gz"
