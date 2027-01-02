@@ -106,7 +106,7 @@ jobs:
   stage:
     needs: [route, route-mac, hosts]
     if: ${{ !cancelled() && needs.hosts.result == 'success' }}
-    timeout-minutes: 120
+    timeout-minutes: 130
     # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
     strategy:
       fail-fast: false

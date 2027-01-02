@@ -340,7 +340,8 @@ def write_project(app: Path, p: Package) -> None:
 
 
 def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
-    user = work / "users" / p.label.replace(" ", "-")
+    # No comma: clang takes one in a path after -Wl as the end of the path.
+    user = work / "users" / p.label.replace(",", "").replace(" ", "-")
     app, home = user / "app", user / "home"
     home.mkdir(parents=True)
     write_project(app, p)
@@ -357,8 +358,9 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
     steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
     if p.is_built:
-        # Only a plain install after `qpk lock` builds. From then on the lock says so, and the second build needs no network.
-        steps += [[qpk, "clean"], [qpk, "install", "--offline", *endpoint]]
+        # Only a plain install after `qpk lock` builds. From then on the lock says so, and the second build needs no
+        # network. Without --rebuild, qpk would take the finished build of the first one.
+        steps.append([qpk, "install", "--offline", "--rebuild", *endpoint])
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
         alone = cmd[0] == "zig" or "--offline" in cmd
         r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
