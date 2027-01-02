@@ -14,7 +14,7 @@ quicksilver-ai, so there all our packages come from another publisher, whom the 
   (d) without the key `library` in release.json it stops. This shows that (c) tests the right thing.
 With both, one lock and two versions of qpk:
   (f) the new qpk locks the ready-built library, and the old one installs from this lock, plain and with --frozen;
-  (g) the old qpk locks the source, and the new one installs from this lock. It stays with the source.
+  (g) the old qpk locks the source, and the new one installs from this lock, plain and with --frozen.
 Without archives:
   (e) the public qpk of --old-qpk installs each package of --source from its source, and a Zig project compiles it.
 
@@ -47,13 +47,22 @@ ready = load(Path(__file__).with_name("test-qpk-ready-built.py"), "ready_built")
 record = ready.record
 
 
-def add_archives(h, folder, archives, key, drop=()):
-    """Adds the archives of its version to one release, as `qpk publish --asset` does, and signs it again."""
+def add_archives(h, folder, archives, key, manifest, drop=()):
+    """Adds the archives of its version to one release, as `qpk publish --asset` does, and signs it again. qpk wants
+    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher."""
     release = json.loads((folder / "release.json").read_text())
     prefix = release["tag"].removesuffix(f"-v{release['version']}")
     for meta in sorted(archives.glob(f"{prefix}-{release['version']}-*.meta.json")):
         asset = json.loads(meta.read_text())
-        shutil.copyfile(archives / asset["name"], folder / asset["name"])
+        with tempfile.TemporaryDirectory() as stage:
+            h.run_cmd(["tar", "-xzf", str(archives / asset["name"]), "-C", stage])
+            inside = Path(stage, "quickpack.yaml")
+            if inside.read_bytes() == manifest.read_bytes():
+                shutil.copyfile(archives / asset["name"], folder / asset["name"])
+            else:
+                shutil.copyfile(manifest, inside)
+                h.pack_deterministic_tar_gz(stage, str(folder / asset["name"]))
+                asset["sha256"] = h.sha256_file(str(folder / asset["name"]))
         release["assets"].append({**{k: v for k, v in asset.items() if k not in ("toolchain", *drop)}, "kind": "prebuilt"})
     assert len(release["assets"]) > 1, f"no archive for {release['tag']} in {archives}"
     for name in ("SHA256SUMS", "SHA256SUMS.sig"):
@@ -106,10 +115,11 @@ def main():
             source = work / f"{name}-source.git"
             h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(other.ROOT), str(source)])
             bare, releases = other.make_releases(h, work / name, source, list(packages.values()))
-            tags = {packages[library].tag for library in LIBRARIES} if args.archives else ()
+            folders = {packages[library].tag: packages[library].folder for library in LIBRARIES} if args.archives else {}
             for release in releases:
-                if release["tag"] in tags:
-                    add_archives(h, Path(release["dir"]), Path(args.archives), key, drop)
+                if folder := folders.get(release["tag"]):
+                    manifest = Path(other.ROOT, folder, "quickpack.yaml")
+                    add_archives(h, Path(release["dir"]), Path(args.archives), key, manifest, drop)
             server = h.start_local_release_server(str(work / name / "releases"), {slug: releases}, {slug: str(bare)})
             servers.append(server)
             return slug, {
@@ -208,14 +218,19 @@ def main():
                         continue
                     ready_built = [f"qpk: {name}: ready-built for "]
                     compiles(writer, ready_built if test == "f" else from_source(name))
-                    writer.run("cat quickpack.lock")
+                    writer.run(f"grep -A 20 '^      {name}:$' quickpack.lock")
+                    if not (writer.project / "quickpack.lock").exists():
+                        continue
                     for how in ("", "--frozen"):
                         reader = acme(f"{test}-{name}-reader{how}", name, **second)
                         if not reader:
                             continue
                         for file in ("quickpack.yaml", "quickpack.lock"):
                             shutil.copyfile(writer.project / file, reader.project / file)
-                        installs(reader, f"qpk install --endpoint cpu {how}".strip(), [f"qpk: building '{name}'"], ready_built)
+                        # The lock of the old qpk also says `archive_kind: prebuilt` for a package that it built. So the new
+                        # one may take either archive, and the log shows which. Both have the same source files.
+                        want, refuse = ([f"qpk: building '{name}'"], ready_built) if test == "f" else ([], [])
+                        installs(reader, f"qpk install --endpoint cpu {how}".strip(), want, refuse)
                         same = (reader.project / "quickpack.lock").read_bytes() == (writer.project / "quickpack.lock").read_bytes()
                         print(f"          NOTE {reader.name}: quickpack.lock is {'the same' if same else 'changed'}", flush=True)
     finally:

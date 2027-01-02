@@ -37,6 +37,9 @@ on:
         description: For library_archives, also test with the qpk of qpk_ref
         type: boolean
         default: false
+      library_tests:
+        description: For library_archives, only these tests, such as "f g"
+        default: ''
       source_packages:
         description: Only install these packages of packages_ref from local releases with the public qpk, and compile them
         default: ''
@@ -91,11 +94,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_QPK: ${{ inputs.new_qpk }}
+          TESTS: ${{ inputs.library_tests }}
           VERSION: ${{ inputs.public_qpk }}
         run: |
           args=(--packages packages-source --archives "$RUNNER_TEMP/archives" --zig "$(command -v zig)" --old-qpk "$VERSION")
           parts=(cd)
           if [ "$NEW_QPK" = true ]; then args+=(--qpk-source qpk-source); parts=(ab cd f g); fi
+          if [ -n "$TESTS" ]; then read -ra parts <<< "$TESTS"; fi
           pids=() red=0
           for part in "${parts[@]}"; do
             python3 scripts/test-qpk-library-archives.py "${args[@]}" --tests "$part" > "$RUNNER_TEMP/$part.log" 2>&1 &
