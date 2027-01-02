@@ -60,17 +60,14 @@ pub fn findPackageRef(
 /// (#2077). A lock without it gives a section of the backend on that OS, else on another OS.
 pub fn sectionKeyForBackend(lf_opt: ?*const manifest.Lockfile, backend: []const u8, os_name: []const u8, arch: []const u8) ?[]const u8 {
     const lf = lf_opt orelse return null;
-    var same_os: ?[]const u8 = null;
+    if (lf.sectionFor(.{ .backend = backend, .os = os_name, .arch = arch })) |sec| return sec.key;
     var other_os: ?[]const u8 = null;
     for (lf.sections.items) |*sec| {
         if (!std.ascii.eqlIgnoreCase(sec.backend, backend)) continue;
-        if (!std.mem.eql(u8, sec.os, os_name)) {
-            if (other_os == null) other_os = sec.key;
-        } else if (std.mem.eql(u8, sec.arch, arch)) {
-            return sec.key;
-        } else if (same_os == null) same_os = sec.key;
+        if (std.mem.eql(u8, sec.os, os_name)) return sec.key;
+        if (other_os == null) other_os = sec.key;
     }
-    return same_os orelse other_os;
+    return other_os;
 }
 
 /// The one reader of the manifest in a package folder (#466 P20, #2061). For an adapted package the

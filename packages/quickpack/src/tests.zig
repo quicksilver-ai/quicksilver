@@ -10796,7 +10796,7 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
     defer alloc.free(dummy_lib);
     try tmp.dir.writeFile(io, .{ .sub_path = dummy_lib, .data = "dummy" });
 
-    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu");
+    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu", "arm64");
     defer resolved.deinit(alloc);
     const want_suffix = try std.fmt.allocPrint(alloc, "/zig-out/lib/libextdemo{s}", .{host_ext});
     defer alloc.free(want_suffix);
