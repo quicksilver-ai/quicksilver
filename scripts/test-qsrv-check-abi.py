@@ -122,22 +122,12 @@ const Engine mlx_serve_engine_v1 = { sizeof(Engine), 1, { unused, unused, open_m
 RECIPE_HEAD = "recipe:\n  schema: 2\ntarget:\n  arch: arm64\n"
 RECIPE = RECIPE_HEAD + "serve:\n  engine_options:\n    {}: true\n"
 
-DEVICE = """device_id: apple-m4
-name: Apple M4
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple9
-endpoints: [metal, cpu]
-"""
-
 
 class CheckAbi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = pathlib.Path(tempfile.mkdtemp())
         cls.addClassCleanup(shutil.rmtree, cls.tmp)
-        (cls.tmp / "device.yaml").write_text(DEVICE)
 
     def build(self, *defines, source=ENGINE_C):
         folder = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
@@ -151,8 +141,9 @@ class CheckAbi(unittest.TestCase):
         return library
 
     def qsrv(self, *args, cwd=None, **extra_env):
-        env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QUICKPACK_HOME")}
-        env.update(QUICKDEVICE_FILE=str(self.tmp / "device.yaml"), QUICKSILVER_ENDPOINT="metal", HOME=str(self.tmp), **extra_env)
+        env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QUICKDEVICE_FILE", "QSRV_RECIPE", "QUICKPACK_HOME")}
+        # Every computer has the endpoint cpu, and the engines above use no GPU (#2479).
+        env.update(QUICKSILVER_ENDPOINT="cpu", HOME=str(self.tmp), **extra_env)
         return subprocess.run([QSRV, *args], cwd=cwd or self.tmp, env=env, capture_output=True, text=True, timeout=120)
 
     def check(self, *args, cwd=None):
@@ -268,7 +259,7 @@ class CheckAbi(unittest.TestCase):
         (folder / "lib").mkdir()
         shutil.copy(self.build(), folder / "lib/libengine.so")
         (folder / "quickpack.yaml").write_text(
-            "package:\n  name: demo\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n"
+            "package:\n  name: demo\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cpu:\n"
             "    library: lib/libengine.so\n    symbol: qs_engine_plugin_init_v2\n"
         )
         for name, text in files.items():
@@ -279,19 +270,19 @@ class CheckAbi(unittest.TestCase):
 
     def test_recipes(self):
         # A recipe of another backend can have options that this library does not know.
-        good = self.package({"metal/default.yaml": RECIPE.format("warm"), "cuda/default.yaml": RECIPE.format("other"), "notes.yaml": "x: 1\n"})
+        good = self.package({"cpu/default.yaml": RECIPE.format("warm"), "cuda/default.yaml": RECIPE.format("other"), "notes.yaml": "x: 1\n"})
         report, checks = self.check(cwd=good)
         self.assertTrue(report["ok"], checks)
         self.assertEqual(checks["recipes"][0], "pass")
-        self.assertIn("2 recipes read; engine options checked in 1, for metal only", checks["recipes"][1])
+        self.assertIn("2 recipes read; engine options checked in 1, for cpu only", checks["recipes"][1])
         self.assertIn("notes.yaml", checks["recipes"][1])
 
         for files, detail in (
-            ({"metal/default.yaml": RECIPE.format("unknown")}, 'unknown engine option "unknown"'),
-            # qsrv serve matches the endpoint without regard to case, so this recipe is for metal too.
-            ({"metal/default.yaml": RECIPE.format("mixed").replace("arch:", "endpoint: Metal\n  arch:")}, 'unknown engine option "mixed"'),
+            ({"cpu/default.yaml": RECIPE.format("unknown")}, 'unknown engine option "unknown"'),
+            # qsrv serve matches the endpoint without regard to case, so this recipe is for cpu too.
+            ({"cpu/default.yaml": RECIPE.format("mixed").replace("arch:", "endpoint: CPU\n  arch:")}, 'unknown engine option "mixed"'),
             ({"cuda/default.yaml": RECIPE_HEAD + "serve:\n  port: 1\n"}, "disallowed key 'port'"),
-            ({"metal/default.yaml": "recipe: [\n"}, "default.yaml"),
+            ({"cpu/default.yaml": "recipe: [\n"}, "default.yaml"),
         ):
             with self.subTest(detail):
                 _, checks = self.check(cwd=self.package(files))

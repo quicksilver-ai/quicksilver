@@ -1800,7 +1800,10 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickgroup-*/**/*.unit",
 )
 
+# The jobs tsan-linux and quickserve-linux.
 LINUX_TSAN_GLOBS: tuple[str, ...] = (
+    "scripts/test-qsrv-*",
+    "scripts/test-qpk-init-template.py",
     "include/**",
     "packages/quicksilver-core/include/**",
     "packages/quicksilver-core/backend/**",

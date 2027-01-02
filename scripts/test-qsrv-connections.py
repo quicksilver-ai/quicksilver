@@ -29,15 +29,6 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
-DEVICE = """device_id: apple-m4
-name: Apple M4
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple9
-endpoints: [metal, cpu]
-"""
-
 TOKENIZER = {
     "version": "1.0",
     "added_tokens": [],
@@ -116,8 +107,9 @@ int qs_engine_plugin_init_v2(QsEngine* out, uint32_t cap, uint32_t* written) {
 
 
 def start_qsrv(qsrv, work, log_path, *flags, prefix=(), extra_env=None):
-    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
-    env.update(QUICKDEVICE_FILE=os.path.join(work, "device.yaml"), QUICKSILVER_ENDPOINT="metal", **(extra_env or {}))
+    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QUICKDEVICE_FILE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
+    # Every computer has the endpoint cpu, and the engine above uses no GPU (#2479).
+    env.update(QUICKSILVER_ENDPOINT="cpu", **(extra_env or {}))
     argv = [qsrv, "--engine", os.path.join(work, "engine.so"), "--model", os.path.join(work, "model")]
     with open(log_path, "wb") as log:
         return subprocess.Popen(
@@ -273,8 +265,6 @@ def main():
     try:
         for name in ("empty", "model"):
             os.mkdir(os.path.join(work, name))
-        with open(os.path.join(work, "device.yaml"), "w", encoding="utf-8") as f:
-            f.write(DEVICE)
         with open(os.path.join(work, "model", "tokenizer.json"), "w", encoding="utf-8") as f:
             json.dump(TOKENIZER, f)
         with open(os.path.join(work, "engine.c"), "w", encoding="utf-8") as f:
