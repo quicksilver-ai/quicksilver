@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: quickgrammar
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0 AND MIT
+  description: "Keeps the answer of a model inside a JSON Schema: which tokens it may choose next"
+
+scripts:
+  test: zig build test
+
+libs:
+  qsyaml:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsyaml
+    version: "^0.1.0"
+    source_only: true

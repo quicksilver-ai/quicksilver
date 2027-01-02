@@ -1,6 +1,6 @@
 .{
     .name = .quickserve,
-    .version = "0.1.6",
+    .version = "0.1.7",
     .fingerprint = 0xf6be788ceb8a3b12,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -17,6 +17,7 @@
         .qsgate = .{ .path = "../qsgate" },
         .quickdevice = .{ .path = "../quickdevice" },
         .quickengine = .{ .path = "../quickengine" },
+        .quickgrammar = .{ .path = "../quickgrammar" },
         .quickpack = .{ .path = "../quickpack" },
         .quickstream = .{ .path = "../quickstream" },
         .quickterm = .{ .path = "../quickterm" },

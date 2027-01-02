@@ -942,6 +942,9 @@ pub const BuildResolveInput = struct {
     endpoint: []const u8,
     target_os: []const u8,
     has_build_zig: bool = false,
+    /// `.install`: whether qpk links the commands (`bin:`) of the package. It does so only for a package that
+    /// the user installed by name for the user (`-g`), and only then runs a build that just makes them (#2448).
+    links_commands: bool = false,
 };
 
 pub const IMPLICIT_ZIG_BUILD_ARGV = [_][]const u8{ "zig", "build" };
@@ -1066,8 +1069,9 @@ pub fn resolveDepEntrypointPtrWithSource(
 /// Single owner for build-command resolution across `qpk install` and `qpk build` / `qpk run build` (#1274):
 /// - `.install`: preserves canonical `#786` consumer/package entrypoint precedence, resolving
 ///   each `BuildSpec` for `target_os`. Without an entrypoint and a `build:` of the consumer, a package
-///   that brings commands (`bin:`) is built with its `scripts.build` (#2380). It never runs another
-///   script, the `scripts.build` of a package without commands, or an implicit `build.zig`.
+///   that brings commands (`bin:`) is built with its `scripts.build` (#2380), if qpk links them
+///   (`links_commands`). It never runs another script, the `scripts.build` of a package without commands,
+///   or an implicit `build.zig`.
 ///   A dependency with `source_only` wants the files as they are, so only its own `build:` counts.
 /// - `.local`: `entrypoints.<ep>.build` -> `entrypoints.default.build` -> `scripts.build` ->
 ///   implicit `["zig", "build"]` when `has_build_zig` is true.
@@ -1083,7 +1087,7 @@ pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
             const resolved = resolveDepEntrypointPtrWithSource(input.dep, pkg_opt, input.endpoint) orelse {
                 if (dep_cmd != null) return dep_cmd;
                 const pkg = pkg_opt orelse return null;
-                if (pkg.bin.count() == 0 or pkg.entrypoints.count() > 0) return null;
+                if (!input.links_commands or pkg.bin.count() == 0 or pkg.entrypoints.count() > 0) return null;
                 return if (pkg.build_script) |*bs| bs.resolveForOs(input.target_os) else null;
             };
             const ep_cmd: ?BuildCommandView = if (resolved.spec.build) |*b| b.resolveForOs(input.target_os) else null;

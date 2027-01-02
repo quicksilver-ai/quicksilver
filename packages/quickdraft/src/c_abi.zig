@@ -29,8 +29,8 @@ const QuickdraftErrorTag = struct {};
 const Err = cabi_error.Slot(QuickdraftErrorTag, 1024);
 
 pub const QD_ABI_VERSION: u32 = 5;
-pub const QD_VERSION_PACKED: u32 = (0 << 16) | (5 << 8) | 0; // 0.5.0
-pub const QD_VERSION_STR: [:0]const u8 = "0.5.0";
+pub const QD_VERSION_PACKED: u32 = (0 << 16) | (5 << 8) | 1; // 0.5.1
+pub const QD_VERSION_STR: [:0]const u8 = "0.5.1";
 
 /// `max_emit` for "no limit". 0 means that no token is left, and the verify calls refuse it.
 pub const QD_EMIT_NO_LIMIT: usize = std.math.maxInt(usize);

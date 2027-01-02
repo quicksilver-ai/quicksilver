@@ -142,6 +142,126 @@ struct HeadNormRopeCore {
     }
 };
 
+/// 1 simdgroup (32 lanes) per (token `t`, head `gh`) head RMSNorm + RoPE + V pass-through,
+/// matching MLX 0.33.0 `rms_single_row<bfloat, 4>` + `rope_impl<bfloat>` bit-for-bit (#2431).
+/// Grid: `(32, seq_len, batch * (hq + 2 * hkv))`, TG: `(32, 1, 1)`.
+struct HeadNormRopeMlxCore {
+    // Matches MLX 0.33.0 `rms_single_row<bfloat, 4>` + `rope_impl<bfloat>` bit-for-bit:
+    //   1) `w[i] * bfloat(x[i] * inv)` rounded to BF16 before rotation
+    //   2) `inv_freq = exp2(-(freq_idx / half_d) * log2_theta)`
+    //   3) `fast::cos(pos * inv_freq)`, `fast::sin(pos * inv_freq)`
+    //   4) `rx1 = a * ca - bv * sa`, `rx2 = a * sa + bv * ca`
+    template <typename Binding, typename Bindings, typename Params, typename Coord>
+    static QS_DEVICE QS_FORCEINLINE void apply_norm_rope_pair(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        Coord c0,
+        Coord c1,
+        qs_bf16 w0,
+        qs_bf16 w1,
+        float inv,
+        float pos,
+        float log2_theta,
+        qs_u32 freq_idx
+    ) {
+        const float n0 = qs_f32_from_bf16_hw(qs_bf16_from_f32_hw(Binding::eval_in(b, p, c0) * inv));
+        const float n1 = qs_f32_from_bf16_hw(qs_bf16_from_f32_hw(Binding::eval_in(b, p, c1) * inv));
+        const float a = qs_f32_from_bf16_hw(qs_bf16_from_f32_hw(qs_f32_from_bf16_hw(w0) * n0));
+        const float bv = qs_f32_from_bf16_hw(qs_bf16_from_f32_hw(qs_f32_from_bf16_hw(w1) * n1));
+        const float d_ratio = (float)freq_idx * (1.0f / 64.0f);
+        const float freq = qs_exp2_f32(-d_ratio * log2_theta);
+        const float ang = pos * freq;
+        const float ca = qs_fast_cos_f32(ang);
+        const float sa = qs_fast_sin_f32(ang);
+        (void)Binding::eval_store(a * ca - bv * sa, b, p, c0);
+        (void)Binding::eval_store(a * sa + bv * ca, b, p, c1);
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_ATTRS
+    ) {
+        typedef typename Binding::Coord Coord;
+        typedef typename Binding::store_t StoreNode;
+        QS_STATIC_ASSERT(
+            StoreNode::kStaticHeadDim == 128u,
+            "HeadNormRopeMlxCore requires kStaticHeadDim == 128 for bit-exact MLX 0.33.0 parity"
+        );
+        const qs_u32 lane = QS_THREAD_IDX_X();
+        const qs_u32 t = QS_BLOCK_IDX_Y();
+        const qs_u32 bgh = QS_BLOCK_IDX_Z();
+        const qs_u32 hq = StoreNode::kKvOnly ? 0u : ((StoreNode::kStaticHq != 0u) ? (qs_u32)StoreNode::kStaticHq : p.qs__op_hq);
+        const qs_u32 hkv = (StoreNode::kStaticHkv != 0u) ? (qs_u32)StoreNode::kStaticHkv : p.qs__op_hkv;
+        const qs_u32 seq_len = p.qs__op_seq_len;
+        const qs_u32 head_dim = 128u;
+        const qs_u32 nh = hq + 2u * hkv;
+        const qs_u32 bi = StoreNode::kKvOnly ? 0u : (bgh / nh);
+        const qs_u32 gh = StoreNode::kKvOnly ? bgh : (bgh - bi * nh);
+
+        // V heads pass through directly without norm or RoPE.
+        if (gh >= hq + hkv) {
+            for (qs_u32 i = lane; i < head_dim; i += 32u) {
+                const Coord coord = qs_make_head_coord<Coord>(t, i, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                const float v = Binding::eval_in(b, p, coord);
+                (void)Binding::eval_store(v, b, p, coord);
+            }
+            return;
+        }
+
+        const qs_u32 is_q = StoreNode::kKvOnly ? 0u : ((gh < hq) ? 1u : 0u);
+        float ss = 0.0f;
+        const qs_u32 base = lane * 4u;
+        for (qs_u32 k = 0u; k < 4u; ++k) {
+            const Coord coord = qs_make_head_coord<Coord>(t, base + k, seq_len, bi, hq, lane, hkv, head_dim, gh);
+            const float v = Binding::eval_in(b, p, coord);
+            ss += v * v;
+        }
+        ss = qs_simd_sum_fast(ss);
+        const float inv = qs_hw_precise_rsqrt_f32(ss * (1.0f / 128.0f) + p.qs__op_eps);
+        qs_i32 pos_i;
+        if (StoreNode::kPosMode == 1) {
+            pos_i = b.qs__op_pos_arr[t];
+        } else if (StoreNode::kPosMode == 0) {
+            pos_i = b.qs__op_pos_arr[bi] + (qs_i32)t;
+        } else {
+            pos_i = (p.qs__op_pos_is_array != 0u)
+                ? b.qs__op_pos_arr[t]
+                : (b.qs__op_pos_arr[bi] + (qs_i32)t);
+        }
+        const float pos = (float)pos_i;
+        const float log2_theta = p.qs__op_log2_theta;
+        const qs_u32 half_d = head_dim >> 1u;
+
+        if (StoreNode::kTradZeroOnly || p.qs__op_trad == 0u) {
+            if (!StoreNode::kKvOnly && is_q != 0u) {
+                for (qs_u32 i = lane; i < half_d; i += 32u) {
+                    const Coord c0 = qs_make_head_coord<Coord>(t, i, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                    const Coord c1 = qs_make_head_coord<Coord>(t, i + half_d, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                    apply_norm_rope_pair<Binding>(b, p, c0, c1, b.qs__op_q_norm[i], b.qs__op_q_norm[i + half_d], inv, pos, log2_theta, i);
+                }
+            } else {
+                for (qs_u32 i = lane; i < half_d; i += 32u) {
+                    const Coord c0 = qs_make_head_coord<Coord>(t, i, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                    const Coord c1 = qs_make_head_coord<Coord>(t, i + half_d, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                    apply_norm_rope_pair<Binding>(b, p, c0, c1, b.qs__op_k_norm[i], b.qs__op_k_norm[i + half_d], inv, pos, log2_theta, i);
+                }
+            }
+        } else {
+            for (qs_u32 p_idx = lane; p_idx < half_d; p_idx += 32u) {
+                const qs_u32 i0 = 2u * p_idx;
+                const qs_u32 i1 = i0 + 1u;
+                const Coord c0 = qs_make_head_coord<Coord>(t, i0, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                const Coord c1 = qs_make_head_coord<Coord>(t, i1, seq_len, bi, hq, lane, hkv, head_dim, gh);
+                const qs_bf16 w0 = (is_q != 0u) ? b.qs__op_q_norm[i0] : b.qs__op_k_norm[i0];
+                const qs_bf16 w1 = (is_q != 0u) ? b.qs__op_q_norm[i1] : b.qs__op_k_norm[i1];
+                apply_norm_rope_pair<Binding>(b, p, c0, c1, w0, w1, inv, pos, log2_theta, p_idx);
+            }
+        }
+    }
+};
+
 /// 4 simdgroups / TG (128 threads), D=128 (4 elems/lane), explicit intermediate BF16 round
 /// before partial RoPE (rope_dims=64) using precise transcendentals (ATT-02 `qsaPrepIdxQ`).
 /// Grid: `(n_q * 128, 1, 1)`, TG: `(128, 1, 1)`.
