@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -345,7 +346,9 @@ def write_project(app: Path, p: Package) -> None:
 
 def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
     # No comma: clang takes one in a path after -Wl as the end of the path.
-    user = work / "users" / p.label.replace(",", "").replace(" ", "-")
+    # Cut, with a hash: the label names every older package, and a file name has 255 bytes at most.
+    name = p.label.replace(",", "").replace(" ", "-")
+    user = work / "users" / f"{name[:60]}-{hashlib.sha256(name.encode()).hexdigest()[:8]}"
     app, home = user / "app", user / "home"
     home.mkdir(parents=True)
     write_project(app, p)
@@ -366,7 +369,10 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
         steps.append(["sh", "-c", f"cp -R .quickpack ../again && chmod -R u+w ../again && cd ../again/{SECTIONS[p.kind]}/{p.name} && rm -rf zig-out && {p.build}"])
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
         alone = cmd[0] in ("sh", "zig")
-        r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        try:
+            r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        except subprocess.TimeoutExpired as late:
+            return False, f"FAIL: {p.label}: {Path(cmd[0]).name} {' '.join(cmd[1:])}: stopped after {late.timeout:.0f} seconds"
         text = (r.stdout + r.stderr).strip()
         if r.returncode == 0:
             # `qpk lock` writes a lock without builds, and --frozen does what the lock says. So only a plain install builds.

@@ -98,9 +98,9 @@ pub const HwTrigAllowlistEntry = struct {
 pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/quickgroup-common/include/qs_kernel.h",
-        .sincos_calls = 8,
+        .sincos_calls = 12,
         .exp2_calls = 7,
-        .reason = "portable backend wrapper definitions (qs_sin/cos/exp2_f32) and the shared softmax rescale (#922)",
+        .reason = "portable backend wrapper definitions (qs_sin/cos/fast_sin/fast_cos/exp2_f32) and the shared softmax rescale (#922)",
     },
     .{
         .rel_path = "packages/quickgroup-ops/kernels/ops_norm_reduce_core.qkh.hpp",
@@ -110,9 +110,9 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     },
     .{
         .rel_path = "packages/quickgroup-fusion/kernels/head_norm_rope_core.qkh.hpp",
-        .sincos_calls = 8,
-        .exp2_calls = 1,
-        .reason = "shared fusion core imported by turbonax (out of scope per #1123)",
+        .sincos_calls = 10,
+        .exp2_calls = 2,
+        .reason = "shared fusion cores imported by turbonax (legacy HeadNormRopeCore #1123 + additive HeadNormRopeMlxCore #2431; legacy removal tracked in #2447)",
     },
     .{
         .rel_path = "packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp",
@@ -1378,6 +1378,8 @@ fn classifyHwTrigIdent(ident: []const u8) ?HwTrigKind {
         std.mem.eql(u8, ident, "__sincosf") or
         std.mem.eql(u8, ident, "qs_sin_f32") or
         std.mem.eql(u8, ident, "qs_cos_f32") or
+        std.mem.eql(u8, ident, "qs_fast_sin_f32") or
+        std.mem.eql(u8, ident, "qs_fast_cos_f32") or
         std.mem.eql(u8, ident, "qs_sin_precise_f32") or
         std.mem.eql(u8, ident, "qs_cos_precise_f32"))
     {

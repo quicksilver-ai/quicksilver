@@ -697,6 +697,11 @@ const rows = [_]Row{
         .what = "a release is incomplete, or its files are not the expected ones",
         .tip = "use another version, or tell its author",
     },
+    .{
+        .names = &.{"InvalidVisibleDevice"},
+        .what = "a GPU visibility variable selects a device that cannot be resolved on this machine",
+        .tip = "unset the variable or use an index the message lists",
+    },
 };
 
 fn findRow(name: []const u8) ?*const Row {

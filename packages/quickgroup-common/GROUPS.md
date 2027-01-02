@@ -22,7 +22,7 @@ Use a group directly in these cases:
 
 ## Install with qpk
 
-`qpk` does not install the kernel groups on their own: they are internal parts of this repository. Use a copy of the repository, as the next section shows.
+Add a kernel group to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs. The next section uses a copy of this repository instead.
 
 ## Run a kernel through the runtime
 

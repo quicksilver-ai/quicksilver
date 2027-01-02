@@ -124,7 +124,11 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
             if (comptime row.direction.isReadable()) {
                 if (comptime row.images.contains(img)) {
                     try std.testing.expect(cfg.isOwnedByLoadedImage(row.id));
-                    try std.testing.expectEqualDeep(qsenv.Config.defaults.get(row.id), cfg.get(row.id));
+                    if (comptime row.preserve_empty) {
+                        try std.testing.expectEqualStrings("", cfg.get(row.id).?);
+                    } else {
+                        try std.testing.expectEqualDeep(qsenv.Config.defaults.get(row.id), cfg.get(row.id));
+                    }
                 } else {
                     try std.testing.expect(!cfg.isOwnedByLoadedImage(row.id));
                 }

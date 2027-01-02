@@ -1,6 +1,6 @@
 .{
     .name = .quickbatch,
-    .version = "0.6.0",
+    .version = "0.6.1",
     .fingerprint = 0x69d5b7f2927af3aa,
     .minimum_zig_version = "0.17.1",
     .paths = .{

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2026 Apple Inc.
+// Parts follow MLX v0.33.0: unary_ops.h, binary_ops.h, fp4.h, fp8.h and nn/layers/activations.py (MIT, see NOTICE). Changes: rewritten as helpers for Metal, CUDA and HIP; all else is Quicksilver-authored.
 // Quicksilver Portable C++14 Kernel Header (Metal MSL 3.2/4.0, CUDA NVRTC/Clang/NVPTX, AMD HIP Wave32/Wave64).
 //
 // Default kernel authoring and #223 fusion hook/loader header for Kernel Groups (#221).
@@ -229,6 +231,8 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_min_u32(qs_u32 a, qs_u32 b) { return metal::min
 QS_FUNC QS_FORCEINLINE qs_u32 qs_max_u32(qs_u32 a, qs_u32 b) { return metal::max(a, b); }
 QS_FUNC QS_FORCEINLINE float  qs_cos_f32(float x) { return metal::cos(x); }
 QS_FUNC QS_FORCEINLINE float  qs_sin_f32(float x) { return metal::sin(x); }
+QS_FUNC QS_FORCEINLINE float  qs_fast_cos_f32(float x) { return metal::fast::cos(x); }
+QS_FUNC QS_FORCEINLINE float  qs_fast_sin_f32(float x) { return metal::fast::sin(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp2_precise_f32(float x) { return metal::precise::exp2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_log2_precise_f32(float x) { return metal::precise::log2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_cos_precise_f32(float x) { return metal::precise::cos(x); }
@@ -653,6 +657,8 @@ QS_FUNC float qs_tanh_f32(float) = delete;
 QS_FUNC float qs_tanh_precise_f32(float) = delete;
 QS_FUNC float qs_cos_f32(float) = delete;
 QS_FUNC float qs_sin_f32(float) = delete;
+QS_FUNC float qs_fast_cos_f32(float) = delete;
+QS_FUNC float qs_fast_sin_f32(float) = delete;
 QS_FUNC float qs_exp2_precise_f32(float) = delete;
 QS_FUNC float qs_log2_precise_f32(float) = delete;
 QS_FUNC float qs_cos_precise_f32(float) = delete;
@@ -718,6 +724,8 @@ QS_FUNC QS_FORCEINLINE float qs_sin_f32(float x) {
     return __builtin_sinf(x);
 #endif
 }
+QS_FUNC QS_FORCEINLINE float qs_fast_cos_f32(float x) { return qs_cos_f32(x); }
+QS_FUNC QS_FORCEINLINE float qs_fast_sin_f32(float x) { return qs_sin_f32(x); }
 QS_FUNC QS_FORCEINLINE float qs_exp2_precise_f32(float x) {
     return qs_exp2_f32(x);
 }

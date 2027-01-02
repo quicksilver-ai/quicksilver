@@ -158,13 +158,27 @@ jobs:
           digests=$(cd "$packed" && shasum -a 256 qpk-*/* qsrv-*/*)
           echo "$digests"
           { echo "${{ matrix.target }}<<DIGESTS"; echo "$digests"; echo DIGESTS; } >> "$GITHUB_OUTPUT"
-      - name: Check the licenses of all files and the source of every package
-        run: scripts/ci/run-test scripts/test-qpk-own-archives.sh
-      - name: Build each package in a project of another repository
+      - name: Pack the ready-built libraries
         run: |
-          # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
-          if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
-          scripts/ci/run-test scripts/test-qpk-other-repository.py --all
+          packages=$(scripts/package-library.sh --list)
+          test -n "$packages"
+          for package in $packages; do
+            scripts/package-library.sh --out-dir "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" "$package" ${{ matrix.target }}
+          done
+      - name: Install the libraries ready-built, and from source with the last public qpk before 0.7.6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Test (a) installs and loads the files packed here. The others compile the source, which is too slow on
+          # GitHub's Mac, so only the two Linux hosts run them.
+          tests=a
+          if [ "$(uname)" = Linux ]; then
+            tests=abcfghi
+            # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          scripts/ci/run-test scripts/test-qpk-library-archives.py --packages "$PWD" --qpk-source "$PWD" --zig "$(command -v zig)" \
+            --archives "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" --old-qpk 0.7.5 --tests "$tests" --side-by-side
       - name: Rehearse binary and source installation
         run: |
           scripts/ci/run-test scripts/test-qpk-installer.sh "$QPK_VERSION" ${{ matrix.target }}
@@ -203,6 +217,12 @@ jobs:
         with:
           name: qsrv-${{ matrix.target }}
           path: ${{ runner.temp }}/packed/qsrv-${{ matrix.target }}
+          if-no-files-found: error
+      # For `qpk publish --asset` of each library. They belong to no release of this workflow.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: libraries-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed/libraries-${{ matrix.target }}
           if-no-files-found: error
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
@@ -250,6 +270,14 @@ jobs:
         run: |
           zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-projects.sh
+      - name: Build each package in a project of another repository
+        run: |
+          # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
+          if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+          scripts/ci/run-test scripts/test-qpk-other-repository.py --all
+      - name: Check the licenses of all files and the source of every package
+        run: |
+          scripts/ci/run-test scripts/test-qpk-own-archives.sh
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:source --event "${{ github.event_name }}"
 
