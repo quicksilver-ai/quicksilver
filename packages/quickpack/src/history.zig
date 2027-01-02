@@ -532,7 +532,10 @@ fn keepUsed(a: Allocator, io: std.Io, slots: *Slots, pids: ?[]const i32, limit_m
             std.debug.print("qpk gc: kept {s}: {f} (process {d}) still uses it\n", .{ slot.path, manifest.ScreenText{ .text = program.name }, program.pid });
         }
         if (!found.complete) {
-            std.debug.print("qpk gc: could not check all running programs, so all older versions stay; run it again later\n", .{});
+            std.debug.print("qpk gc: {s}\n", .{if (pids == null)
+                "this system does not show its running programs, so all older versions stay; if no program uses one, you can delete its folder in " ++ root
+            else
+                "could not check all running programs, so all older versions stay; run it again later"});
             for (unused.items) |slot| slot.keep = true;
             return;
         }

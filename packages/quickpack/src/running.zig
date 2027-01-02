@@ -363,6 +363,7 @@ const darwin = struct {
         folders = 9,
         /// `PROC_PIDREGIONPATHINFO2`: the next region that has a file. It is in the source of XNU, not in the
         /// public header. The public flavor 8 gives every region: 7 s for 958 programs, against 0.3 s.
+        /// `look` asks it only about qpk itself, so it does not see if a macOS refuses it for other programs.
         region = 22,
     };
 
