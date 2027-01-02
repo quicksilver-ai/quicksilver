@@ -3960,6 +3960,77 @@ test "cuda: the pool never hands out a buffer of a pinned graph before the GPU i
     }
 }
 
+/// A pool on a stream of the fake driver.
+const PoolRig = struct {
+    const MemPool = @import("../pool.zig").MemPool;
+    const MemoryLedger = @import("../device_facts.zig").MemoryLedger;
+
+    d: *Device,
+    stream: device.Stream,
+    ledger: MemoryLedger,
+    hc: *HoldContext,
+    pool: MemPool,
+
+    fn init(rig: *PoolRig) !void {
+        rig.d = try FakeDriver.device();
+        rig.stream = fakeStream(&vtable, try streamCreate(rig.d));
+        rig.ledger = MemoryLedger.init(std.math.maxInt(u64));
+        rig.hc = try HoldContext.createForQueue(rig.stream.raw, null, null, null, &rig.ledger);
+        var dev = fakeDevice(&vtable, rig.d);
+        dev.info.backend = .cuda;
+        rig.pool = try MemPool.initWithHoldContext(std.testing.allocator, dev, rig.stream, rig.hc);
+    }
+
+    /// The next buffer of the pool is `slab` again, or not.
+    fn expectReuse(rig: *PoolRig, slab: *Hold, want: bool) !void {
+        const next = try rig.pool.acquire(4096);
+        defer rig.pool.release(next);
+        try std.testing.expectEqual(want, next.buf.ownerHold().? == slab);
+    }
+
+    /// `lost` is a buffer that stays held because nobody could prove that the GPU is done.
+    fn deinit(rig: *PoolRig, lost: ?*Hold) !void {
+        rig.pool.deinit();
+        if (lost) |h| try std.testing.expect(h.releaseGpu());
+        rig.hc.destroy();
+        rig.ledger.deinit();
+        streamRelease(rig.stream.raw);
+        deviceRelease(rig.d);
+        try FakeDriver.expectAllFreed();
+    }
+};
+
+test "cuda (#2488): the pool never hands out a buffer right after a fill or a copy into it" {
+    for ([_]bool{ false, true }) |copy| {
+        var rig: PoolRig = undefined;
+        try rig.init();
+        const host: [16]u8 = @splat(0);
+        const first = try rig.pool.acquire(4096);
+        const slab = first.buf.ownerHold().?;
+        if (copy) try copyH2DAsync(rig.stream, first.buf, 0, &host) else try memsetD8(rig.stream, first.buf, 0, 0, host.len);
+        rig.pool.release(first);
+        try rig.expectReuse(slab, false);
+        try rig.deinit(null);
+    }
+}
+
+test "cuda (#2488): the pool never hands out a buffer again if the wait of copyFromHost or copyToHost failed" {
+    for ([_]bool{ false, true }) |to_host| {
+        var rig: PoolRig = undefined;
+        try rig.init();
+        var host: [16]u8 = @splat(0);
+        const first = try rig.pool.acquire(4096);
+        const slab = first.buf.ownerHold().?;
+        FakeDriver.stream_sync_status = 700;
+        const result = if (to_host) first.buf.copyToHost(rig.stream, &host, 0) else first.buf.copyFromHost(rig.stream, 0, &host);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, result);
+        rig.pool.release(first);
+        try rig.expectReuse(slab, false);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, slab.waitForReuse());
+        try rig.deinit(slab);
+    }
+}
+
 test "cuda: a graph is not pinned if one of its buffers cannot take another hold, and no hold is left behind" {
     const Keep = struct {
         fn drop(_: *Hold) void {}
