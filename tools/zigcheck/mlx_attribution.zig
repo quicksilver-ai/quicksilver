@@ -4,9 +4,11 @@
 //! Enforces repository invariants with zero extra filesystem I/O (consuming files already
 //! collected during `walk.zig`'s single directory walk; root `build.zig.zon` `.paths` is
 //! owned solely by `ZC-ZON-PATHS`):
-//! 1. Every Metal kernel file (`.metal`, `.qk.hpp`, `.qkh.hpp`, `kernels/**/*.h`) that
+//! 1. Every kernel file and header of a package (`.metal`, `.qk.hpp`, `.qkh.hpp`, `.h`) that
 //!    includes or names an upstream MLX kernel file (or has a `qs_mlx_*` filename) carries
 //!    an Apple Inc. copyright + MIT attribution header in its top 15 lines.
+//!    A package with such a file says `MIT` in its `license:` and has a `NOTICE` with the
+//!    license of MLX, because users install it without the files at the repository root.
 //! 2. Root `LICENSE` and `THIRD-PARTY-MLX.txt` exist and are non-empty, `packages/quickpack/qpk-paths.tsv`
 //!    lists both in every required section, and bundled Python wheel copies match root byte-for-byte.
 
@@ -73,28 +75,40 @@ fn isGenericMlxBasename(name: []const u8) bool {
     return false;
 }
 
-/// Returns true for Metal/kernel files audited for MLX attribution headers.
+/// Returns true for the kernel files and headers that are audited for MLX attribution headers.
 pub fn isAuditedMetalFile(rel_path: []const u8) bool {
     if (std.mem.indexOf(u8, rel_path, "/reference/") != null) return false;
     // Host-only C++ test-harness interface stubs for compiling MLX's compile oracle (not Metal, not shipped).
     if (std.mem.indexOf(u8, rel_path, "compile_oracle/") != null) return false;
     if (std.mem.startsWith(u8, rel_path, "packages/quicksilver-core/c/")) return false;
     if (std.mem.startsWith(u8, rel_path, "packages/mlx_stock_metal/")) return false;
+    if (!std.mem.startsWith(u8, rel_path, "packages/")) return false;
 
-    const under_kernel_roots =
-        std.mem.startsWith(u8, rel_path, "packages/quickgroup-") or
-        std.mem.startsWith(u8, rel_path, "packages/quickmlx/") or
-        std.mem.startsWith(u8, rel_path, "packages/quicksilver-core/");
-    if (!under_kernel_roots) return false;
-
-    if (std.mem.endsWith(u8, rel_path, ".metal") or
-        std.mem.endsWith(u8, rel_path, ".qk.hpp") or
-        std.mem.endsWith(u8, rel_path, ".qkh.hpp"))
-    {
-        return true;
+    for ([_][]const u8{ ".metal", ".qk.hpp", ".qkh.hpp", ".h" }) |extension| {
+        if (std.mem.endsWith(u8, rel_path, extension)) return true;
     }
-    if (std.mem.endsWith(u8, rel_path, ".h") and std.mem.indexOf(u8, rel_path, "/kernels/") != null) {
-        return true;
+    return false;
+}
+
+/// The folder of the package, with its `/`, if `rel_path` is the manifest of one.
+fn packageOfManifest(rel_path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, rel_path, "packages/") or !std.mem.endsWith(u8, rel_path, "/quickpack.yaml")) return null;
+    return rel_path[0 .. rel_path.len - "quickpack.yaml".len];
+}
+
+fn declaresMit(manifest: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, manifest, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "  license:")) return containsToken(line, "MIT");
+    }
+    return false;
+}
+
+fn hasMlxNotice(files: []const walk.WalkedFile, package: []const u8) bool {
+    for (files) |f| {
+        if (!std.mem.startsWith(u8, f.rel_path, package) or !std.mem.eql(u8, f.rel_path[package.len..], "NOTICE")) continue;
+        return std.mem.indexOf(u8, f.bytes, "Apple Inc.") != null and
+            std.mem.indexOf(u8, f.bytes, "Permission is hereby granted, free of charge") != null;
     }
     return false;
 }
@@ -107,7 +121,8 @@ pub fn isVendoredMlxKernelPath(rel_path: []const u8) bool {
 
 /// Returns true if `walk.zig` should read `rel_path` into the attribution file list.
 pub fn wantsFileBytes(rel_path: []const u8) bool {
-    if (isAuditedMetalFile(rel_path)) return true;
+    if (isAuditedMetalFile(rel_path) or packageOfManifest(rel_path) != null) return true;
+    if (std.mem.startsWith(u8, rel_path, "packages/") and std.mem.endsWith(u8, rel_path, "/NOTICE")) return true;
     for (REQUIRED_PACKAGING_PATHS) |req| {
         if (std.mem.eql(u8, rel_path, req)) return true;
     }
@@ -222,19 +237,36 @@ pub fn checkFiles(
     has_bindings_python: bool,
     report: *root.Report,
 ) !void {
-    // 1. Audit Metal/kernel files that include or name an MLX kernel file.
+    // 1. Audit the kernel files and headers that include or name an MLX kernel file.
     for (files) |f| {
         if (!isAuditedMetalFile(f.rel_path)) continue;
         if (findMlxReference(f.rel_path, f.bytes, mlx_kernel_names)) |reason| {
             if (!hasAppleMlxHeader(f.bytes)) {
                 const msg = try std.fmt.allocPrint(
                     allocator,
-                    "Metal file references MLX kernel ({s}) without an Apple Inc. MIT copyright header in its top 15 lines",
+                    "kernel file references MLX kernel ({s}) without an Apple Inc. MIT copyright header in its top 15 lines",
                     .{reason},
                 );
                 defer allocator.free(msg);
                 try report.addFinding(allocator, f.rel_path, 1, 1, ROW_ID, msg, f.rel_path);
             }
+        }
+    }
+
+    for (files) |manifest| {
+        const package = packageOfManifest(manifest.rel_path) orelse continue;
+        for (files) |f| {
+            if (!std.mem.startsWith(u8, f.rel_path, package) or !isAuditedMetalFile(f.rel_path)) continue;
+            if (findMlxReference(f.rel_path, f.bytes, mlx_kernel_names) == null) continue;
+            if (declaresMit(manifest.bytes) and hasMlxNotice(files, package)) break;
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "'{s}' follows MLX, so its package needs `license: Apache-2.0 AND MIT` and a NOTICE with the MIT license of Apple Inc.",
+                .{f.rel_path},
+            );
+            defer allocator.free(msg);
+            try report.addFinding(allocator, manifest.rel_path, 1, 1, ROW_ID, msg, package);
+            break;
         }
     }
 
@@ -424,6 +456,47 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
     }
 }
 
+test "MLX-ATTR: a header outside kernels/ counts, and its package needs the MIT license and a NOTICE" {
+    const a = std.testing.allocator;
+    const names = [_][]const u8{"binary_ops.h"};
+    const base = makeMinimalCleanFiles("Apache-2.0\n", "MIT Apple Inc.\n");
+    const plain = "// SPDX-License-Identifier: Apache-2.0\n// Max as in MLX binary_ops.h\n";
+    const named = "// Copyright © 2023-2024 Apple Inc.\n// Max as in MLX binary_ops.h (MIT)\n";
+    const both = "package:\n  name: p\n  license: Apache-2.0 AND MIT\n";
+    const notice = "Copyright © 2023-2026 Apple Inc.\nPermission is hereby granted, free of charge, to any person\n";
+    const Case = struct { header: []const u8, license: []const u8, notice: ?[]const u8, found: ?enum { header, package } };
+    for ([_][]const u8{ "packages/quickgroup-common/include/qs_math.h", "packages/qs_nonfinite/qs_nonfinite.h" }) |header| {
+        const package = header[0 .. std.mem.indexOfScalarPos(u8, header, "packages/".len, '/').? + 1];
+        const manifest = try std.fmt.allocPrint(a, "{s}quickpack.yaml", .{package});
+        defer a.free(manifest);
+        const notice_path = try std.fmt.allocPrint(a, "{s}NOTICE", .{package});
+        defer a.free(notice_path);
+        for ([_][]const u8{ header, manifest, notice_path }) |path| try std.testing.expect(wantsFileBytes(path));
+
+        for ([_]Case{
+            .{ .header = named, .license = both, .notice = notice, .found = null },
+            .{ .header = plain, .license = both, .notice = notice, .found = .header },
+            .{ .header = named, .license = "package:\n  license: Apache-2.0\n", .notice = notice, .found = .package },
+            .{ .header = named, .license = both, .notice = null, .found = .package },
+            .{ .header = named, .license = both, .notice = "Copyright © 2026 Somebody else\n", .found = .package },
+            // A package without code from MLX needs neither.
+            .{ .header = "// Quicksilver's own max\n", .license = "package:\n  license: Apache-2.0\n", .notice = null, .found = null },
+        }) |case| {
+            var files: std.ArrayListUnmanaged(walk.WalkedFile) = .empty;
+            defer files.deinit(a);
+            try files.appendSlice(a, &base);
+            try files.append(a, .{ .rel_path = @constCast(header), .bytes = @constCast(case.header) });
+            try files.append(a, .{ .rel_path = manifest, .bytes = @constCast(case.license) });
+            if (case.notice) |text| try files.append(a, .{ .rel_path = notice_path, .bytes = @constCast(text) });
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            try checkFiles(a, files.items, &names, true, &rep);
+            try std.testing.expectEqual(@as(usize, if (case.found == null) 0 else 1), rep.findings.items.len);
+            if (case.found) |found| try std.testing.expectEqualStrings(if (found == .header) header else manifest, rep.findings.items[0].path);
+        }
+    }
+}
+
 test "error-path: checkCopiedLicenseFile" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
@@ -453,6 +526,10 @@ test "error-path: checkFiles" {
             try files.append(a, .{
                 .rel_path = @constCast("packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp"),
                 .bytes = @constCast("// Matches sdpa_vector.h\n"),
+            });
+            try files.append(a, .{
+                .rel_path = @constCast("packages/quickgroup-ops/quickpack.yaml"),
+                .bytes = @constCast("package:\n  license: Apache-2.0\n"),
             });
             var rep: root.Report = .{};
             defer rep.deinit(a);
