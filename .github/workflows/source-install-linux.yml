@@ -88,10 +88,10 @@ jobs:
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Use the Python version of macOS
         if: inputs.python39
-        run: |
-          folder=$(ls -d "$RUNNER_TOOL_CACHE"/Python/3.9.*/*/bin)
-          "$folder/python3" --version
-          echo "$folder" >> "$GITHUB_PATH"
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.9'
+      - run: python3 --version
       - name: The table of the tests is right
         if: ${{ hashFiles('packages-source/scripts/test-qpk-library-archives.py') != '' }}
         working-directory: packages-source
