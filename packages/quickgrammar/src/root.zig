@@ -3,8 +3,8 @@
 //! JSON output: which tokens a model may choose next, so that its answer is JSON of a given schema.
 
 const std = @import("std");
-pub const token_mask = @import("sushi/token_mask.zig");
-pub const json_schema = @import("sushi/json_schema.zig");
+// Private: a grammar of a schema that `Schema.parse` did not check can recurse without end.
+const token_mask = @import("sushi/token_mask.zig");
 const constraint = @import("constraint.zig");
 
 pub const Detail = constraint.Detail;
