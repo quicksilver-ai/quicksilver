@@ -43,6 +43,10 @@ on:
       source_packages:
         description: Only install these packages of packages_ref from local releases with the public qpk, and compile them
         default: ''
+      python39:
+        description: For library_archives, use Python 3.9 as on macOS
+        type: boolean
+        default: false
       unit_tests:
         description: Only run the unit tests of quickdevice and quickpack of this commit, on Linux x86_64
         default: ''
@@ -82,6 +86,12 @@ jobs:
         run: |
           bash scripts/ci/install-zig.sh ${{ matrix.target }}
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Use the Python version of macOS
+        if: inputs.python39
+        run: |
+          folder=$(ls -d "$RUNNER_TOOL_CACHE"/Python/3.9.*/*/bin)
+          "$folder/python3" --version
+          echo "$folder" >> "$GITHUB_PATH"
       - name: The table of the tests is right
         if: ${{ hashFiles('packages-source/scripts/test-qpk-library-archives.py') != '' }}
         working-directory: packages-source
