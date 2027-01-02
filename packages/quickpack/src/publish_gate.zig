@@ -27,6 +27,7 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const semver = @import("semver.zig");
 const store = @import("store.zig");
+const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -962,6 +963,30 @@ pub const CommitDeps = struct {
         self.arena.deinit();
     }
 };
+
+/// Every user of a release gets the packages that it needs from the publishers that its author meant.
+pub fn requireNamedKeys(name: []const u8, own_repo: []const u8, deps: []const manifest.DepSpec) error{PublisherKeyMissing}!void {
+    for (deps) |*dep| {
+        if (!trust.needsNamedKey(dep, own_repo)) continue;
+        std.debug.print(
+            "qpk publish: {s}: '{s}' is from another publisher, and a version chooses it, so {s} must say which key signs it: add `publisher_key: ssh-ed25519 AAAA...` to its entry and `schema: 2` at the top of the file. Get the key from the publisher, not only from the release. If you trust it already, {f} writes both\n",
+            .{ name, dep.name, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .add }}) },
+        );
+        return error.PublisherKeyMissing;
+    }
+}
+
+test "error-path: requireNamedKeys" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  child:\n    source: github\n    repo: bob/child\n    version: ^1.0.0\n");
+            defer m.deinit();
+            try requireNamedKeys("app", "bob/app", m.deps.items);
+            try std.testing.expectError(error.PublisherKeyMissing, requireNamedKeys("app", "alice/app", m.deps.items));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
 
 /// Reads what `name` takes from its own commit, whose files are in `commit_fd`. Each package must be one
 /// that an install accepts later: it may be published, and its version fits every range that names it.

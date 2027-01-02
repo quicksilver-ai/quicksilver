@@ -899,8 +899,9 @@ fx_foreign="$work/fx-foreign-dep"
 cp -R "$fx_repo" "$fx_foreign"
 python3 -c '
 p = "'"$fx_foreign"'/packages/quickpack/quickpack.yaml"
-t = open(p).read().replace("repo: quicksilver-ai/quicksilver", "repo: foreign-org/other-repo", 1)
-open(p, "w").write(t)
+t = open(p).read().replace("repo: quicksilver-ai/quicksilver", "repo: foreign-org/other-repo\n    publisher_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f", 1)
+assert not t.startswith("schema:") and "publisher_key:" in t
+open(p, "w").write("schema: 2\n" + t)
 '
 git -C "$fx_foreign" add packages/quickpack/quickpack.yaml
 git -C "$fx_foreign" commit -q --no-gpg-sign -m "foreign repo dep"

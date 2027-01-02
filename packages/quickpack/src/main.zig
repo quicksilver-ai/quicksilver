@@ -378,6 +378,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     try manifest_edit.putDep(allocator, &m, &dep, explicit_build != null);
     dep_owned = false;
+    // For a key that the user accepted, so that whoever takes this package gets the same one.
+    try trust.nameTrustedKeys(allocator, m.findDep(dep_name).?, publishers.known.entries);
     const proposed = try manifest_edit.proposeAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     if (no_install) {
@@ -2962,6 +2964,7 @@ fn validatePublishPackage(
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
     const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .kind = m.package_kind orelse .lib, .name = m.name, .deps = m.deps.items };
+    if (origin_slug) |own| try publish_gate.requireNamedKeys(m.name, own, m.deps.items);
 
     // A supplied archive brings the packages of its repository itself.
     var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
@@ -5085,6 +5088,24 @@ fn cmdTrustList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     for (entries) |e| {
         try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\t{s}\t{s}\n", .{ e.owner, e.key_type, e.fingerprint });
     }
+    const revoked = trust.loadRevokedKeys(ctx.gpa, ctx.cli_env.homeEnv()) catch |err| {
+        std.debug.print("qpk trust: failed to read {s} ({s})\n", .{ trust.REVOKED_KEYS_FILE_NAME, @errorName(err) });
+        return err;
+    };
+    defer ctx.gpa.free(revoked);
+    for (revoked) |*fp| try writeStdoutFmt(ctx.gpa, ctx.io, "(revoked)\t-\t{s}\n", .{fp});
+}
+
+fn cmdTrustRevoke(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
+    const fp = parsed.positional(0).?;
+    const added = trust.revokeKey(ctx.gpa, ctx.cli_env.homeEnv(), fp) catch |err| {
+        switch (err) {
+            trust.Error.InvalidTrustOverride => std.debug.print("qpk trust: '{s}' is not the fingerprint of a key (expected SHA256:<base64>, as {f} shows it)\n", .{ fp, command_text.text(.user, &.{.{ .id = .trust_list }}) }),
+            else => std.debug.print("qpk trust: failed to revoke the key ({s})\n", .{@errorName(err)}),
+        }
+        return err;
+    };
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}\n", .{ if (added) "revoked" else "already revoked", fp });
 }
 
 fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
@@ -5484,6 +5505,7 @@ fn runCommand(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         .trust_add => cmdTrustAdd(ctx, parsed),
         .trust_list => cmdTrustList(ctx, parsed),
         .trust_remove => cmdTrustRemove(ctx, parsed),
+        .trust_revoke => cmdTrustRevoke(ctx, parsed),
         .key_generate => cmdKeyGenerate(ctx, parsed),
         .key_select => cmdKeySelect(ctx, parsed),
         .key_list => cmdKeyList(ctx, parsed),

@@ -92,6 +92,7 @@ scripts/test-qpk-patches.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.ym
 scripts/test-qpk-prebuilt-local-smoke.py	manual	-	quickpack	Release rehearsal on an Apple Silicon Mac: ready-built packages install from a local release folder without Zig or Xcode
 scripts/test-qpk-projects.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-publish-release.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
+scripts/test-qpk-publisher-keys.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-release-dry-run.sh	ci:ci.yml:quickpack-release-linux,ci:release-qpk.yml:stage	always	quickpack	-

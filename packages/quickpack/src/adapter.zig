@@ -1325,6 +1325,8 @@ pub fn asksForChange(dep: *const manifest.DepSpec, f: manifest.DepField) bool {
         .archive_limits => false,
         .version, .rev, .ref_from_default, .optional, .source_only, .path_anchored, .local_files => false,
         .files_from, .unusable_file, .size, .size_bytes, .citation, .bibtex, .endpoints => false,
+        // Who signs a release. The files of the closure come from the release of the package itself.
+        .publisher_keys => false,
     };
 }
 
@@ -1447,7 +1449,7 @@ fn dropBuildNeighbours(
             continue;
         }
         const same = std.mem.eql(u8, &try manifest.baseIdentityDigest(a, first), &try manifest.baseIdentityDigest(a, dep)) and
-            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev);
+            optionalEql(first.version, dep.version) and optionalEql(first.rev, dep.rev) and sameKeys(first, dep);
         if (!same) {
             std.debug.print("qpk: packages in the closure of '{s}' ask for different sources of '{s}'\n", .{ m.name, dep.name });
             return error.InvalidAdapter;
@@ -1466,6 +1468,17 @@ fn dropBuildNeighbours(
         var twice = m.deps.orderedRemove(k);
         twice.deinit(a);
     }
+}
+
+/// Whether both name the same keys, or neither names one.
+fn sameKeys(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
+    if (x.publisher_keys.items.len != y.publisher_keys.items.len) return false;
+    for (x.publisher_keys.items) |key| {
+        for (y.publisher_keys.items) |other| {
+            if (std.mem.eql(u8, key, other)) break;
+        } else return false;
+    }
+    return true;
 }
 
 /// Makes `dep` cover the endpoints of `other` too.
