@@ -30,6 +30,8 @@ const READBACK_NAMES = [_]root.NameMatcher{
     .{ .exact = "createNewFile" },
     .{ .exact = "writeFileDurable" },
     .{ .exact = "writeLockOnly" },
+    .{ .exact = "appendChunks" },
+    .{ .exact = "writePidLine" },
 };
 
 fn unchecked(comptime file: []const u8, comptime decl: []const u8, comptime name: []const u8, comptime count: u32, comptime reason: []const u8) root.Allow {
@@ -48,7 +50,8 @@ const READBACK_LOCKS = [_]root.Allow{
     unchecked("fetcher.zig", "installTransactional", "writeFileDurable", 1, "the receipt, which is read from the staged store before it is published"),
     unchecked("fetcher.zig", "publishStage", "writeFileDurable", 2, "the lock, which its callers have read or `Lockfile.fileTextAlloc` has read back; the old lock, byte for byte"),
     unchecked("fetcher.zig", "rollback", "writeFileDurable", 1, "the present lock, byte for byte"),
-    unchecked("history.zig", "displaced", "writeFileDurable", 1, "a digest in hex"),
+    unchecked("project_lock.zig", "acquireWrite", "writePidLine", 1, "a process number, which only a message shows"),
+    unchecked("history.zig", "displaced","writeFileDurable", 1, "a digest in hex"),
     unchecked("history.zig", "passOn", "writeFileDurable", 1, "only whether the file is there counts"),
     unchecked("history.zig", "writePointer", "writeFileDurable", 1, "the name of a folder that qpk made, or that `validId` has accepted"),
     unchecked("history.zig", "drop", "writeFileDurable", 1, "the name of a folder that `validId` has accepted"),
@@ -1688,6 +1691,7 @@ test "live row QPK-READBACK-1 (#2362): a new writer needs a check or a row with 
         .{ .path = "packages/quickdevice/src/resolve.zig", .decl = "saveBackendChoice", .call = "replaceFile", .findings = 1 },
         .{ .path = "packages/quickpack/src/receipt.zig", .decl = "write", .call = "createNewFile", .findings = 1 },
         .{ .path = "packages/quickpack/src/receipt.zig", .decl = "write", .call = "writeFileDurable", .findings = 1 },
+        .{ .path = "packages/quickpack/src/receipt.zig", .decl = "write", .call = "appendChunks", .findings = 1 },
         .{ .path = "packages/quickpack/src/config.zig", .decl = "writeConfig", .call = "replaceVerifiedFile", .findings = 0 },
         .{ .path = "packages/quickpack/src/approval.zig", .decl = "check", .call = "replaceFile", .findings = 0 },
         .{ .path = "packages/quickserve/src/bench.zig", .decl = "write", .call = "replaceFile", .findings = 0 },

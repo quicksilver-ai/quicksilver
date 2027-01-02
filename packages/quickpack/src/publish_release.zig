@@ -600,6 +600,8 @@ const ReleaseJsonCheck = struct {
     }
 
     fn sameAsset(want: *const AssetSpec, got: *const release_fetch.MetadataAsset) bool {
+        // A new field that an install reads must be compared here; then raise the number.
+        comptime std.debug.assert(@typeInfo(release_fetch.MetadataAsset).@"struct".field_names.len == 14);
         if (got.has_unknown_constraint or got.is_prebuilt != (want.kind == .prebuilt) or !std.mem.eql(u8, &want.sha256, &got.sha256)) return false;
         const same = manifest_edit.same;
         if (!same(want.os, got.os) or !same(want.arch, got.arch) or !same(want.min_os, got.min_os) or !same(want.backend, got.backend)) return false;

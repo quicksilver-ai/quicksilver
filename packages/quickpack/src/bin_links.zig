@@ -150,7 +150,10 @@ fn refuseControlBytes(path: []const u8) error{InvalidHome}!void {
 
 /// Single-owner audited `.typed` anchor for the user command bin directory
 /// (`QPK_INSTALL_DIR` or `$HOME/.local/bin`). Enforces the shared absolute-path rule.
-fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!?BinAnchor {
+/// - `link`: makes the folder if it is missing.
+/// - `link_later`: a check before a change that will link there. Null if the folder is missing.
+/// - `look`: the same for a command that only removes links, so it takes every path.
+fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, use: enum { link, link_later, look }) Error!?BinAnchor {
     if (home_env.install_dir) |raw_dir| {
         if (raw_dir.len > 0 and !std.fs.path.isAbsolute(raw_dir)) {
             std.debug.print("qpk: QPK_INSTALL_DIR must be an absolute path (got '{s}')\n", .{raw_dir});
@@ -169,9 +172,9 @@ fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!
         std.debug.print("qpk: command bin directory must be an absolute path (got '{s}')\n", .{bin_path});
         return error.InvalidHome;
     }
-    try refuseControlBytes(bin_path);
+    if (use != .look) try refuseControlBytes(bin_path);
 
-    if (create) {
+    if (use == .link) {
         var dir = fsopen.makeDirBeneath(a, fsopen.CWD, bin_path, .{
             .source = .typed,
             .max_bytes = 0,
@@ -191,7 +194,7 @@ fn openBinDir(a: Allocator, home_env: home_env_mod.HomeEnv, create: bool) Error!
             errdefer dir.close();
             const canon = try canonicalPathOrDup(a, bin_path);
             errdefer a.free(canon);
-            try refuseControlBytes(canon);
+            if (use != .look) try refuseControlBytes(canon);
             return .{ .bin_path = bin_path, .canon_bin_path = canon, .dir = dir };
         }
         a.free(bin_path);
@@ -667,7 +670,7 @@ pub fn syncPackageBins(
     defer a.free(pkg_prefix);
 
     const has_bins = if (pkg_manifest_opt) |pm| pm.bin.count() > 0 else false;
-    var anchor_opt = try openBinDir(a, home_env, has_bins);
+    var anchor_opt = try openBinDir(a, home_env, if (has_bins) .link else .look);
     defer if (anchor_opt) |*anc| anc.deinit(a);
 
     var ledger = try loadLedgerAlloc(a, global_dir);
@@ -1038,7 +1041,7 @@ pub fn ensureBinDirOnPath(
     cli_no_modify_path: bool,
 ) Error!void {
     const user_path = home_env.path orelse return;
-    var anchor = (try openBinDir(a, home_env, true)) orelse return;
+    var anchor = (try openBinDir(a, home_env, .link)) orelse return;
     defer anchor.deinit(a);
 
     const home_opt: ?[]const u8 = if (home_env.home) |h|
@@ -1374,7 +1377,7 @@ pub fn validateStagedGlobalBins(
         if (pm.bin.count() == 0) continue;
 
         if (!anchor_loaded) {
-            anchor_opt = try openBinDir(a, home_env, false);
+            anchor_opt = try openBinDir(a, home_env, .link_later);
             anchor_loaded = true;
         }
         if (!ledger_loaded) {
@@ -1489,7 +1492,7 @@ pub fn reconcileGlobalBins(
     }
 
     const has_desired = loaded_manifests.items.len > 0;
-    var anchor_opt = try openBinDir(a, home_env, has_desired);
+    var anchor_opt = try openBinDir(a, home_env, if (has_desired) .link else .look);
     defer if (anchor_opt) |*anc| anc.deinit(a);
     if (anchor_opt) |*anc| try unlinkUnfinished(a, anc.dir.fd, anc.bin_path, store_prefix, canon_store_prefix);
 
@@ -1918,7 +1921,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
         syncPackageBins(a, .{ .install_dir = "rel/bin" }, global_dir, .lib, "pkg-a", &pm_a_v2),
     );
 
-    // A folder that does not fit in one line of the ledger is refused before it is made or anything is linked (#2362).
+    // A folder that does not fit in one line of the ledger is refused before anything is linked (#2362).
     for ([_][]const u8{ "a\nb", "a\tb", "ab\r" }, [_][]const u8{ "plain1", "plain2", "plain3" }) |name, link| {
         const odd = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, name });
         defer a.free(odd);
@@ -1936,6 +1939,12 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
             error.InvalidHome,
             syncPackageBins(a, .{ .home = root_abs, .install_dir = plain }, global_dir, .lib, "pkg-a", &pm_a_v2),
         );
+        // A package without commands links nothing, so it takes the folder; the check before an install does not.
+        for ([_][]const u8{ odd, plain }) |dir| {
+            const env: home_env_mod.HomeEnv = .{ .home = root_abs, .install_dir = dir };
+            _ = try syncPackageBins(a, env, global_dir, .lib, "pkg-without-bins", null);
+            try std.testing.expectError(error.InvalidHome, openBinDir(a, env, .link_later));
+        }
     }
 
     // 10. Dirty marker round-trip and reconcileGlobalBins against empty roots
@@ -1987,7 +1996,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
             pm_arg: *const manifest.Manifest,
             p_env: []const u8,
         ) !void {
-            if (try openBinDir(alloc, env_arg, true)) |*anc| {
+            if (try openBinDir(alloc, env_arg, .link)) |*anc| {
                 var mut_anc = anc.*;
                 defer mut_anc.deinit(alloc);
                 var led = try loadLedgerAlloc(alloc, gdir);

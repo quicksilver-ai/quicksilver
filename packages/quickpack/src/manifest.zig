@@ -2454,12 +2454,7 @@ pub const Manifest = struct {
         const again = try back.serializeFor(a, use, true);
         defer a.free(again);
         if (std.mem.eql(u8, text, again)) return null;
-        var want = std.mem.splitScalar(u8, text, '\n');
-        var got = std.mem.splitScalar(u8, again, '\n');
-        const line = while (want.next()) |line| {
-            if (!std.mem.eql(u8, line, got.next() orelse "")) break line;
-        } else "";
-        return try std.fmt.allocPrint(a, "mean the same (at '{f}')", .{ScreenText{ .text = std.mem.trim(u8, line, " ") }});
+        return try std.fmt.allocPrint(a, "mean the same (at '{f}')", .{ScreenText{ .text = firstOtherLine(text, again) }});
     }
 
     /// The project text that a lock's resolution digest covers. A package field that does not
@@ -2778,6 +2773,16 @@ pub const Manifest = struct {
         return aw.toOwnedSlice();
     }
 };
+
+/// The first line of `text` that `again` does not have in the same place, for a message.
+fn firstOtherLine(text: []const u8, again: []const u8) []const u8 {
+    var want = std.mem.splitScalar(u8, text, '\n');
+    var got = std.mem.splitScalar(u8, again, '\n');
+    while (want.next()) |line| {
+        if (!std.mem.eql(u8, line, got.next() orelse "")) return std.mem.trim(u8, line, " ");
+    }
+    return "";
+}
 
 /// The check of `fsopen.replaceVerifiedFile` for text from `Manifest.serialize`, which the reader of
 /// `ADAPTED_MANIFEST_FILE` must read back as the same manifest.
@@ -5860,22 +5865,23 @@ pub const Lockfile = struct {
     }
 
     /// The text that a command writes into `quickpack.lock`. A command gets it before it changes the
-    /// installed files. It is an error if qpk cannot read this text back as the same lock.
+    /// installed files. `LockNotReadBack`: qpk cannot write the lock, or not read it back as the same one.
+    /// That is never `InvalidLockfile`, whose advice is about the file on the disk, and that file is good.
     pub fn fileTextAlloc(self: *const Lockfile, allocator: Allocator) ![]u8 {
-        const text = try self.serialize(allocator);
+        const text = self.serialize(allocator) catch |err| return if (err == error.InvalidLockfile) error.LockNotReadBack else err;
         errdefer allocator.free(text);
         var where: LockDiagnostic = .{ .scope = null };
         var back = decodeForReaderPolicy(allocator, text, false, &where) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s}, at '{f}')\n", .{ LOCK_FILE, @errorName(err), ScreenText{ .text = where.package() orelse "" } });
-            return error.InvalidLockfile;
+            std.debug.print("qpk: {s} is not changed: the new one would not be readable (package '{f}': {s})\n", .{ LOCK_FILE, ScreenText{ .text = where.package() orelse "unknown" }, @errorName(err) });
+            return error.LockNotReadBack;
         };
         defer back.deinit();
         const again = try back.serialize(allocator);
         defer allocator.free(again);
         if (std.mem.eql(u8, text, again)) return text;
-        std.debug.print("qpk: nothing changed: the new {s} would not mean the same\n", .{LOCK_FILE});
-        return error.InvalidLockfile;
+        std.debug.print("qpk: {s} is not changed: the new one would not mean the same (at '{f}')\n", .{ LOCK_FILE, ScreenText{ .text = firstOtherLine(text, again) } });
+        return error.LockNotReadBack;
     }
 
     pub fn generateNotices(
@@ -6180,8 +6186,13 @@ test "error-path: Lockfile.fileTextAlloc" {
     for ([_][]const u8{ &long, "v1 0" }) |tag| {
         try setOptDup(gpa, &lf.sections.items[0].entries.items[0].tag, tag);
         gpa.free(try lf.serialize(gpa));
-        try std.testing.expectError(error.InvalidLockfile, lf.fileTextAlloc(gpa));
+        try std.testing.expectError(error.LockNotReadBack, lf.fileTextAlloc(gpa));
     }
+    // A section that the writer itself refuses.
+    lf.sections.items[0].resolution = @splat('x');
+    try std.testing.expectError(error.InvalidLockfile, lf.serialize(gpa));
+    try std.testing.expectError(error.LockNotReadBack, lf.fileTextAlloc(gpa));
+    try std.testing.expectEqualStrings("b", firstOtherLine("a\n  b\nc", "a\n  x\nc"));
 }
 
 test "Q1 distinguishes v4 locks from legacy v1, v2, and v3" {
