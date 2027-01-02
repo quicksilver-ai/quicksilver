@@ -966,21 +966,6 @@ fn reportApiHttpFailure(repo_slug: []const u8, resp: HttpResponse) void {
     );
 }
 
-fn printGithubApiProcessFailure(context: []const u8, url: []const u8, status: tools.Status, stderr_bytes: []const u8) void {
-    switch (status) {
-        .exited => |code| std.debug.print("qpk: {s}: curl '{s}' exited with code {d}\n", .{ context, url, code }),
-        .signaled => |sig| std.debug.print("qpk: {s}: curl '{s}' terminated by signal {d}\n", .{ context, url, sig }),
-        .timed_out => std.debug.print("qpk: {s}: curl '{s}' timed out\n", .{ context, url }),
-        .stopped => |sig| std.debug.print("qpk: {s}: curl '{s}' stopped by signal {d}\n", .{ context, url, sig }),
-        .unknown => |raw| std.debug.print("qpk: {s}: curl '{s}' terminated unexpectedly (status {d})\n", .{ context, url, raw }),
-    }
-    const trimmed = std.mem.trim(u8, stderr_bytes, " \t\r\n");
-    if (trimmed.len > 0) {
-        std.debug.print("{s}\n", .{trimmed});
-    }
-    if (tools.failureAdvice("curl", status, stderr_bytes)) |advice| std.debug.print("{s}\n", .{advice});
-}
-
 /// Runs a `.github_api` `curl` request and always reports the context, URL, failure
 /// reason/exit status, and stderr tail before returning `error.CommandFailed`.
 fn runGithubApiAlloc(
@@ -990,22 +975,17 @@ fn runGithubApiAlloc(
     url: []const u8,
     tool_env: tools.EnvLookup,
 ) Error!tools.RunResult {
-    var res = tools.run(a, io, .github_api, .{
+    return tools.runRequired(a, io, .github_api, .{
         .url = url,
         .env_lookup = tool_env,
-    }) catch |err| switch (err) {
+    }, "qpk: {s}: curl '{s}' failed", .{ context, url }) catch |err| switch (err) {
         tools.Error.OutOfMemory => return error.OutOfMemory,
+        tools.Error.Exited => return error.CommandFailed,
         else => {
             std.debug.print("qpk: {s}: curl '{s}' failed ({s})\n", .{ context, url, @errorName(err) });
             return error.CommandFailed;
         },
     };
-    if (res.status != .exited or res.status.exited != 0) {
-        printGithubApiProcessFailure(context, url, res.status, res.stderr);
-        res.deinit(a);
-        return error.CommandFailed;
-    }
-    return res;
 }
 
 fn slugOwner(slug: []const u8) ?[]const u8 {

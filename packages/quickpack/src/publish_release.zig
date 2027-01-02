@@ -121,6 +121,7 @@ pub const Error = error{
     ConfirmationRequired,
     DirtyWorktree,
     NotOnDefaultBranch,
+    RemoteQueryFailed,
     GhNotAvailable,
     TagMoved,
     UnsignedTag,
@@ -221,15 +222,11 @@ fn releasedCommitsAlloc(
         try args.append(a, try std.fmt.allocPrint(a, "refs/tags/{s}", .{dep.tag}));
         try args.append(a, try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{dep.tag}));
     }
-    const tags = tools.run(a, io, .git_publish_remote, .{
+    const tags = tools.runRequired(a, io, .git_publish_remote, .{
         .git_dir = worktree_top,
         .git_args = args.items,
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    if (!runOk(tags)) {
-        std.debug.print("qpk publish: cannot read the tags of '{s}': {s}\n", .{ remote, std.mem.trim(u8, tags.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
+    }, "qpk publish: cannot read the tags of '{s}'", .{remote}) catch |err| return mapRemoteErr(err);
 
     const commits = try a.alloc([]const u8, plan.commit_deps.len);
     for (plan.commit_deps, commits) |dep, *commit| {
@@ -247,15 +244,11 @@ fn releasedCommitsAlloc(
         var folders: [2][]const u8 = undefined;
         for (&folders, [_][]const u8{ commit.*, plan.commit }) |*folder, in| {
             const path = try std.fmt.allocPrint(a, "{s}:{s}", .{ in, dep.folder });
-            const tree = tools.run(a, io, .git_publish_remote, .{
+            const tree = tools.runRequired(a, io, .git_publish_remote, .{
                 .git_dir = worktree_top,
                 .git_args = &.{ "rev-parse", "--verify", "--quiet", path },
                 .env_lookup = tool_env,
-            }) catch |err| return mapToolsErr(err);
-            if (!runOk(tree)) {
-                std.debug.print("qpk publish: cannot read '{s}' in commit {s} to compare it with the release '{s}'\n", .{ dep.folder, in, dep.tag });
-                return error.CommandFailed;
-            }
+            }, "qpk publish: cannot read '{s}' in commit {s} to compare it with the release '{s}'", .{ dep.folder, in, dep.tag }) catch |err| return mapToolsErr(err);
             folder.* = std.mem.trim(u8, tree.stdout, " \t\r\n");
         }
         if (!std.mem.eql(u8, folders[0], folders[1])) {
@@ -655,16 +648,17 @@ pub fn parseRemoteTagObjectSha(stdout: []const u8, tag: []const u8) ?[]const u8 
     return null;
 }
 
-fn runOk(res: tools.RunResult) bool {
-    return res.status == .exited and res.status.exited == 0;
-}
-
 fn mapToolsErr(err: tools.Error) Error {
     return switch (err) {
         tools.Error.OutOfMemory => error.OutOfMemory,
         tools.Error.ToolNotFound => error.GhNotAvailable,
         else => error.CommandFailed,
     };
+}
+
+/// For a git run that reads the remote: if git fails, the remote did not answer.
+fn mapRemoteErr(err: tools.Error) Error {
+    return if (err == tools.Error.Exited) error.RemoteQueryFailed else mapToolsErr(err);
 }
 
 fn mapFsErr(err: fsopen.Error) Error {
@@ -707,45 +701,37 @@ pub fn ensurePublishPreflight(
         return error.ConfirmationRequired;
     }
 
-    var st_res = tools.run(a, io, .git_publish_remote, .{
+    var st_res = tools.runRequired(a, io, .git_publish_remote, .{
         .git_dir = worktree_top,
         .git_args = &.{ "status", "--porcelain" },
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: git status failed", .{}) catch |err| return mapToolsErr(err);
     defer st_res.deinit(a);
-    if (!runOk(st_res)) {
-        std.debug.print("qpk publish: git status failed: {s}\n", .{std.mem.trim(u8, st_res.stderr, " \t\r\n")});
-        return error.CommandFailed;
-    }
     if (std.mem.trim(u8, st_res.stdout, " \t\r\n").len != 0) {
         std.debug.print("qpk publish --apply: working tree is not clean; commit or stash changes before publishing\n", .{});
         return error.DirtyWorktree;
     }
 
-    var sym_res = tools.run(a, io, .git_publish_remote, .{
+    var sym_res = tools.runRequired(a, io, .git_publish_remote, .{
         .git_dir = worktree_top,
         .git_args = &.{ "ls-remote", "--symref", remote, "HEAD" },
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish --apply: failed to query remote '{s}' HEAD", .{remote}) catch |err| return mapRemoteErr(err);
     defer sym_res.deinit(a);
-    if (!runOk(sym_res)) {
-        std.debug.print("qpk publish --apply: failed to query remote '{s}' HEAD: {s}\n", .{ remote, std.mem.trim(u8, sym_res.stderr, " \t\r\n") });
-        return error.NotOnDefaultBranch;
-    }
     const default_info = parseRemoteSymrefBranch(sym_res.stdout) orelse {
         std.debug.print("qpk publish --apply: could not determine default branch for remote '{s}'\n", .{remote});
-        return error.NotOnDefaultBranch;
+        return error.RemoteQueryFailed;
     };
 
-    var br_res = tools.run(a, io, .git_publish_remote, .{
+    var br_res = tools.runRequired(a, io, .git_publish_remote, .{
         .git_dir = worktree_top,
         .git_args = &.{ "rev-parse", "--abbrev-ref", "HEAD" },
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish --apply: cannot read the branch of HEAD", .{}) catch |err| return mapToolsErr(err);
     defer br_res.deinit(a);
     const cur_branch = std.mem.trim(u8, br_res.stdout, " \t\r\n");
     const is_detached = std.mem.eql(u8, cur_branch, "HEAD");
-    if (!runOk(br_res) or (!is_detached and !std.mem.eql(u8, cur_branch, default_info.branch))) {
+    if (!is_detached and !std.mem.eql(u8, cur_branch, default_info.branch)) {
         std.debug.print(
             "qpk publish --apply: HEAD is on branch '{s}', but remote '{s}' default branch is '{s}'\n",
             .{ cur_branch, remote, default_info.branch },
@@ -756,32 +742,24 @@ pub fn ensurePublishPreflight(
     if (default_info.sha) |remote_sha| {
         if (!std.mem.eql(u8, remote_sha, head_sha)) {
             // The branch can have moved since the checkout, and git cannot compare with a commit it does not have.
-            var fetch_res = tools.run(a, io, .git_publish_remote, .{
+            var fetch_res = tools.runRequired(a, io, .git_publish_remote, .{
                 .git_dir = worktree_top,
                 .git_args = &.{ "fetch", "--quiet", "--no-tags", remote, remote_sha },
                 .env_lookup = tool_env,
-            }) catch |err| return mapToolsErr(err);
-            defer fetch_res.deinit(a);
-            if (!runOk(fetch_res)) {
-                std.debug.print(
-                    "qpk publish --apply: cannot fetch commit {s} of '{s}/{s}' to compare it with HEAD: {s}\n",
-                    .{ remote_sha, remote, default_info.branch, std.mem.trim(u8, fetch_res.stderr, " \t\r\n") },
-                );
-                return error.CommandFailed;
-            }
-            var anc_res = tools.run(a, io, .git_publish_remote, .{
+            }, "qpk publish --apply: cannot fetch commit {s} of '{s}/{s}' to compare it with HEAD", .{ remote_sha, remote, default_info.branch }) catch |err| return mapRemoteErr(err);
+            fetch_res.deinit(a);
+            var anc_res = (tools.runProbe(a, io, .git_publish_remote, .{
                 .git_dir = worktree_top,
                 .git_args = &.{ "merge-base", "--is-ancestor", head_sha, remote_sha },
                 .env_lookup = tool_env,
-            }) catch |err| return mapToolsErr(err);
-            defer anc_res.deinit(a);
-            if (!runOk(anc_res)) {
+            }, "qpk publish --apply: cannot compare HEAD ({s}) with '{s}/{s}' ({s})", .{ head_sha, remote, default_info.branch, remote_sha }) catch |err| return mapToolsErr(err)) orelse {
                 std.debug.print(
                     "qpk publish --apply: HEAD ({s}) is not on '{s}/{s}' ({s}); push to default branch first\n",
                     .{ head_sha, remote, default_info.branch, remote_sha },
                 );
                 return error.NotOnDefaultBranch;
-            }
+            };
+            anc_res.deinit(a);
         }
     } else if (is_detached) {
         std.debug.print(
@@ -791,31 +769,24 @@ pub fn ensurePublishPreflight(
         return error.NotOnDefaultBranch;
     }
 
-    var gh_res = tools.run(a, io, .gh_release, .{
+    var gh_res = tools.runRequired(a, io, .gh_release, .{
         .cwd = .{ .path = worktree_top },
         .tool_args = &.{"--version"},
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer gh_res.deinit(a);
-    if (!runOk(gh_res)) {
-        std.debug.print("qpk publish --apply: `gh` CLI is required for publishing GitHub releases\n", .{});
-        return error.GhNotAvailable;
-    }
+    }, "qpk publish --apply: `gh` CLI is required for publishing GitHub releases", .{}) catch |err|
+        return if (err == tools.Error.Exited) error.GhNotAvailable else mapToolsErr(err);
+    gh_res.deinit(a);
 }
 
 /// The refresh of the attribution files replaces them, so neither may hold a change that git cannot bring back.
 pub fn checkAttributionFilesCommitted(a: Allocator, io: std.Io, pkg_dir: []const u8, tool_env: tools.EnvLookup) Error!void {
     for ([_][]const u8{ license.NOTICES_FILE, license.CITATIONS_FILE }) |name| {
-        var res = tools.run(a, io, .git_publish, .{
+        var res = tools.runRequired(a, io, .git_publish, .{
             .git_dir = pkg_dir,
             .git_args = &.{ "status", "--porcelain", "--untracked-files=all", "--ignored", "--", name },
             .env_lookup = tool_env,
-        }) catch |err| return mapToolsErr(err);
+        }, "qpk publish: git status failed", .{}) catch |err| return mapToolsErr(err);
         defer res.deinit(a);
-        if (!runOk(res)) {
-            std.debug.print("qpk publish: git status failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
-            return error.CommandFailed;
-        }
         if (std.mem.trim(u8, res.stdout, " \t\r\n").len != 0) {
             std.debug.print("qpk publish: '{s}' has changes that are not committed, so no file was refreshed; commit or undo the changes, then run the command again\n", .{name});
             return error.DirtyWorktree;
@@ -879,7 +850,7 @@ pub fn resolveRemoteRepoSlugAlloc(
         .env_lookup = tool_env,
     }) catch |err| return mapToolsErr(err);
     defer cfg_res.deinit(a);
-    if (runOk(cfg_res)) {
+    if (tools.exitedZero(cfg_res)) {
         if (parseGithubRepoSlugFromRemoteUrl(cfg_res.stdout)) |slug| {
             return try a.dupe(u8, slug);
         }
@@ -891,7 +862,7 @@ pub fn resolveRemoteRepoSlugAlloc(
         .env_lookup = tool_env,
     }) catch |err| return mapToolsErr(err);
     defer url_res.deinit(a);
-    if (!runOk(url_res)) return null;
+    if (!tools.exitedZero(url_res)) return null;
     const slug = parseGithubRepoSlugFromRemoteUrl(url_res.stdout) orelse return null;
     return try a.dupe(u8, slug);
 }
@@ -923,28 +894,29 @@ fn verifyLocalSignedAnnotatedTagAlloc(
         .env_lookup = tool_env,
     }) catch |err| return mapToolsErr(err);
     defer type_res.deinit(a);
-    if (!runOk(type_res) or !std.mem.eql(u8, std.mem.trim(u8, type_res.stdout, " \t\r\n"), "tag")) {
+    if (!tools.exitedZero(type_res) or !std.mem.eql(u8, std.mem.trim(u8, type_res.stdout, " \t\r\n"), "tag")) {
         std.debug.print("qpk publish: tag '{s}' is not an annotated tag (lightweight tags cannot be published)\n", .{tag});
         return error.UnsignedTag;
     }
 
-    var obj_res = tools.run(a, io, .git_publish, .{
+    var obj_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{ "rev-parse", "--verify", "--quiet", full_ref },
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: cannot read the object of tag '{s}'", .{tag}) catch |err| return mapToolsErr(err);
     defer obj_res.deinit(a);
-    if (!runOk(obj_res)) return error.UnsignedTag;
     const tag_obj_sha = std.mem.trim(u8, obj_res.stdout, " \t\r\n");
-    if (!manifest.isFullCommitSha(tag_obj_sha)) return error.UnsignedTag;
+    if (!manifest.isFullCommitSha(tag_obj_sha)) {
+        std.debug.print("qpk publish: git rev-parse gave no object id for tag '{s}': '{s}'\n", .{ tag, tag_obj_sha });
+        return error.CommandFailed;
+    }
 
-    var cat_res = tools.run(a, io, .git_publish, .{
+    var cat_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{ "cat-file", "tag", full_ref },
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: cannot read tag '{s}'", .{tag}) catch |err| return mapToolsErr(err);
     defer cat_res.deinit(a);
-    if (!runOk(cat_res)) return error.UnsignedTag;
 
     const expected_obj_line = try std.fmt.allocPrint(a, "object {s}\n", .{expected_commit});
     defer a.free(expected_obj_line);
@@ -976,11 +948,8 @@ fn deleteRemoteTag(
         .env_lookup = tool_env,
     }) catch |err| return mapToolsErr(err);
     defer res.deinit(a);
-    if (!runOk(res)) {
-        std.debug.print(
-            "qpk publish: warning: failed to remove unverified remote tag '{s}' from '{s}': {s}\n",
-            .{ tag, remote, std.mem.trim(u8, res.stderr, " \t\r\n") },
-        );
+    if (!tools.exitedZero(res)) {
+        try tools.printRunFailure(a, .git_publish_remote, res, "qpk publish: warning: failed to remove unverified remote tag '{s}' from '{s}'", .{ tag, remote });
     }
 }
 
@@ -1026,19 +995,16 @@ fn verifyRemoteTagOnGithub(
     const tag_peeled_ref = try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{tag});
     defer a.free(tag_peeled_ref);
 
-    var ls_res = tools.run(a, io, .git_publish_remote, .{
+    var ls_res = tools.runRequired(a, io, .git_publish_remote, .{
         .git_dir = worktree_top,
         .git_args = &.{ "ls-remote", remote, tag_ref, tag_peeled_ref },
         .env_lookup = tool_env,
-    }) catch |err| {
-        const mapped = mapToolsErr(err);
+    }, "qpk publish: cannot read tag '{s}' on '{s}'", .{ tag, remote }) catch |err| {
+        const mapped = mapRemoteErr(err);
         if (mapped == error.OutOfMemory) return error.OutOfMemory;
         return failRemoteTagVerification(a, io, worktree_top, remote, tag, pushed_this_run, tool_env, mapped);
     };
     defer ls_res.deinit(a);
-    if (!runOk(ls_res)) {
-        return failRemoteTagVerification(a, io, worktree_top, remote, tag, pushed_this_run, tool_env, error.CommandFailed);
-    }
 
     const remote_obj_sha = parseRemoteTagObjectSha(ls_res.stdout, tag) orelse {
         std.debug.print("qpk publish: remote tag '{s}' is missing from '{s}' after push\n", .{ tag, remote });
@@ -1132,15 +1098,17 @@ fn buildDeterministicSourceArchive(
     out_archive_path: []const u8,
     tool_env: tools.EnvLookup,
 ) Error!void {
-    var gd_res = tools.run(a, io, .git_publish, .{
+    var gd_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" },
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: cannot find the git folder of '{s}' to build the source archive", .{worktree_top}) catch |err| return mapToolsErr(err);
     defer gd_res.deinit(a);
-    if (!runOk(gd_res)) return error.CommandFailed;
     const common_dir = std.mem.trimEnd(u8, gd_res.stdout, "\n");
-    if (common_dir.len == 0) return error.CommandFailed;
+    if (common_dir.len == 0) {
+        std.debug.print("qpk publish: git rev-parse --git-common-dir printed no folder for '{s}'\n", .{worktree_top});
+        return error.CommandFailed;
+    }
     const real_objects = try std.fmt.allocPrint(a, "{s}/objects", .{common_dir});
     defer a.free(real_objects);
 
@@ -1171,73 +1139,76 @@ fn buildDeterministicSourceArchive(
         try std.fmt.allocPrint(a, "{s}:{s}", .{ commit, rel });
     defer a.free(tree_spec);
 
-    var rt_res = tools.run(a, io, .git_publish, .{
+    var rt_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{ "read-tree", tree_spec },
         .extra_env = &iso_env,
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer rt_res.deinit(a);
-    if (!runOk(rt_res)) return error.CommandFailed;
+    }, "qpk publish: git read-tree of '{s}' failed", .{tree_spec}) catch |err| return mapToolsErr(err);
+    rt_res.deinit(a);
 
     for (INJECTED_ROOT_NOTICE_FILES) |fname| {
-        var has_res = tools.run(a, io, .git_publish, .{
+        var has_res = tools.runProbe(a, io, .git_publish, .{
             .git_dir = worktree_top,
             .git_args = &.{ "ls-files", "--error-unmatch", "--", fname },
             .extra_env = &iso_env,
             .env_lookup = tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer has_res.deinit(a);
-        if (runOk(has_res)) continue;
+        }, "qpk publish: git ls-files of '{s}' failed", .{fname}) catch |err| return mapToolsErr(err);
+        if (has_res) |*in_index| {
+            in_index.deinit(a);
+            continue;
+        }
 
         const root_blob_spec = try std.fmt.allocPrint(a, "{s}:{s}", .{ commit, fname });
         defer a.free(root_blob_spec);
-        var blob_res = tools.run(a, io, .git_publish, .{
+        var blob_res = (tools.runProbe(a, io, .git_publish, .{
             .git_dir = worktree_top,
             .git_args = &.{ "rev-parse", "--verify", "--quiet", root_blob_spec },
             .extra_env = &iso_env,
             .env_lookup = tool_env,
-        }) catch |err| return mapToolsErr(err);
+        }, "qpk publish: git rev-parse of '{s}' failed", .{root_blob_spec}) catch |err| return mapToolsErr(err)) orelse continue;
         defer blob_res.deinit(a);
-        if (!runOk(blob_res)) continue;
         const blob_oid = std.mem.trim(u8, blob_res.stdout, " \t\r\n");
         if (!manifest.isFullCommitSha(blob_oid)) continue;
 
         const cacheinfo = try std.fmt.allocPrint(a, "100644,{s},{s}", .{ blob_oid, fname });
         defer a.free(cacheinfo);
-        var add_res = tools.run(a, io, .git_publish, .{
+        var add_res = tools.runRequired(a, io, .git_publish, .{
             .git_dir = worktree_top,
             .git_args = &.{ "update-index", "--add", "--cacheinfo", cacheinfo },
             .extra_env = &iso_env,
             .env_lookup = tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer add_res.deinit(a);
-        if (!runOk(add_res)) return error.CommandFailed;
+        }, "qpk publish: git update-index of '{s}' failed", .{fname}) catch |err| return mapToolsErr(err);
+        add_res.deinit(a);
     }
 
-    var wt_res = tools.run(a, io, .git_publish, .{
+    var wt_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{"write-tree"},
         .extra_env = &iso_env,
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: git write-tree failed", .{}) catch |err| return mapToolsErr(err);
     defer wt_res.deinit(a);
-    if (!runOk(wt_res)) return error.CommandFailed;
     const tree_oid = std.mem.trim(u8, wt_res.stdout, " \t\r\n");
-    if (!manifest.isFullCommitSha(tree_oid)) return error.CommandFailed;
+    if (!manifest.isFullCommitSha(tree_oid)) {
+        std.debug.print("qpk publish: git write-tree gave no tree id: '{s}'\n", .{tree_oid});
+        return error.CommandFailed;
+    }
 
-    var ct_res = tools.run(a, io, .git_publish, .{
+    var ct_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{ "commit-tree", tree_oid, "-m", "source" },
         .extra_env = &iso_env,
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: git commit-tree failed", .{}) catch |err| return mapToolsErr(err);
     defer ct_res.deinit(a);
-    if (!runOk(ct_res)) return error.CommandFailed;
     const synth_commit = std.mem.trim(u8, ct_res.stdout, " \t\r\n");
-    if (!manifest.isFullCommitSha(synth_commit)) return error.CommandFailed;
+    if (!manifest.isFullCommitSha(synth_commit)) {
+        std.debug.print("qpk publish: git commit-tree gave no commit id: '{s}'\n", .{synth_commit});
+        return error.CommandFailed;
+    }
 
-    var arch_res = tools.run(a, io, .git_publish, .{
+    var arch_res = tools.runRequired(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{
             "-c",         "core.autocrlf=false",
@@ -1249,9 +1220,8 @@ fn buildDeterministicSourceArchive(
         },
         .extra_env = &iso_env,
         .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer arch_res.deinit(a);
-    if (!runOk(arch_res)) return error.CommandFailed;
+    }, "qpk publish: git archive into '{s}' failed", .{out_archive_path}) catch |err| return mapToolsErr(err);
+    arch_res.deinit(a);
 }
 
 fn appendGhRepoArgs(args: *std.ArrayListUnmanaged([]const u8), a: Allocator, repo_slug: ?[]const u8) Allocator.Error!void {
@@ -2339,8 +2309,7 @@ fn stageAndValidateExtraAssets(
             .copy_dst = dst_path,
             .env_lookup = tool_env,
         }) catch |err| return mapToolsErr(err);
-        defer acp.deinit(a);
-        if (!runOk(acp)) return error.InvalidAsset;
+        acp.deinit(a);
 
         const a_sha = try hashFileInDir(a, dist_dir_fd, base);
 
@@ -2804,8 +2773,7 @@ pub fn publishPackageRelease(
             .copy_dst = src_archive_path,
             .env_lookup = opts.tool_env,
         }) catch |err| return mapToolsErr(err);
-        defer scp.deinit(a);
-        if (!runOk(scp)) return error.InvalidAsset;
+        scp.deinit(a);
 
         const src_sha = try hashFileInDir(a, dist_dir.fd, src_archive_name);
         try assets.append(a, .{
@@ -2943,13 +2911,12 @@ pub fn publishPackageRelease(
     const tag_peeled_ref = try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{plan.tag});
     defer a.free(tag_peeled_ref);
 
-    var remote_tag_res = tools.run(a, io, .git_publish_remote, .{
+    var remote_tag_res = tools.runRequired(a, io, .git_publish_remote, .{
         .git_dir = opts.worktree_top,
         .git_args = &.{ "ls-remote", opts.remote, tag_ref, tag_peeled_ref },
         .env_lookup = opts.tool_env,
-    }) catch |err| return mapToolsErr(err);
+    }, "qpk publish: cannot read tag '{s}' on '{s}'", .{ plan.tag, opts.remote }) catch |err| return mapRemoteErr(err);
     defer remote_tag_res.deinit(a);
-    if (!runOk(remote_tag_res)) return error.CommandFailed;
 
     const remote_tag_sha = parseRemoteTagCommit(remote_tag_res.stdout, plan.tag);
     if (remote_tag_sha) |rsha| {
@@ -2975,11 +2942,11 @@ pub fn publishPackageRelease(
 
     var rel_state: RemoteReleaseState = .absent;
     defer rel_state.deinit(a);
-    if (runOk(view_res)) {
+    if (tools.exitedZero(view_res)) {
         rel_state = try parseRemoteReleaseJson(a, view_res.stdout);
     } else if (std.mem.indexOf(u8, view_res.stderr, "release not found") == null) {
         // Any other failure, such as a lost connection, does not say that there is no draft.
-        std.debug.print("qpk publish: cannot tell whether release '{s}' exists: {s}\n", .{ plan.tag, std.mem.trim(u8, view_res.stderr, " \t\r\n") });
+        try tools.printRunFailure(a, .gh_release, view_res, "qpk publish: cannot tell whether release '{s}' exists", .{plan.tag});
         return error.CommandFailed;
     }
 
@@ -3009,13 +2976,12 @@ pub fn publishPackageRelease(
                 defer dl_pre_args.deinit(a);
                 try dl_pre_args.appendSlice(a, &.{ "release", "download", plan.tag, "--dir", pre_dir_path, "--clobber" });
                 try appendGhRepoArgs(&dl_pre_args, a, remote_repo_slug);
-                var dl_pre = tools.run(a, io, .gh_release, .{
+                var dl_pre = tools.runRequired(a, io, .gh_release, .{
                     .cwd = .{ .path = opts.worktree_top },
                     .tool_args = dl_pre_args.items,
                     .env_lookup = opts.tool_env,
-                }) catch |err| return mapToolsErr(err);
-                defer dl_pre.deinit(a);
-                if (!runOk(dl_pre)) return error.CommandFailed;
+                }, "qpk publish: cannot download the files of draft '{s}' to check them", .{plan.tag}) catch |err| return mapToolsErr(err);
+                dl_pre.deinit(a);
 
                 var pre_it = fsopen.iterate(a, pre_dir.fd) catch |err| return mapFsErr(err);
                 defer pre_it.deinit();
@@ -3053,15 +3019,15 @@ pub fn publishPackageRelease(
     // existing local or remote tag before pushing or publishing (#1549).
     const local_peeled_ref = try std.fmt.allocPrint(a, "refs/tags/{s}^{{commit}}", .{plan.tag});
     defer a.free(local_peeled_ref);
-    var local_tag_res = tools.run(a, io, .git_publish_remote, .{
+    var local_tag_res = tools.runProbe(a, io, .git_publish_remote, .{
         .git_dir = opts.worktree_top,
         .git_args = &.{ "rev-parse", "--verify", "--quiet", local_peeled_ref },
         .env_lookup = opts.tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer local_tag_res.deinit(a);
+    }, "qpk publish: cannot read the local tag '{s}'", .{plan.tag}) catch |err| return mapToolsErr(err);
+    defer if (local_tag_res) |*r| r.deinit(a);
     var local_tag_obj_sha: []u8 = undefined;
-    if (runOk(local_tag_res)) {
-        const local_sha = std.mem.trim(u8, local_tag_res.stdout, " \t\r\n");
+    if (local_tag_res) |local| {
+        const local_sha = std.mem.trim(u8, local.stdout, " \t\r\n");
         if (!std.mem.eql(u8, local_sha, plan.commit)) {
             std.debug.print("qpk publish: local tag '{s}' points to {s}, expected HEAD {s}\n", .{ plan.tag, local_sha, plan.commit });
             return error.TagMoved;
@@ -3071,43 +3037,34 @@ pub fn publishPackageRelease(
         // Remote already holds this tag; fetch it locally and verify it is a signed annotated tag.
         const fetch_spec = try std.fmt.allocPrint(a, "+{s}:{s}", .{ tag_ref, tag_ref });
         defer a.free(fetch_spec);
-        var fetch_tag_res = tools.run(a, io, .git_publish_remote, .{
+        var fetch_tag_res = tools.runRequired(a, io, .git_publish_remote, .{
             .git_dir = opts.worktree_top,
             .git_args = &.{ "fetch", "--no-tags", opts.remote, fetch_spec },
             .env_lookup = opts.tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer fetch_tag_res.deinit(a);
-        if (!runOk(fetch_tag_res)) return error.CommandFailed;
+        }, "qpk publish: cannot fetch tag '{s}' from '{s}'", .{ plan.tag, opts.remote }) catch |err| return mapRemoteErr(err);
+        fetch_tag_res.deinit(a);
         local_tag_obj_sha = try verifyLocalSignedAnnotatedTagAlloc(a, io, opts.worktree_top, plan.tag, plan.commit, opts.tool_env);
     } else {
         const tag_msg = try std.fmt.allocPrint(a, "Release {s} {s}", .{ plan.name, plan.version });
         defer a.free(tag_msg);
-        var mk_tag = tools.run(a, io, .git_publish_remote, .{
+        var mk_tag = tools.runRequired(a, io, .git_publish_remote, .{
             .git_dir = opts.worktree_top,
             .git_args = &.{ "tag", "-s", "-a", plan.tag, "-m", tag_msg, plan.commit },
             .env_lookup = opts.tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer mk_tag.deinit(a);
-        if (!runOk(mk_tag)) {
-            std.debug.print("qpk publish: failed to create signed tag '{s}': {s}\n", .{ plan.tag, std.mem.trim(u8, mk_tag.stderr, " \t\r\n") });
-            return error.CommandFailed;
-        }
+        }, "qpk publish: failed to create signed tag '{s}'", .{plan.tag}) catch |err| return mapToolsErr(err);
+        mk_tag.deinit(a);
         local_tag_obj_sha = try verifyLocalSignedAnnotatedTagAlloc(a, io, opts.worktree_top, plan.tag, plan.commit, opts.tool_env);
     }
     defer a.free(local_tag_obj_sha);
 
     var pushed_this_run = false;
     if (remote_tag_sha == null) {
-        var push_res = tools.run(a, io, .git_publish_remote, .{
+        var push_res = tools.runRequired(a, io, .git_publish_remote, .{
             .git_dir = opts.worktree_top,
             .git_args = &.{ "push", opts.remote, tag_ref },
             .env_lookup = opts.tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer push_res.deinit(a);
-        if (!runOk(push_res)) {
-            std.debug.print("qpk publish: failed to push tag '{s}' to '{s}': {s}\n", .{ plan.tag, opts.remote, std.mem.trim(u8, push_res.stderr, " \t\r\n") });
-            return error.CommandFailed;
-        }
+        }, "qpk publish: failed to push tag '{s}' to '{s}'", .{ plan.tag, opts.remote }) catch |err| return mapToolsErr(err);
+        push_res.deinit(a);
         pushed_this_run = true;
     }
 
@@ -3141,16 +3098,12 @@ pub fn publishPackageRelease(
         defer cr_args.deinit(a);
         try cr_args.appendSlice(a, &.{ "release", "create", plan.tag, "--draft", "--title", title, "--notes", notes, "--target", plan.commit });
         try appendGhRepoArgs(&cr_args, a, remote_repo_slug);
-        var cr_res = tools.run(a, io, .gh_release, .{
+        var cr_res = tools.runRequired(a, io, .gh_release, .{
             .cwd = .{ .path = opts.worktree_top },
             .tool_args = cr_args.items,
             .env_lookup = opts.tool_env,
-        }) catch |err| return mapToolsErr(err);
-        defer cr_res.deinit(a);
-        if (!runOk(cr_res)) {
-            std.debug.print("qpk publish: failed to create draft release '{s}': {s}\n", .{ plan.tag, std.mem.trim(u8, cr_res.stderr, " \t\r\n") });
-            return error.CommandFailed;
-        }
+        }, "qpk publish: failed to create draft release '{s}'", .{plan.tag}) catch |err| return mapToolsErr(err);
+        cr_res.deinit(a);
     }
 
     var upload_args: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -3160,32 +3113,24 @@ pub fn publishPackageRelease(
     for (assets.items) |as| {
         try upload_args.append(a, as.path);
     }
-    var up_res = tools.run(a, io, .gh_release, .{
+    var up_res = tools.runRequired(a, io, .gh_release, .{
         .cwd = .{ .path = opts.worktree_top },
         .tool_args = upload_args.items,
         .env_lookup = opts.tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer up_res.deinit(a);
-    if (!runOk(up_res)) {
-        std.debug.print("qpk publish: failed to upload assets for '{s}': {s}\n", .{ plan.tag, std.mem.trim(u8, up_res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
+    }, "qpk publish: failed to upload assets for '{s}'", .{plan.tag}) catch |err| return mapToolsErr(err);
+    up_res.deinit(a);
 
     // Re-download every uploaded asset from the draft release and verify SHA-256 byte-for-byte.
     var dl_args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer dl_args.deinit(a);
     try dl_args.appendSlice(a, &.{ "release", "download", plan.tag, "--dir", verify_dir_path, "--clobber" });
     try appendGhRepoArgs(&dl_args, a, remote_repo_slug);
-    var dl_res = tools.run(a, io, .gh_release, .{
+    var dl_res = tools.runRequired(a, io, .gh_release, .{
         .cwd = .{ .path = opts.worktree_top },
         .tool_args = dl_args.items,
         .env_lookup = opts.tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer dl_res.deinit(a);
-    if (!runOk(dl_res)) {
-        std.debug.print("qpk publish: failed to re-download draft assets for '{s}': {s}\n", .{ plan.tag, std.mem.trim(u8, dl_res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
+    }, "qpk publish: failed to re-download draft assets for '{s}'", .{plan.tag}) catch |err| return mapToolsErr(err);
+    dl_res.deinit(a);
 
     for (assets.items) |as| {
         const got_sha = hashFileInDir(a, verify_dir.fd, as.name) catch {
@@ -3206,16 +3151,12 @@ pub fn publishPackageRelease(
     defer pub_args.deinit(a);
     try pub_args.appendSlice(a, &.{ "release", "edit", plan.tag, "--draft=false", "--verify-tag" });
     try appendGhRepoArgs(&pub_args, a, remote_repo_slug);
-    var pub_res = tools.run(a, io, .gh_release, .{
+    var pub_res = tools.runRequired(a, io, .gh_release, .{
         .cwd = .{ .path = opts.worktree_top },
         .tool_args = pub_args.items,
         .env_lookup = opts.tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer pub_res.deinit(a);
-    if (!runOk(pub_res)) {
-        std.debug.print("qpk publish: failed to publish draft release '{s}': {s}\n", .{ plan.tag, std.mem.trim(u8, pub_res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
+    }, "qpk publish: failed to publish draft release '{s}'", .{plan.tag}) catch |err| return mapToolsErr(err);
+    pub_res.deinit(a);
 
     return .{
         .resumed_draft = resumed_draft,
@@ -3445,7 +3386,7 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         .env_lookup = .{ .path_override = "/usr/bin:/bin" },
     });
     defer mk_arc.deinit(a);
-    try std.testing.expect(runOk(mk_arc));
+    try std.testing.expect(tools.exitedZero(mk_arc));
 
     // Matching name/version/tag succeeds.
     try verifySuppliedSourceArchive(
@@ -3543,7 +3484,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
         .env_lookup = .{ .path_override = "/usr/bin:/bin" },
     });
     defer mk_arc.deinit(a);
-    try std.testing.expect(runOk(mk_arc));
+    try std.testing.expect(tools.exitedZero(mk_arc));
 
     // 1. Entry-count limit exceeded -> error.InvalidAsset with .limits_exceeded from extractor.
     try tmp.dir.createDirPath(io, "stage-entries");
@@ -3628,7 +3569,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
             .env_lookup = .{ .path_override = "/usr/bin:/bin" },
         });
         defer mk_mode.deinit(a);
-        try std.testing.expect(runOk(mk_mode));
+        try std.testing.expect(tools.exitedZero(mk_mode));
 
         const stage_rel = "stage-" ++ tc[0];
         try tmp.dir.createDirPath(io, stage_rel);
@@ -3677,7 +3618,7 @@ test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/se
         .env_lookup = .{ .path_override = "/usr/bin:/bin" },
     });
     defer mk_git.deinit(a);
-    try std.testing.expect(runOk(mk_git));
+    try std.testing.expect(tools.exitedZero(mk_git));
     try tmp.dir.createDirPath(io, "stage-git");
     const stage_git = try std.fmt.allocPrint(a, "{s}/stage-git", .{tmp_abs});
     defer a.free(stage_git);
@@ -3994,7 +3935,7 @@ test "extractAndVerifySourceArchiveAgainstOdb (#1808): accepts injected root not
     defer a.free(good_tar);
     var mk_good = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = good_dir }, .tool_args = &.{ "-czf", good_tar, "." } });
     defer mk_good.deinit(a);
-    try std.testing.expect(runOk(mk_good));
+    try std.testing.expect(tools.exitedZero(mk_good));
 
     const u_good = try std.fmt.allocPrint(a, "{s}/u-good", .{stage_abs});
     defer a.free(u_good);
@@ -4013,7 +3954,7 @@ test "extractAndVerifySourceArchiveAgainstOdb (#1808): accepts injected root not
     defer a.free(miss_tar);
     var mk_miss = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = miss_dir }, .tool_args = &.{ "-czf", miss_tar, "." } });
     defer mk_miss.deinit(a);
-    try std.testing.expect(runOk(mk_miss));
+    try std.testing.expect(tools.exitedZero(mk_miss));
     const u_miss = try std.fmt.allocPrint(a, "{s}/u-miss", .{stage_abs});
     defer a.free(u_miss);
     defer fsopen.deleteRelTreeBestEffort(a, u_miss);
@@ -4034,7 +3975,7 @@ test "extractAndVerifySourceArchiveAgainstOdb (#1808): accepts injected root not
     defer a.free(rew_tar);
     var mk_rew = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = rew_dir }, .tool_args = &.{ "-czf", rew_tar, "." } });
     defer mk_rew.deinit(a);
-    try std.testing.expect(runOk(mk_rew));
+    try std.testing.expect(tools.exitedZero(mk_rew));
     const u_rew = try std.fmt.allocPrint(a, "{s}/u-rew", .{stage_abs});
     defer a.free(u_rew);
     defer fsopen.deleteRelTreeBestEffort(a, u_rew);
@@ -4153,7 +4094,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     defer a.free(sup_empty_tar);
     var mk_empty = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = sup_empty_abs }, .tool_args = &.{ "-czf", sup_empty_tar, "." } });
     defer mk_empty.deinit(a);
-    try std.testing.expect(runOk(mk_empty));
+    try std.testing.expect(tools.exitedZero(mk_empty));
     try std.testing.expectError(
         error.InvalidAsset,
         verifySuppliedSourceArchive(a, io, odb_abs, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &.{}, stage_abs, sup_empty_tar, .{}),
@@ -4172,7 +4113,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     defer a.free(sup_good_tar);
     var mk_good = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = sup_good_abs }, .tool_args = &.{ "-czf", sup_good_tar, "." } });
     defer mk_good.deinit(a);
-    try std.testing.expect(runOk(mk_good));
+    try std.testing.expect(tools.exitedZero(mk_good));
     const pkg_gitlinks = [_][]const u8{"packages/demo/vendor/sub"};
     try std.testing.expectError(
         error.InvalidAsset,

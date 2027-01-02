@@ -759,18 +759,18 @@ pub fn signTextAlloc(
     text: []const u8,
     tool_env: tools.EnvLookup,
 ) Error![]u8 {
-    var res = tools.run(a, io, .ssh_keygen_sign, .{
+    var res = tools.runRequired(a, io, .ssh_keygen_sign, .{
         .tool_args = &.{ "-Y", "sign", "-f", key_path, "-n", namespace },
         .stdin_data = text,
         .env_lookup = tool_env,
-    }) catch |err| switch (err) {
+    }, "qpk: ssh-keygen -Y sign failed", .{}) catch |err| switch (err) {
         tools.Error.OutOfMemory => return error.OutOfMemory,
         tools.Error.ToolNotFound => return error.SshKeygenNotFound,
         else => return error.SshKeygenFailed,
     };
     defer res.deinit(a);
-    if (res.status != .exited or res.status.exited != 0 or !isSshSignatureArmored(res.stdout)) {
-        std.debug.print("qpk: ssh-keygen -Y sign failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
+    if (!isSshSignatureArmored(res.stdout)) {
+        std.debug.print("qpk: ssh-keygen -Y sign printed no signature\n", .{});
         return error.SshKeygenFailed;
     }
     return a.dupe(u8, res.stdout);
@@ -816,20 +816,16 @@ pub fn signAndSelfVerifySumsSsh(
     const as_path = try std.fmt.allocPrint(a, "{s}/allowed_signers", .{tmp_dir_z});
     defer a.free(as_path);
 
-    var ver_res = tools.run(a, io, .ssh_keygen_verify, .{
+    var ver_res = tools.runRequired(a, io, .ssh_keygen_verify, .{
         .tool_args = &.{ "-Y", "verify", "-f", as_path, "-I", "publisher", "-n", SSH_SIGN_NAMESPACE, "-s", sig_path },
         .stdin_data = sums_body,
         .env_lookup = tool_env,
-    }) catch |err| switch (err) {
+    }, "qpk publish: SSH signature self-verification against release.pub failed", .{}) catch |err| switch (err) {
         tools.Error.OutOfMemory => return error.OutOfMemory,
         tools.Error.ToolNotFound => return error.SshKeygenNotFound,
         else => return error.SshKeygenFailed,
     };
-    defer ver_res.deinit(a);
-    if (ver_res.status != .exited or ver_res.status.exited != 0) {
-        std.debug.print("qpk publish: SSH signature self-verification against release.pub failed: {s}\n", .{std.mem.trim(u8, ver_res.stderr, " \t\r\n")});
-        return error.SshKeygenFailed;
-    }
+    ver_res.deinit(a);
 }
 
 /// Adds `<publisher> <key>` (file path or inline OpenSSH public key line) to `allowed_signers`.
