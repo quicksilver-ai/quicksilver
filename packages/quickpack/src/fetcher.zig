@@ -12311,8 +12311,15 @@ pub fn installTransactional(
 
     // A command that names packages keeps the other entries as they are, also when it has to walk them.
     const keeps_entries = filter.len != 0 or options.remove_root != null or options.install_weight != null or options.remove_weight != null;
-    const proven = options.expected_fingerprint != null or options.request != null or
+    const proven = options.expected_fingerprint != null or
         try keptEntriesProven(a, io, gen, lf, prior_sec_opt, options.tool_env);
+    // An approval of a new package builds with the kept entries, and no later compare sees them.
+    if (options.request != null and keeps_entries and !proven) {
+        std.debug.print("qpk approve: {s} has entries that qpk cannot confirm; run {f} first, which compares them\n", .{
+            manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}),
+        });
+        return error.IncompleteResolution;
+    }
     var may_seal = !keeps_entries or proven;
     // Every other command walks all entries, so it can compare those that nothing confirms. An update looks up
     // every commit again, and a lock of version 1 or 2 gives no commits (`findMatchingRecord`).

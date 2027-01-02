@@ -1704,6 +1704,41 @@ sys.exit(rc)
                     self.call("install")
                     self.call("verify")
 
+    def test_approve_compares_a_commit_that_nothing_confirms(self):
+        """`approve` writes no lock, so it compares the commits it approves, as a full install does."""
+        self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD))
+        def git(*args):
+            ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+            return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+        git("branch", "-M", "main")
+        good = git("rev-parse", "HEAD")
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                 "    url: https://fixture.local/dep.git\n    rev: main\n")
+        self.call("lock")
+        (self.root/"dep/other.txt").write_text("another commit\n")
+        git("add", "-A")
+        git("commit", "-qm", "next")
+        lock = self.project/"quickpack.lock"
+        text = lock.read_text()
+        wrong = text.replace(good, git("rev-parse", "HEAD"))
+        lock.write_text(wrong)
+        for args in (["approve"], ["approve", "dep"]):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                self.assertNotIn("approved", r.stderr)
+                self.assertEqual(lock.read_text(), wrong)
+        # A new package is approved with the other entries as they are, so they must be confirmed.
+        self.package("extra", self.declared("  kind: lib\n", "extra", self.BUILD))
+        r = self.call("approve", "../extra", reject=True)
+        self.assertIn("has entries that qpk cannot confirm", r.stderr)
+        self.assertTrue(r.stderr.endswith("\nerror: IncompleteResolution\n"), r.stderr[-600:])
+        self.assertEqual(lock.read_text(), wrong)
+        lock.write_text(text)
+        self.assertIn("approved dep", self.call("approve").stderr)
+        self.call("install")
+        self.assertIn("approved extra", self.call("approve", "../extra").stderr)
+
     def test_install_accepts_the_files_of_another_umask(self):
         """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""
         self.git_package("dep", self.declared("  kind: lib\n", "dep"))
