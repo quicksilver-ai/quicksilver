@@ -1025,34 +1025,19 @@ fn classicByteLevelPreTokenize(
     }
 }
 
-/// Unicode 11.0-17.0 combining-mark and Gurung-Khema / Kirat-Rai ranges that
-/// `mlx-serve`'s Unicode 17.0 `nfc_table.zig` assigns non-zero CCC or compositions to,
-/// whereas HF `tokenizers-0.22.1` (`unicode-normalization 0.1.24`, Unicode 10.0)
-/// leaves untouched as starter barriers.
-const HF_NFC_BARRIER_RANGES = [_][2]u21{
-    .{ 0x07FD, 0x07FD },   .{ 0x0897, 0x089F },   .{ 0x08CA, 0x08D3 },   .{ 0x09FE, 0x09FE },
-    .{ 0x0C3C, 0x0C3C },   .{ 0x0D3B, 0x0D3C },   .{ 0x0EBA, 0x0EBA },   .{ 0x1715, 0x1715 },
-    .{ 0x1ABF, 0x1ADD },   .{ 0x1AE0, 0x1AEB },   .{ 0x1DF6, 0x1DFA },   .{ 0xA82C, 0xA82C },
-    .{ 0x10D24, 0x10D27 }, .{ 0x10D69, 0x10D6D }, .{ 0x10EAB, 0x10EAC }, .{ 0x10EFA, 0x10EFB },
-    .{ 0x10EFD, 0x10EFF }, .{ 0x10F46, 0x10F50 }, .{ 0x10F82, 0x10F85 }, .{ 0x11070, 0x11070 },
-    .{ 0x1133B, 0x1133B }, .{ 0x113CE, 0x113D0 }, .{ 0x1145E, 0x1145E }, .{ 0x11839, 0x1183A },
-    .{ 0x1193D, 0x1193E }, .{ 0x11943, 0x11943 }, .{ 0x119E0, 0x119E0 }, .{ 0x11A34, 0x11A34 },
-    .{ 0x11A47, 0x11A47 }, .{ 0x11A99, 0x11A99 }, .{ 0x11D42, 0x11D42 }, .{ 0x11D44, 0x11D45 },
-    .{ 0x11D97, 0x11D97 }, .{ 0x11F41, 0x11F42 }, .{ 0x1611E, 0x16129 }, .{ 0x1612F, 0x1612F },
-    .{ 0x16D63, 0x16D6A }, .{ 0x16FF0, 0x16FF1 }, .{ 0x1E08F, 0x1E08F }, .{ 0x1E130, 0x1E136 },
-    .{ 0x1E2AE, 0x1E2AE }, .{ 0x1E2EC, 0x1E2EF }, .{ 0x1E4EC, 0x1E4EF }, .{ 0x1E5EE, 0x1E5EF },
-    .{ 0x1E6E3, 0x1E6E3 }, .{ 0x1E6E6, 0x1E6E6 }, .{ 0x1E6EE, 0x1E6EF }, .{ 0x1E6F5, 0x1E6F5 },
-};
+/// HF `tokenizers-0.22.1` normalizes with Unicode 9 tables (`unicode-normalization-alignments` 0.1.12), and `mlx-serve`
+/// with Unicode 17: NFC must not join or reorder these newer code points.
+const HF_NFC_BARRIERS = @import("hf_nfc_barriers.zig").RANGES;
 
 fn isHfNfcBarrier(cp: u21) bool {
-    if (cp < 0x07FD) return false;
+    if (cp < HF_NFC_BARRIERS[0][0]) return false;
     var lo: usize = 0;
-    var hi: usize = HF_NFC_BARRIER_RANGES.len;
+    var hi: usize = HF_NFC_BARRIERS.len;
     while (lo < hi) {
         const mid = (lo + hi) / 2;
-        if (cp < HF_NFC_BARRIER_RANGES[mid][0]) {
+        if (cp < HF_NFC_BARRIERS[mid][0]) {
             hi = mid;
-        } else if (cp > HF_NFC_BARRIER_RANGES[mid][1]) {
+        } else if (cp > HF_NFC_BARRIERS[mid][1]) {
             lo = mid + 1;
         } else {
             return true;
@@ -1072,7 +1057,7 @@ fn nfcNormalizeSlice(allocator: Allocator, s: []const u8) (Error || Allocator.Er
 }
 
 /// NFC normalization matching HF `tokenizers-0.22.1` exactly, delegating to
-/// `mlx_serve_text.nfc.normalize` around the Unicode 11-17 barrier codepoints.
+/// `mlx_serve_text.nfc.normalize` around the barrier codepoints.
 /// Returns `null` when `text` is already normalized (zero allocations on ASCII).
 fn nfcNormalizeHfCompat(allocator: Allocator, text: []const u8) (Error || Allocator.Error)!?[]u8 {
     // Fast scan: check if any non-ASCII byte exists, and whether any barrier exists.

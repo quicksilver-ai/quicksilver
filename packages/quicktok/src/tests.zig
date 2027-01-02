@@ -4094,14 +4094,18 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         //    changes NFC encoding of NFD "e\u{0301}" vs NFC "\u{00E9}" in both directions.
         {
             const nfc_tokens = [_][]const u8{
-                "<",              "|",       "f",        "i",        "m",        ">",        "h", "e",
+                "<",              "|",        "f",        "i",        "m",        ">",        "h",        "e",
                 "<|fim_prefix|>", "<think>",
                 // ByteLevel single-byte tokens for UTF-8 of U+00E9 (0xC3 0xA9) and U+0301 (0xCC 0x81).
-                "\u{00C3}", "\u{00A9}", "\u{00CC}", "\u{0123}",
+                 "\u{00C3}", "\u{00A9}", "\u{00CC}", "\u{0123}",
+                // The other bytes of U+105D2 (0xF0 0x90 0x97 0x92), U+0307 (0xCC 0x87) and U+105C9 (0xF0 0x90 0x97 0x89).
+                "\u{00F0}", "\u{0132}",
+                "\u{0139}",       "\u{0134}", "\u{0129}", "\u{012B}",
             };
             const nfc_types = [_]i32{
                 1, 1, 1, 1, 1, 1, 1, 1,
-                3, 4, 1, 1, 1, 1,
+                3, 4, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1,
             };
             const buildNfcGguf = struct {
                 fn run(a: std.mem.Allocator, pre: []const u8, nfc_opt: ?bool) ![]u8 {
@@ -4164,6 +4168,11 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
             // Default qwen2 enables NFC -> NFD collapses to NFC [10, 11].
             try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, nfc_q_def);
             try std.testing.expectEqualSlices(u32, nfc_q_def, nfd_q_def);
+
+            // A pair that only newer Unicode tables compose (to U+105C9) stays as it is, as in HF `tokenizers` 0.22.1.
+            const new_pair = try tok_q_def.encodeAlloc(gpa, "\u{105D2}\u{0307}", enc_opts);
+            defer gpa.free(new_pair);
+            try std.testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17, 12, 18 }, new_pair);
 
             // Explicit normalizer.nfc = false disables NFC on qwen2 -> NFD stays [7, 12, 13].
             const nfd_q_off = try tok_f.encodeAlloc(gpa, "e\u{0301}", enc_opts);

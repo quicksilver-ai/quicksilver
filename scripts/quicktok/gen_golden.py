@@ -6,6 +6,7 @@ Fail-closed guarantees (D4/D5/D6/D8/D10):
 - Never skips on missing Python packages, missing `quicktok-golden-driver`, or missing HF files.
 - Sweeps all 1,112,064 Unicode scalar values (0x0000..=0xD7FF, 0xE000..=0x10FFFF) unfiltered by
   Python's `unicodedata` across all pinned Apache-2.0 models (0 diffs).
+- Checks that `hf_nfc_barriers.zig` is what `nfc_barriers.py` makes, and encodes each of its two-code-point texts.
 - Verifies all 4 `(add_special_tokens, encode_special_tokens)` pairs and proves raw prompt text
   cannot inject special token IDs when `encode_special_tokens=True` (D5/D6).
 - Verifies step-by-step `DecodeStream` parity (`skip_special_tokens=True/False`) across SentencePiece
@@ -46,6 +47,8 @@ import tokenizers
 import transformers
 from jinja2.ext import loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+import nfc_barriers
 
 EXPECTED_TOKENIZERS_VER = "0.22.1"
 EXPECTED_JINJA2_VER = "3.1.6"
@@ -943,6 +946,8 @@ def main() -> int:
 
         refusal_goldens = verify_d10_request_refusals(qt)
 
+        nfc_barriers.check()
+        nfc_probes = nfc_barriers.probes()
         unicode_chunks = build_unicode_chunks()
         chat_cases = build_chat_cases()
         manifest_models = []
@@ -983,6 +988,13 @@ def main() -> int:
                 unicode_chunk_shas.append(hash_u32_le_hex(qt_ids))
             print(f"  [PASS] 1,112,064 Unicode scalar sweep ({len(unicode_chunks)} chunks, 0 diffs)")
 
+            for probe in nfc_probes:
+                py_ids = py_tok.encode(probe, add_special_tokens=False).ids
+                qt_ids = qt.encode(probe, False, False)
+                if py_ids != qt_ids:
+                    raise AssertionError(f"{m['name']} NFC mismatch on {probe!a}: py={py_ids} qt={qt_ids}")
+            print(f"  [PASS] {len(nfc_probes)} NFC texts of two code points (0 diffs)")
+
             # 2. All 4 (add_special_tokens, encode_special_tokens) pairs + prompt injection check
             special_probes = [
                 f"prefix {m['injection_token']} suffix",
@@ -993,6 +1005,7 @@ def main() -> int:
                 # Combining marks after punctuation: vowel signs, and the emoji selector U+FE0F.
                 "\"])\u064e\u0628 ();\u0e31\u0e19 //\u0bbe\u0b95",
                 "Note \u26a0\ufe0f: we \u2764\ufe0f tests!!\u2600\ufe0f (\u2714\ufe0f)\n\u2139\ufe0f 1\ufe0f\u20e3",
+                " ".join(nfc_probes),  # for the replay on the other targets
             ]
             for add_sp in (False, True):
                 for enc_sp in (False, True):
