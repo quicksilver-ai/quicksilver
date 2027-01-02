@@ -103,7 +103,7 @@ jobs:
         run: |
           args=(--packages packages-source --archives "$RUNNER_TEMP/archives" --zig "$(command -v zig)" --old-qpk "$VERSION")
           parts=(cd)
-          if [ "$NEW_QPK" = true ]; then args+=(--qpk-source qpk-source); parts=(ab cd f g); fi
+          if [ "$NEW_QPK" = true ]; then args+=(--qpk-source qpk-source); parts=(ab cd f g h); fi
           if [ -n "$TESTS" ]; then read -ra parts <<< "$TESTS"; fi
           pids=() red=0
           for part in "${parts[@]}"; do

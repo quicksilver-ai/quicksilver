@@ -12,13 +12,16 @@ With the public qpk of --old-qpk, which does not know archives of libraries. It 
 quicksilver-ai, so there all our packages come from another publisher, whom the user trusts:
   (c) it takes the source, builds it, and the same Zig project compiles;
   (d) without the key `library` in release.json it stops. This shows that (c) tests the right thing.
-With both, one lock and two versions of qpk:
+One lock on two computers. An install ends with the library or with a stop that names the package. After each install
+the library loads, `qpk verify` passes, and a second install with --frozen changes nothing:
   (f) the new qpk locks the ready-built library, and the old one installs from this lock, plain and with --frozen;
-  (g) the old qpk locks the source, and the new one installs from this lock, plain and with --frozen.
+  (g) the old qpk locks the source, and the new one installs from this lock, plain and with --frozen;
+  (h) the new qpk installs with --frozen where the release has no archive for the computer: it builds the library if the
+      lock comes from an install, and stops if the lock comes from `qpk lock` alone. With an archive that lock is enough.
 Without archives:
   (e) the public qpk of --old-qpk installs each package of --source from its source, and a Zig project compiles it.
 
-  test-qpk-library-archives.py --packages DIR --archives DIR --zig ZIG [--qpk-source DIR] [--old-qpk X.Y.Z] [--tests abcdfg]
+  test-qpk-library-archives.py --packages DIR --archives DIR --zig ZIG [--qpk-source DIR] [--old-qpk X.Y.Z] [--tests abcdfgh]
   test-qpk-library-archives.py --packages DIR --zig ZIG --old-qpk X.Y.Z --source NAME...
 """
 
@@ -46,9 +49,10 @@ ready = load(Path(__file__).with_name("test-qpk-ready-built.py"), "ready_built")
 record = ready.record
 
 
-def add_archives(h, folder, archives, key, manifest, drop=()):
+def add_archives(h, folder, archives, key, manifest, drop=(), elsewhere=False):
     """Adds the archives of its version to one release, as `qpk publish --asset` does, and signs it again. qpk wants
-    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher."""
+    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher. With
+    `elsewhere` the release says that each archive is for the other processor."""
     release = json.loads((folder / "release.json").read_text())
     prefix = release["tag"].removesuffix(f"-v{release['version']}")
     for meta in sorted(archives.glob(f"{prefix}-{release['version']}-*.meta.json")):
@@ -62,6 +66,8 @@ def add_archives(h, folder, archives, key, manifest, drop=()):
                 shutil.copyfile(manifest, inside)
                 h.pack_deterministic_tar_gz(stage, str(folder / asset["name"]))
                 asset["sha256"] = h.sha256_file(str(folder / asset["name"]))
+        if elsewhere:
+            asset["arch"] = {"arm64": "x86_64", "x86_64": "arm64"}[asset["arch"]]
         release["assets"].append({**{k: v for k, v in asset.items() if k not in ("toolchain", *drop)}, "kind": "prebuilt"})
     assert len(release["assets"]) > 1, f"no archive for {release['tag']} in {archives}"
     for name in ("SHA256SUMS", "SHA256SUMS.sig"):
@@ -76,13 +82,13 @@ def parse():
     parser.add_argument("--archives", type=os.path.abspath)
     parser.add_argument("--qpk-source", type=os.path.abspath)
     parser.add_argument("--old-qpk")
-    parser.add_argument("--tests", default="abcdfg")
+    parser.add_argument("--tests", default="abcdfgh")
     parser.add_argument("--source", nargs="+", default=[])
     args = parser.parse_args()
     if args.source and not args.old_qpk or not args.source and not args.archives:
         parser.error("give --archives, or --source with --old-qpk")
     tests = set("e" if args.source else args.tests)
-    missing = tests & set(("" if args.qpk_source else "abfg") + ("" if args.old_qpk else "cdfg"))
+    missing = tests & set(("" if args.qpk_source else "abfgh") + ("" if args.old_qpk else "cdfg"))
     # The default is every test that these arguments allow.
     if missing and args.tests != parser.get_default("tests"):
         parser.error(f"the tests {''.join(sorted(missing))} need --qpk-source or --old-qpk")
@@ -109,7 +115,7 @@ def main():
         libraries = h.run_cmd(["bash", f"{args.packages}/scripts/package-library.sh", "--list"]).stdout.split() if args.archives else []
         offline = " ".join(f"'{word}'" for word in other.without_network())
 
-        def publish(name, slug, drop=()):
+        def publish(name, slug, **how):
             """Releases of all packages in the checkout other.ROOT, the libraries with their archives. Returns what a
             user needs to reach them."""
             source = work / f"{name}-source.git"
@@ -119,7 +125,7 @@ def main():
             for release in releases:
                 if folder := folders.get(release["tag"]):
                     manifest = Path(other.ROOT, folder, "quickpack.yaml")
-                    add_archives(h, Path(release["dir"]), Path(args.archives), key, manifest, drop)
+                    add_archives(h, Path(release["dir"]), Path(args.archives), key, manifest, **how)
             server = h.start_local_release_server(str(work / name / "releases"), {slug: releases}, {slug: str(bare)})
             servers.append(server)
             return slug, {
@@ -140,7 +146,7 @@ def main():
             return found
 
         def installs(who, command, want, refuse=()):
-            """Installs with every approval, and builds the Zig project without a network."""
+            """Installs with every approval."""
             who.run("qpk approve --endpoint cpu")
             rc, text = who.run(command)
             record(f"{who.name}: {command}", rc == 0, f"exit {rc}")
@@ -148,18 +154,46 @@ def main():
                 record(f"{who.name}: qpk says '{line}'", line in text)
             for line in refuse:
                 record(f"{who.name}: qpk does not say '{line}'", line not in text)
-            if rc == 0 and who.check(f"{offline} zig build"):
+            return rc == 0
+
+        def builds(who):
+            """Builds the Zig project without a network, and runs it."""
+            if who.check(f"{offline} zig build"):
                 who.check("zig-out/bin/app")
 
         def compiles(who, want, refuse=()):
-            if who.check("qpk lock --endpoint cpu"):
-                installs(who, "qpk install --endpoint cpu", want, refuse)
+            if who.check("qpk lock --endpoint cpu") and installs(who, "qpk install --endpoint cpu", want, refuse):
+                builds(who)
+
+        def copy_lock(writer, reader):
+            for file in ("quickpack.yaml", "quickpack.lock"):
+                shutil.copyfile(writer.project / file, reader.project / file)
+
+        def holds(who, name):
+            """After an install from the lock of somebody else."""
+            lock = who.project / "quickpack.lock"
+            who.use(name)
+            who.check("qpk verify --endpoint cpu")
+            before = lock.read_bytes()
+            who.check("qpk install --endpoint cpu --frozen")
+            record(f"{who.name}: the second install changes nothing in quickpack.lock", lock.read_bytes() == before)
+            who.use(name)
+            who.check("qpk verify --endpoint cpu")
+            builds(who)
+
+        def stops(who, command):
+            """The install must name a library that is not there. Lines about the download name every package."""
+            rc, text = who.run(command)
+            other_lines = [line for line in text.splitlines() if not re.match(
+                r"qpk: (device |installing |installed |[\w.-]+: (using|no ready-built|ready-built for))", line)]
+            named = any(re.search(rf"\b{name}\b", line) for line in other_lines for name in libraries)
+            record(f"{who.name}: {command} stops and names the package", rc != 0 and "NotBuilt" in text and named, f"exit {rc}")
 
         def from_source(name):
             return [f"qpk: {name}: no ready-built package for this machine: using the source archive", f"qpk: building '{name}'"]
 
         new = {"path": str(work / "qpk/bin")}
-        if tests & set("abfg"):
+        if tests & set("abfgh"):
             h.run_cmd([args.zig, "build", "qpk", "-Dprecompile-metal=false", f"-Dtest-release-key={h.public_key(key)}",
                        "--prefix", str(work / "qpk")], cwd=args.qpk_source)
         if tests & set("ab"):
@@ -178,7 +212,7 @@ def main():
                 b = user("b-quickgroup-common", "quickgroup-common", place, zig=args.zig, **new)
                 compiles(b, ["qpk: quickdevice: ready-built for "])
 
-        if tests & set("cdefg"):
+        if tests & set("cdefgh"):
             # qpk puts a dependency beside a package for its build only if both are from one repository.
             fork = work / "fork"
             h.run_cmd(["git", "clone", "-q", "--no-tags", args.packages, str(fork)])
@@ -225,14 +259,38 @@ def main():
                         reader = acme(f"{test}-{name}-reader{how}", name, **second)
                         if not reader:
                             continue
-                        for file in ("quickpack.yaml", "quickpack.lock"):
-                            shutil.copyfile(writer.project / file, reader.project / file)
+                        copy_lock(writer, reader)
                         # The lock of the old qpk also says `archive_kind: prebuilt` for a package that it built. So the new
                         # one may take either archive, and the log shows which. Both have the same source files.
                         want, refuse = ([f"qpk: building '{name}'"], ready_built) if test == "f" else ([], [])
-                        installs(reader, f"qpk install --endpoint cpu {how}".strip(), want, refuse)
-                        same = (reader.project / "quickpack.lock").read_bytes() == (writer.project / "quickpack.lock").read_bytes()
-                        print(f"          NOTE {reader.name}: quickpack.lock is {'the same' if same else 'changed'}", flush=True)
+                        if installs(reader, f"qpk install --endpoint cpu {how}".strip(), want, refuse):
+                            same = (reader.project / "quickpack.lock").read_bytes() == (writer.project / "quickpack.lock").read_bytes()
+                            print(f"          NOTE {reader.name}: quickpack.lock is {'the same' if same else 'changed'}", flush=True)
+                            holds(reader, name)
+
+            if "h" in tests:
+                elsewhere, frozen = publish("elsewhere", OTHER, elsewhere=True), "qpk install --endpoint cpu --frozen"
+                for name in ("quickengine", "quickbatch"):
+                    ready_built, building = f"qpk: {name}: ready-built for ", f"qpk: building '{name}'"
+                    writer = acme(f"h-{name}-writer", name, **new)
+                    if not writer or not writer.check("qpk lock --endpoint cpu"):
+                        continue
+                    # The lock of `qpk lock` alone.
+                    if reader := acme(f"h-{name}-only-locked", name, **new):
+                        copy_lock(writer, reader)
+                        if installs(reader, frozen, [ready_built]):
+                            holds(reader, name)
+                    if reader := acme(f"h-{name}-only-locked-elsewhere", name, elsewhere, **new):
+                        copy_lock(writer, reader)
+                        reader.run("qpk approve --endpoint cpu")
+                        stops(reader, frozen)
+                    # The lock of an install.
+                    if installs(writer, "qpk install --endpoint cpu", [ready_built], [building]):
+                        writer.run(f"grep -A 20 '^      {name}:$' quickpack.lock")
+                        if reader := acme(f"h-{name}-installed-elsewhere", name, elsewhere, **new):
+                            copy_lock(writer, reader)
+                            if installs(reader, frozen, [building], [ready_built]):
+                                holds(reader, name)
     finally:
         for server in servers:
             server.shutdown()
