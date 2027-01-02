@@ -172,7 +172,7 @@ jobs:
           # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
           if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
           scripts/ci/run-test scripts/test-qpk-library-archives.py --packages "$PWD" --qpk-source "$PWD" --zig "$(command -v zig)" \
-            --archives "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" --old-qpk 0.7.5 --tests abc
+            --archives "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" --old-qpk 0.7.5 --tests abcfgh --side-by-side
       - name: Check the licenses of all files and the source of every package
         run: scripts/ci/run-test scripts/test-qpk-own-archives.sh
       - name: Build each package in a project of another repository
