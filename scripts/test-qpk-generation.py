@@ -1187,17 +1187,19 @@ def program_only_where_its_command_is_linked(p: Project) -> None:
     repo = Monorepo(p)
     repo.package("packages/tool")
     manifest = repo.dir / "packages/tool/quickpack.yaml"
-    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    # `qpk add` takes a package that names no kind as a kernel, and `user` needs this one as a library.
+    manifest.write_text(manifest.read_text() + "  kind: lib\nbin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
     repo.package("packages/user", repo.need("packages/tool"))
     repo.release("packages/tool", "packages/user")
     marker, command = "marker", p.root / "home/.local/bin/tool"
 
     note = "its command is installed with `qpk install -g tool`"
 
-    def files_only() -> None:
+    def files_only(when: str) -> None:
         r = p.run("install")
-        assert r.returncode == 0 and note not in r.stderr, r.stderr[-600:]
-        assert p.file("tool", "data").exists() and not p.file("tool", marker).exists(), "the program was built"
+        assert r.returncode == 0 and note not in r.stderr, f"{when}: {r.stderr[-600:]}"
+        assert p.file("tool", "data").exists(), f"{when}: the files are not there: {r.stderr[-1500:]}"
+        assert not p.file("tool", marker).exists(), f"{when}: the program was built: {r.stderr[-1500:]}"
         p.ok("verify")
         p.ok("install", "--frozen")
         p.ok("clean")
@@ -1214,21 +1216,21 @@ def program_only_where_its_command_is_linked(p: Project) -> None:
         assert p.file("tool", marker).exists() and command.is_symlink(), "--frozen lost the program"
 
     repo.depend("packages/user")
-    files_only()
+    files_only("a project that needs it through another package")
     r = p.run("add", "github:acme/mono//packages/tool@^0.1.0")
     assert r.returncode == 0 and r.stderr.count(note) == 1, r.stderr[-600:]
-    files_only()
+    files_only("a project that names it")
 
     work_on_the_users_packages(p)
     repo.depend("packages/user")
-    files_only()
+    files_only("the user, through another package")
     repo.depend("packages/tool")
     r = p.run("install")
     assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
     p.install_built("tool")
     program()
     p.ok("remove", "tool")
-    files_only()
+    files_only("the user, after the removal")
     p.ok("add", "github:acme/mono//packages/tool@^0.1.0")
     program()
 
