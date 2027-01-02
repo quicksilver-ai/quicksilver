@@ -169,17 +169,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
-          if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+          # Test (a) installs and loads the files packed here. The others compile the source, which is too slow on
+          # GitHub's Mac, so only the two Linux hosts run them.
+          tests=a
+          if [ "$(uname)" = Linux ]; then
+            tests=abcfghi
+            # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
           scripts/ci/run-test scripts/test-qpk-library-archives.py --packages "$PWD" --qpk-source "$PWD" --zig "$(command -v zig)" \
-            --archives "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" --old-qpk 0.7.5 --tests abcfghi --side-by-side
-      - name: Check the licenses of all files and the source of every package
-        run: scripts/ci/run-test scripts/test-qpk-own-archives.sh
-      - name: Build each package in a project of another repository
-        run: |
-          # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
-          if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
-          scripts/ci/run-test scripts/test-qpk-other-repository.py --all
+            --archives "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" --old-qpk 0.7.5 --tests "$tests" --side-by-side
       - name: Rehearse binary and source installation
         run: |
           scripts/ci/run-test scripts/test-qpk-installer.sh "$QPK_VERSION" ${{ matrix.target }}
@@ -271,6 +270,14 @@ jobs:
         run: |
           zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-projects.sh
+      - name: Build each package in a project of another repository
+        run: |
+          # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
+          if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+          scripts/ci/run-test scripts/test-qpk-other-repository.py --all
+      - name: Check the licenses of all files and the source of every package
+        run: |
+          scripts/ci/run-test scripts/test-qpk-own-archives.sh
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:source --event "${{ github.event_name }}"
 

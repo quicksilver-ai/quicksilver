@@ -366,7 +366,10 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
         steps.append(["sh", "-c", f"cp -R .quickpack ../again && chmod -R u+w ../again && cd ../again/{SECTIONS[p.kind]}/{p.name} && rm -rf zig-out && {p.build}"])
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
         alone = cmd[0] in ("sh", "zig")
-        r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        try:
+            r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        except subprocess.TimeoutExpired as late:
+            return False, f"FAIL: {p.label}: {Path(cmd[0]).name} {' '.join(cmd[1:])}: stopped after {late.timeout:.0f} seconds"
         text = (r.stdout + r.stderr).strip()
         if r.returncode == 0:
             # `qpk lock` writes a lock without builds, and --frozen does what the lock says. So only a plain install builds.
