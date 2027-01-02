@@ -6,6 +6,7 @@
 //! - `.llamacpp`: line-for-line port of `llama.cpp` `tools/perplexity/perplexity.cpp`
 //!   (`713fee7fb05c`, `--kl-divergence-base` + `--kl-divergence`), scoring rows
 //!   `n_ctx / 2 .. n_ctx - 2` with the `uint16` reference base quantization and 16-nat floor.
+//!   Copyright (c) 2023-2026 The ggml authors (MIT, see NOTICE).
 //!
 //! Both methods stream `MSLGT001` records directly from files or byte slices with O(vocab)
 //! working memory and emit the exact statistics block format parsed by the standard summary tool.

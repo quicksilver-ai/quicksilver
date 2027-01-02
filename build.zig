@@ -2208,6 +2208,12 @@ pub fn build(b: *std.Build) void {
         })
     else
         null;
+    const quickgrammar_mod = b.addModule("quickgrammar", .{
+        .root_source_file = b.path("packages/quickgrammar/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsyaml", .module = core.qsyaml }},
+    });
     const quickterm_mod = b.modules.get("quickterm").?;
     const qdev_mod = core.quickdevice;
     const builtin_recipes_mod = addBuiltinRecipesModule(b, target, optimize);
@@ -2250,6 +2256,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "qsgate", .module = core.qsgate },
                 .{ .name = "quickengine", .module = qe_mod },
+                .{ .name = "quickgrammar", .module = quickgrammar_mod },
                 .{ .name = "quickstream", .module = qst_serve_mod },
                 .{ .name = "quicktok", .module = quicktok_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
@@ -3104,6 +3111,10 @@ pub fn build(b: *std.Build) void {
     qsenv_test_step.dependOn(&run_qsenv.step);
     test_step.dependOn(qsenv_test_step);
 
+    const quickgrammar_test_step = b.step("quickgrammar-test", "Run the unit tests of the JSON token mask");
+    quickgrammar_test_step.dependOn(&b.addRunArtifact(addQsTest(b, "quickgrammar-test", quickgrammar_mod, filters)).step);
+    test_portable_step.dependOn(quickgrammar_test_step);
+
     const quickterm_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickterm/src/tests.zig"),
         .target = target,
@@ -3438,6 +3449,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "quickengine", .module = qe_tsan_mod },
+                .{ .name = "quickgrammar", .module = quickgrammar_mod },
                 .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
                 .{ .name = "quicktok", .module = quicktok_tsan_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
@@ -3528,6 +3540,21 @@ pub fn build(b: *std.Build) void {
             .root_module = quicktok_driver_mod,
         });
         quicktok_driver_step.dependOn(&b.addInstallArtifact(quicktok_driver_exe, .{}).step);
+
+        const quickgrammar_bench_exe = b.addExecutable(.{
+            .name = "quickgrammar-bench",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/quickgrammar_bench.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quickgrammar", .module = quickgrammar_mod },
+                    .{ .name = "quicktok", .module = quicktok_mod },
+                },
+            }),
+        });
+        b.step("quickgrammar-bench", "Build and install the program that measures the JSON token mask")
+            .dependOn(&b.addInstallArtifact(quickgrammar_bench_exe, .{}).step);
 
         if (quickserve_mod_opt) |quickserve_mod| {
             const qs_serve_qt_test_mod = b.createModule(.{
@@ -5815,6 +5842,7 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "qsyaml", .module = core.qsyaml },
                         .{ .name = "qsenv", .module = core.qsenv },
                         .{ .name = "quickengine", .module = qe_mod },
+                        .{ .name = "quickgrammar", .module = quickgrammar_mod },
                         .{ .name = "quickstream", .module = qst_serve_mod },
                         .{ .name = "quicktok", .module = qt_audit_mod },
                         .{ .name = "quickdevice", .module = qdev_mod },

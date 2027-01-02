@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.5, with quickdevice 0.1.4. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The [releases page](https://github.com/quicksilver-ai/quicksilver/releases) lists the versions. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -333,7 +333,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ### Go back
 
-`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
+`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It passes over a version that is damaged or too old; the install that replaced it names it. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
 
 ### Shared store
 

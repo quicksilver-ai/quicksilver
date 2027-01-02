@@ -187,7 +187,7 @@ mv empty.yaml quickpack.yaml
 saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
 printf broken > "$saved/libquickmetal.$suffix"
 if "$qpk" rollback >log 2>&1; then exit 1; fi
-grep HashMismatch log
+grep PreviousDamaged log
 test ! -e "$wired"
 cp "$saved/example/libquickmetal.$suffix" "$saved/libquickmetal.$suffix"
 # The lock keeps its resolution only if it fits quickpack.yaml at the time of the rollback.
@@ -244,12 +244,10 @@ done
     if "$qpk" rollback >reason.log 2>&1; then exit 1; fi
     slot=".qpk-history/$(cat .quickpack/.qpk-previous)"
     expected=$(sed 's/^sha256-tree-v2://' "$slot/digest")
-    grep -qE "^qpk rollback: the files in $slot changed after they were saved: their digest is [0-9a-f]{64}, not $expected\. " reason.log
-    grep -qF ", not $expected. Run \`qpk clean && qpk install --frozen\` to install quickpack.lock again; then \`qpk gc\` removes that folder" reason.log
-    grep -qF 'qpk rollback: files are not the ones that were expected' reason.log
-    # shellcheck disable=SC2016 # the backticks are part of the message
-    grep -qF 'run `qpk clean && qpk install --frozen`' reason.log
-    test "$(tail -n 1 reason.log)" = 'error: HashMismatch'
+    grep -qE "^qpk rollback: cannot go back to $slot: its files changed: their digest is [0-9a-f]{64}, not $expected\$" reason.log
+    grep -qF 'qpk rollback: the earlier installation cannot be used any more' reason.log
+    if grep -qE 'qpk (lock|clean)' reason.log; then exit 1; fi
+    test "$(tail -n 1 reason.log)" = 'error: PreviousDamaged'
 )
 
 # qpk init must refuse to overwrite an existing quickpack.yaml unless --force (#441).

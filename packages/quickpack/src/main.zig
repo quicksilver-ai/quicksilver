@@ -1148,10 +1148,12 @@ fn runInstallWithGen(
             fm.expected,
             offline,
             if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
+            is_user_scope,
         );
         if (replay == .warm and !opts.rebuild) {
             replay = try resolution.replayOnThisMachine(allocator, io, fm.section, ctx.cli_env.toolEnv(), ctx.cli_env.homeEnv(), effective_run_builds and !offline);
         }
+        if (replay == .warm and !opts.rebuild and try fetcher.mayHaveWrongNeighbour(allocator, ".", fm.section)) replay = .stage;
         if (frozen and !offline) {
             try fetcher.verifyFrozenSectionReleasePins(
                 allocator,
@@ -1167,8 +1169,14 @@ fn runInstallWithGen(
             .warm => {
                 if (!opts.rebuild) {
                     const live = manifest.STORE_DIR;
+                    if (!no_build) try resolution.requireLibraries(allocator, io, live, fm.section, m, triple);
                     try fetcher.refuseExtraPackages(allocator, live, fm.section, "qpk install");
                     try fetcher.runtimeLibrariesForSectionCmd(allocator, live, fm.section, "qpk install");
+                    try fetcher.refreshStoreLock(allocator, io, gen, fm.section, .{
+                        .home_env = ctx.cli_env.homeEnv(),
+                        .explicit_global_dir = ctx.global_dir,
+                        .no_modify_path = opts.no_modify_path,
+                    });
                     std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
                     return;
                 }
@@ -1187,7 +1195,7 @@ fn runInstallWithGen(
             // lock, so the manifest and the patches must still be those of the lock (#1940). The
             // other packages stay as they are; the store need not hold them.
             const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
-            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null, is_user_scope);
         }
     }
 
@@ -2075,8 +2083,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
+    const user_dir = try bin_links.detectUserScopeGlobalDir(allocator, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_dir) |g| allocator.free(g);
     var own: VerifyCommand = .{
         .ctx = ctx,
+        .user_scope = user_dir != null,
         .section = active_sec,
         .project = if (m_opt) |*m| m else null,
         .triple = triple,
@@ -2101,6 +2112,7 @@ const VerifyCommand = struct {
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
+    user_scope: bool,
     /// The build inputs of the package that is checked now; null if it is not built.
     inputs: ?@import("approval.zig").Inputs = null,
     /// What the machine gives a build now; read for the first package that was built.
@@ -2113,14 +2125,14 @@ const VerifyCommand = struct {
 
     pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
         const resolution = @import("resolution.zig");
-        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple);
+        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple, self.user_scope);
     }
 
     pub fn package(self: *VerifyCommand, found: fetcher.VerifiedPackage) !void {
         const resolution = @import("resolution.zig");
         const allocator = self.ctx.gpa;
         const e = found.entry;
-        const expected_hex = try manifest.validateLockedPin(e, process_scope.get());
+        const expected_hex = try manifest.validateLockedPin(e);
         if (found.not_built) {
             std.debug.print("qpk verify: FAIL {s} is not built; run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install }}) });
             return error.NotBuilt;
@@ -2269,6 +2281,7 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
+    _ = try lock_reader.requirePin(e, process_scope.get());
     var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
@@ -4410,6 +4423,7 @@ fn scanLockedEntries(
                 continue;
             },
         };
+        _ = try lock_reader.requirePin(le, process_scope.get());
         var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {

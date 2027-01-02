@@ -2,7 +2,7 @@
 name: Quicktok
 
 "on":
-  # A pull request into main and a push to main run it as a part of ci.yml.
+  # A pull request into main with the whole Linux set and a push to main run it as a part of ci.yml.
   pull_request:
     branches: ['batch/**']
     paths:
