@@ -619,7 +619,7 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
         var host = try qd.probeHostDevices(allocator, .{ .query_metal = query_metal, .overlays = null });
         defer host.deinit(allocator);
         qd.device_file.declare(allocator, file_path, declare_flags, &host, &diag, &bad_flag) catch |err| {
-            exitOnBadFlag(err, bad_flag);
+            exitOnBadFlag(err, file_path, bad_flag);
             printWriteErrorAndExit("declare", file_path, err, &diag);
         };
         std.debug.print("quickdevice: updated '{s}'\n", .{file_path});
@@ -660,17 +660,18 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     defer prof.deinit(allocator);
 
     qd.applyDeclareFlags(&prof, allocator, declare_flags, &bad_flag) catch |err| {
-        exitOnBadFlag(err, bad_flag);
+        exitOnBadFlag(err, file_path, bad_flag);
         return err;
     };
     qd.device_file.writeComplete(allocator, file_path, &prof, &diag) catch |err| printWriteErrorAndExit("declare", file_path, err, &diag);
     std.debug.print("quickdevice: updated '{s}' ({s})\n", .{ file_path, prof.device_id });
 }
 
-fn exitOnBadFlag(err: anyerror, bad_flag: []const u8) void {
+fn exitOnBadFlag(err: anyerror, path: []const u8, bad_flag: []const u8) void {
     switch (err) {
         error.UnsetFlagValue => std.debug.print("quickdevice declare: {s} requires a non-empty, non-zero value\n", .{bad_flag}),
         error.InvalidOverride => std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{bad_flag}),
+        error.InvalidOverrideKey => std.debug.print("quickdevice declare: '{s}' was not changed (key '{s}'): {s}\n", .{ path, bad_flag, qd.profile.INVALID_OVERRIDE_KEY }),
         else => return,
     }
     std.process.exit(1);

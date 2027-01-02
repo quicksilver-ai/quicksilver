@@ -957,7 +957,7 @@ pub fn checkLock(
 
                 if (sec.resolution == null) return error.ResolutionDrift;
                 for (sec.entries.items) |*e| {
-                    _ = manifest.validateLockedPin(e, null) catch return error.LockfileMalformed;
+                    _ = lock_reader.requirePin(e, null) catch return error.LockfileMalformed;
                 }
 
                 const match_opt = sec.checkFingerprintInDir(alloc, &m, proj_dir.fd, null) catch |err| switch (err) {

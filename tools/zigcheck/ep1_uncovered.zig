@@ -123,7 +123,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/manifest.zig", .decl = "TargetTriple.formatKeyAlloc" },
     .{ .path = "packages/quickpack/src/manifest.zig", .decl = "baseIdentityDigest" },
     .{ .path = "packages/quickpack/src/manifest.zig", .decl = "baseIdentitySha256" },
-    .{ .path = "packages/quickpack/src/manifest.zig", .decl = "formatBaseIdentity" },
     .{ .path = "packages/quickpack/src/manifest.zig", .decl = "formatEdgeWantAlloc" },
     .{ .path = "packages/quickpack/src/manifest.zig", .decl = "formatRootFromAlloc" },
     .{ .path = "packages/quickpack/src/manifest.zig", .decl = "formatSectionKeyAlloc" },

@@ -106,7 +106,7 @@ jobs:
   stage:
     needs: [route, route-mac, hosts]
     if: ${{ !cancelled() && needs.hosts.result == 'success' }}
-    timeout-minutes: 90
+    timeout-minutes: 130
     # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
     strategy:
       fail-fast: false
@@ -164,7 +164,7 @@ jobs:
         run: |
           # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
           if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
-          scripts/ci/run-test scripts/test-qpk-other-repository.py
+          scripts/ci/run-test scripts/test-qpk-other-repository.py --all
       - name: Rehearse binary and source installation
         run: |
           scripts/ci/run-test scripts/test-qpk-installer.sh "$QPK_VERSION" ${{ matrix.target }}

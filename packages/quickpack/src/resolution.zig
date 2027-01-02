@@ -125,7 +125,7 @@ pub fn checkFingerprintInDir(
         return error.AddressHoldsLogin;
     }
     for (sec.entries.items) |*e| {
-        _ = try manifest.validateLockedPin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.get());
     }
 
     if (try sec.checkFingerprintInDir(a, m, project_fd, fixed_builds)) |hit| {
@@ -197,7 +197,7 @@ pub fn fitsProject(a: Allocator, sec: *const manifest.LockSection, m: *manifest.
 
 /// Whether the lock inside the installed store has the same section. A store without a lock that can be
 /// read proves nothing.
-fn isInstalled(a: Allocator, project_fd: fsopen.Fd, sec: *const manifest.LockSection) !bool {
+pub fn isInstalled(a: Allocator, project_fd: fsopen.Fd,sec: *const manifest.LockSection) !bool {
     var installed = lock_reader.read(a, project_fd, store.STORE_LOCK_DISPLAY_PATH, "", .{
         .command = "",
         .scope = process_scope.get(),
@@ -622,6 +622,127 @@ pub fn checkEntryBuiltMatches(
     return if (derived_built) inputs else null;
 }
 
+/// For an install from a lock whose section has no builds: refuses a package that has a library here if the
+/// library is not there, so that no such install ends well without it. A ready-built package has it, and nobody
+/// needs the library of one that is only a source.
+pub fn requireLibraries(
+    a: Allocator,
+    io: std.Io,
+    store_root: []const u8,
+    sec: *const manifest.LockSection,
+    m: ?*const manifest.Manifest,
+    triple: manifest.TargetTriple,
+) !void {
+    if (sec.buildMode().allowsBuilds()) return;
+    var opened = try store.Store.openRoot(a, store_root);
+    defer opened.deinit(a);
+    if (opened != .ok) return;
+    var receipt = try receipt_mod.Receipt.readOptionalFromStoreFd(a, opened.ok.fd);
+    defer receipt.deinit();
+    var missing = false;
+    for (sec.entries.items) |*e| {
+        if (receipt.find(e.kind, e.name)) |re| if (re.build_mode == .prebuilt) continue;
+        var opened_pkg = try opened.ok.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        if (opened_pkg != .ok) continue;
+        const library = (try missingLibraryAlloc(a, &opened_pkg.ok, e, triple)) orelse continue;
+        defer a.free(library);
+        _ = (try buildInputs(a, io, &opened.ok, sec, m, e, &opened_pkg.ok, triple)) orelse continue;
+        std.debug.print("qpk: '{s}' is installed without its library {s}: {s} allows no build, and there is no ready-built one for this machine\n", .{ e.name, library, manifest.LOCK_FILE });
+        missing = true;
+    }
+    if (missing) return error.NotBuilt;
+}
+
+/// The library that the installed package `pkg` declares for the target, if it is not there.
+fn missingLibraryAlloc(a: Allocator, pkg: *const store.Dir, e: *const manifest.LockEntry, triple: manifest.TargetTriple) !?[]u8 {
+    var pm = (dep_manifest.installedManifest(a, pkg, e) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidTransitiveManifest,
+    }) orelse return null;
+    defer pm.deinit();
+    const entrypoint = pm.resolveEntrypoint(triple.backend) orelse return null;
+    const library = try manifest.resolveLibraryPathAlloc(a, entrypoint.library, triple.os);
+    errdefer a.free(library);
+    const policy: fsopen.Policy = .{ .source = .project, .max_bytes = 0 };
+    var found = try fsopen.statOptional(a, pkg.fd, library, policy, .file) != null;
+    // A package that brings its repository has the library in its folder there.
+    if (!found) if (e.subdir) |subdir| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ subdir, library });
+        defer a.free(path);
+        found = try fsopen.statOptional(a, pkg.fd, path, policy, .file) != null;
+    };
+    if (!found) return library;
+    a.free(library);
+    return null;
+}
+
+test "error-path: requireLibraries, missingLibraryAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const library = "entrypoints:\n  default:\n    library: zig-out/lib/libx{ext}\n";
+    const build = "    build: make\n";
+    const Case = struct { name: []const u8, more: []const u8, file: ?[]const u8 = null, dep: []const u8 = "", refused: bool = false };
+    const cases = [_]Case{
+        .{ .name = "none", .more = library ++ build, .refused = true },
+        .{ .name = "there", .more = library ++ build, .file = "zig-out/lib/libx.so" },
+        .{ .name = "other-system", .more = library ++ build, .file = "zig-out/lib/libx.dylib", .refused = true },
+        .{ .name = "source", .more = library ++ build, .dep = "    source_only: true\n" },
+        .{ .name = "nobuild", .more = library },
+        .{ .name = "nolibrary", .more = "entrypoints:\n  metal:\n    library: a{ext}\n" ++ build },
+    };
+    for (&cases) |*case| {
+        const folder = try std.fmt.allocPrint(gpa, "libs/{s}", .{case.name});
+        defer gpa.free(folder);
+        try tmp.dir.createDirPath(io, folder);
+        const file = try std.fmt.allocPrint(gpa, "{s}/quickpack.yaml", .{folder});
+        defer gpa.free(file);
+        const text = try std.fmt.allocPrint(gpa, "package:\n  name: {s}\n  version: 0.1.0\n{s}", .{ case.name, case.more });
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = text });
+        if (case.file) |name| {
+            const made = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ folder, name });
+            defer gpa.free(made);
+            try tmp.dir.createDirPath(io, std.fs.path.dirname(made).?);
+            try tmp.dir.writeFile(io, .{ .sub_path = made, .data = "x" });
+        }
+    }
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, sroot: []const u8, all: []const Case) !void {
+            const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" };
+            for (all) |*case| {
+                const text = try std.fmt.allocPrint(a, "package:\n  name: app\n  version: 0.1.0\nlibs:\n  {s}:\n    source: path\n    path: x\n{s}", .{ case.name, case.dep });
+                defer a.free(text);
+                var m = try manifest.Manifest.parseFromYaml(a, text);
+                defer m.deinit();
+                var entries = [_]manifest.LockEntry{.{ .name = @constCast(case.name), .kind = .lib, .source = .path, .resolved = @constCast("path:x"), .sha256 = @constCast("") }};
+                var sec: manifest.LockSection = .{ .key = @constCast("cpu/linux/x86_64"), .backend = @constCast("cpu"), .os = @constCast("linux"), .arch = @constCast("x86_64"), .entries = .fromOwnedSlice(&entries) };
+                if (requireLibraries(a, std.testing.io, sroot, &sec, &m, triple)) |_| {
+                    try std.testing.expect(!case.refused);
+                } else |err| {
+                    if (err != error.NotBuilt) return err;
+                    try std.testing.expect(case.refused);
+                }
+                // A section with builds has its own checks.
+                sec.build_mode = .build;
+                try requireLibraries(a, std.testing.io, sroot, &sec, &m, triple);
+
+                var opened = try store.Store.openRoot(a, sroot);
+                defer opened.deinit(a);
+                var pkg = try opened.ok.openPackage(.lib, case.name);
+                defer pkg.deinit(a);
+                if (try missingLibraryAlloc(a, &pkg.ok, &entries[0], triple)) |path| a.free(path);
+            }
+        }
+    }.body, .{ root, &cases });
+    try std.testing.expect(runs >= 2);
+}
+
 pub const Replay = enum { warm, stage };
 
 /// The part of `preflight` that needs only the project in the folder `project_fd`: its own
@@ -667,7 +788,7 @@ pub fn preflightProject(
         if (!std.mem.eql(u8, &want_key, &entry_key)) return error.UnboundEdge;
     }
     for (sec.entries.items) |*e| {
-        _ = try manifest.validateLockedPin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.get());
         for (e.projectPatches()) |patch| {
             const outcome = try patchsrc.verifyLockedPatch(a, project_fd, patch.path, patch.sha256);
             if (outcome != .ok) {
@@ -803,7 +924,7 @@ pub fn preflight(
         var offset: usize = 0;
         while (offset < n) : (offset += 1) {
             const e = &sec.entries.items[(start + offset) % n];
-            const expected_hex = try manifest.validateLockedPin(e, process_scope.get());
+            const expected_hex = try manifest.validateLockedPin(e);
             const in_shared = if (gs_opt) |*gs|
                 try gs.hasValidSrcOffline(expected_hex[0..64], e.name)
             else

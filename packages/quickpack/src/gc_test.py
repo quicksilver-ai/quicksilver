@@ -17,7 +17,7 @@ class Collection(unittest.TestCase):
         self.history = self.root / ".qpk-history"
         self.live = self.root / ".quickpack"
         self.live.mkdir()
-        (self.live / ".qpk-lock").write_text("version: 1\npackages: {}\n")
+        (self.live / ".qpk-lock").write_text("version: 5\nsections: {}\n")
         (self.live / ".qpk-previous").write_text("qpk-AAAAAA")
         self.head = self.slot("AAAAAA", "BBBBBB")
         self.tail = self.slot("BBBBBB")
@@ -49,7 +49,13 @@ class Collection(unittest.TestCase):
         for path in (self.live, self.head, self.tail, pinned, ancestor):
             self.assertTrue(path.is_dir())
 
-    def test_refuse_pending_and_invalid_chain(self):
+    def test_slot_of_an_older_qpk_stays_and_is_named(self):
+        (self.orphan / "store/.qpk-lock").write_text("version: 4\nsections: {}\n")
+        said = self.gc().stderr.decode()
+        self.assertTrue(self.orphan.exists())
+        self.assertIn("kept .qpk-history/qpk-CCCCCC: an older qpk wrote its lock", said)
+
+    def test_refuse_pending_and_keep_all_with_a_broken_pointer(self):
         pending = self.history / "pending"
         journal = self.history / "journal"
         pending.write_text("unrecoverable\n")
@@ -58,8 +64,13 @@ class Collection(unittest.TestCase):
         pending.unlink()
         journal.unlink()
         (self.head / "store/.qpk-previous").write_text("../outside")
-        self.gc(fail=True)
-        self.assertTrue(self.orphan.exists())
+        empty = self.history / "qpk-ZZZZZZ"
+        empty.mkdir()
+        said = self.gc().stderr.decode()
+        self.assertFalse(empty.exists())
+        for slot in (self.head, self.tail, self.orphan):
+            self.assertTrue(slot.exists())
+        self.assertIn("qpk gc: .qpk-history/qpk-AAAAAA does not say which version comes before it", said)
 
     def test_unknown_and_external_paths_survive(self):
         unknown = self.history / "qpk-XXXXXX"
