@@ -19,6 +19,10 @@ the library loads, `qpk verify` passes, and a second install with --frozen chang
   (h) the new qpk installs with --frozen where the release has no archive for the computer: it builds the library if the
       lock comes from an install, and stops if the lock comes from `qpk lock` alone. With an archive each
       lock is enough, also without Zig.
+An archive for newer processors, only on Linux x86_64 and only if --tests names it (#2449):
+  (i) the archive of quickbatch says `min_cpu: x86_64_v3`. A computer of that level takes it, and one below takes the
+      source and says why, also from the lock of the first one. --old-qpk does not know the key and takes the source.
+      The level comes from QPK_TEST_X86_LEVEL, which only the qpk of `zig build fault-cli` reads.
 Without archives:
   (e) the public qpk of --old-qpk installs each package of --source from its source, and a Zig project compiles it.
 
@@ -33,6 +37,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -53,9 +58,10 @@ ready = load(Path(__file__).with_name("test-qpk-ready-built.py"), "ready_built")
 record = ready.record
 
 
-def add_archives(h, folder, archives, key, manifest, drop=()):
+def add_archives(h, folder, archives, key, manifest, drop=(), newer_processor=""):
     """Adds the archives of its version to one release, as `qpk publish --asset` does, and signs it again. qpk wants
-    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher."""
+    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher. The archive
+    of the package `newer_processor` gets `min_cpu`."""
     release = json.loads((folder / "release.json").read_text())
     prefix = release["tag"].removesuffix(f"-v{release['version']}")
     for meta in sorted(archives.glob(f"{prefix}-{release['version']}-*.meta.json")):
@@ -69,6 +75,8 @@ def add_archives(h, folder, archives, key, manifest, drop=()):
                 shutil.copyfile(manifest, inside)
                 h.pack_deterministic_tar_gz(stage, str(folder / asset["name"]))
                 asset["sha256"] = h.sha256_file(str(folder / asset["name"]))
+        if release["package"] == newer_processor:
+            asset["min_cpu"] = "x86_64_v3"
         release["assets"].append({**{k: v for k, v in asset.items() if k not in ("toolchain", *drop)}, "kind": "prebuilt"})
     assert len(release["assets"]) > 1, f"no archive for {release['tag']} in {archives}"
     sign_again(h, folder, key, release)
@@ -89,18 +97,23 @@ def parse():
     parser.add_argument("--old-qpk")
     parser.add_argument("--tests", default="abcdfgh")
     parser.add_argument("--source", nargs="+", default=[])
-    parser.add_argument("--side-by-side", action="store_true", help="runs the groups ab, cd, f, g and h at the same time")
+    parser.add_argument("--side-by-side", action="store_true", help="runs the groups ab, cd, f, g, h and i at the same time")
     args = parser.parse_args()
     if args.source and not args.old_qpk or not args.source and not args.archives:
         parser.error("give --archives, or --source with --old-qpk")
     tests = set("e" if args.source else args.tests)
-    missing = tests & set(("" if args.qpk_source else "abfgh") + ("" if args.old_qpk else "cdfg"))
+    missing = tests & set(("" if args.qpk_source else "abfghi") + ("" if args.old_qpk else "cdfgi"))
     # The default is every test that these arguments allow.
     if missing and args.tests != parser.get_default("tests"):
         parser.error(f"the tests {''.join(sorted(missing))} need --qpk-source or --old-qpk")
     args.tests = tests - missing
     if not args.tests:
         parser.error("give --qpk-source or --old-qpk")
+    if "i" in args.tests and (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        print("NOTE: this is not Linux x86_64, so test (i) does not run")
+        args.tests.discard("i")
+        if not args.tests:
+            sys.exit(0)
     return args
 
 
@@ -108,7 +121,7 @@ def side_by_side(args):
     """One process for each group of tests. Prints their output one after the other, and returns the exit code."""
     given = [f"--{name.replace('_', '-')}={value}" for name in ("packages", "zig", "archives", "qpk_source", "old_qpk")
              if (value := getattr(args, name))]
-    groups = ["".join(sorted(args.tests & set(group))) for group in ("ab", "cd", "f", "g", "h")]
+    groups = ["".join(sorted(args.tests & set(group))) for group in ("ab", "cd", "f", "g", "h", "i")]
     runs, red = [], []
     with tempfile.TemporaryDirectory() as logs:
         try:
@@ -268,7 +281,7 @@ def main():
                 b = user("b-quickgroup-common", "quickgroup-common", place, zig=args.zig, **new)
                 compiles(b, ["qpk: quickdevice: ready-built for "])
 
-        if tests & set("cdefgh"):
+        if tests & set("cdefghi"):
             # qpk puts a dependency beside a package for its build only if both are from one repository.
             fork = work / "fork"
             h.run_cmd(["git", "clone", "-q", "--no-tags", args.packages, str(fork)])
@@ -353,6 +366,41 @@ def main():
                             copy_lock(writer, reader)
                             if installs(reader, frozen, [building], [ready_built]):
                                 holds(reader, name)
+
+            if "i" in tests:
+                h.run_cmd([args.zig, "build", "fault-cli", f"-Dtest-release-key={h.public_key(key)}", "--prefix", str(work / "fault")],
+                          cwd=Path(args.qpk_source, "packages/quickpack"))
+                (work / "fault/bin/qpk").symlink_to("qpk-fault-cli")
+                fault, name = {"path": str(work / "fault/bin")}, "quickbatch"
+                slug, env = publish("processor", OTHER, newer_processor=name)
+
+                def computer(level):
+                    return slug, {**env, **({"QPK_TEST_X86_LEVEL": level} if level else {})}
+
+                def takes_the_archive(who):
+                    """Without Zig."""
+                    if who.ready and who.check(trust) and who.check("qpk lock --endpoint cpu") and who.install("qpk install --endpoint cpu", name):
+                        who.use(name)
+                        who.check("qpk verify --endpoint cpu")
+
+                ready_built, building = f"qpk: {name}: ready-built for ", f"qpk: building '{name}'"
+                too_old = (f"qpk: {name}: ready-built package needs an x86_64_v3 processor (this machine has x86_64_v2): "
+                           "using the source archive")
+                newer = user("i-v3", name, computer("x86_64_v3"), **fault)
+                takes_the_archive(newer)
+                if " avx2 " in Path("/proc/cpuinfo").read_text():
+                    # The level that qpk itself reads from this processor.
+                    takes_the_archive(user("i-this-processor", name, computer(None), **fault))
+                else:
+                    print("          NOTE: this processor has no AVX2, so qpk's own reading of it is not tested", flush=True)
+                if older := acme("i-v2", name, computer("x86_64_v2"), **fault):
+                    compiles(older, [too_old, building], [ready_built])
+                if (newer.project / "quickpack.lock").exists() and (older := acme("i-v2--frozen", name, computer("x86_64_v2"), **fault)):
+                    copy_lock(newer, older)
+                    if installs(older, "qpk install --endpoint cpu --frozen", [too_old, building], [ready_built]):
+                        holds(older, name)
+                if public := acme("i-old-qpk", name, computer(None), **old):
+                    compiles(public, from_source(name), [ready_built])
     finally:
         for server in servers:
             server.shutdown()

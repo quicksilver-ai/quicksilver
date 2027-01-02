@@ -43,6 +43,9 @@ on:
       source_packages:
         description: Only install these packages of packages_ref from local releases with the public qpk, and compile them
         default: ''
+      unit_tests:
+        description: Only run the unit tests of quickdevice and quickpack of this commit, on Linux x86_64
+        default: ''
 
 permissions:
   contents: read
@@ -113,6 +116,28 @@ jobs:
         with:
           name: libraries-${{ matrix.target }}
           path: ${{ runner.temp }}/archives
+
+  unit-tests:
+    if: inputs.unit_tests
+    name: unit tests, linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.unit_tests }}
+      - run: bash scripts/ci/install-zig.sh linux-x86_64
+      - name: The processor and the commit
+        run: |
+          git rev-parse HEAD
+          lscpu
+      - run: zig build quickdevice-test -Dprecompile-metal=false --test-timeout 30m
+      - if: ${{ !cancelled() }}
+        run: zig build quickpack-test -Dprecompile-metal=false --test-timeout 30m
+      - if: ${{ !cancelled() }}
+        working-directory: packages/quickpack
+        run: zig build fault-cli
 
   source-packages:
     if: inputs.source_packages
@@ -245,7 +270,7 @@ jobs:
         run: python3 scripts/test-qpk-source-install.py --zig "$(command -v zig)" --qpk-version 0.7.4 --notes
 
   source-install:
-    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built && !inputs.library_archives && !inputs.source_packages }}
+    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built && !inputs.library_archives && !inputs.source_packages && !inputs.unit_tests }}
     name: ${{ matrix.packages }} packages
     runs-on: ubuntu-24.04
     timeout-minutes: 90
