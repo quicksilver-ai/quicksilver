@@ -26,7 +26,7 @@ Use this guide when developing inside the `quicksilver` monorepo (`quicksilver-a
 | `packages/quickserve/` | `qsrv` OpenAI-compatible HTTP server, recipe loader, `kl-eval`, benchmark harness |
 | `packages/quickengine/` | Model engine C ABI (`qs_engine_plugin_init_v2`, `QsModelVtable` v3, `qs_engine_options_schema_v1`) |
 | `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, KV pool, weight decoders, `qquant` CLI, KLD evaluator |
-| `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Batch scheduling, KV page ledger, speculative drafting, streaming, tokenizer bridge |
+| `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickgrammar/`, `quickstream/`, `quicktok/` | Batch scheduling, KV page ledger, speculative drafting, JSON Schema output, streaming, tokenizer bridge |
 | `packages/fsopen/`, `qsenv/`, `qsyaml/`, `qsgate/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, env allowlist, strict YAML 1.2, OOM fault gates, handles, memory planning) |
 | `packages/quickserve/recipes/` & `adapters/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) and upstream `qpk adapt` overlays |
 
