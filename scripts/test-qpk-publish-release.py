@@ -780,7 +780,7 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
     publish(*apply, message="connection lost after create")
     assert not asked and not org["repos"], asked
     down.append("/api/challenge")
-    r = publish(*apply, message="qpk registry add demo/monorepo")
+    r = publish(*apply, message="to list it, run `qpk registry add --key ")
     assert "https://github.com/demo/monorepo/releases/tag/v1.0.0\n" in r.stderr, r.stderr
     assert state.releases["v1.0.0"]["isDraft"] is False and not org["repos"]
     down.clear()
@@ -3607,7 +3607,8 @@ def main():
             assert t15l_lock_text(project) == before and "archive_sha256:" not in before
             t15l_run(project, known, "install", "--frozen")
             # The printed steps, and nothing else.
-            assert "run the same `qpk add` again with `--no-install`, then `qpk lock` and `qpk install`." in r.stderr, r.stderr
+            assert "run `qpk add --endpoint cpu --name local-new --no-install " in r.stderr, r.stderr
+            assert "`, then `qpk lock --endpoint cpu` and `qpk install --endpoint cpu`." in r.stderr, r.stderr
             t15l_run(project, known, *add, "--no-install")
             t15l_run(project, known, "lock")
             t15l_run(project, known, "install")
@@ -3624,8 +3625,8 @@ def main():
             t15l_write(os.path.join(work, "t15l-kept-update-1"), "local-1", t15l_edge("pkg-three", 'version: "^0.1.0"'))
             before = t15l_lock_text(project)
             needs = "'pkg-three' in 'local-1' needs the signed release"
-            t15l_run(project, known, "update", "local-1", refused=(needs, "run `qpk update` without a name."))
-            t15l_run(project, known, "lock", "local-1", refused=(needs, "run `qpk lock` without a name, then `qpk install`."))
+            t15l_run(project, known, "update", "local-1", refused=(needs, "run `qpk update --endpoint cpu` without a name."))
+            t15l_run(project, known, "lock", "local-1", refused=(needs, "run `qpk lock --endpoint cpu` without a name, then `qpk install --endpoint cpu`."))
             for step in ("update", "lock"):
                 with open(os.path.join(project, "quickpack.lock"), "w") as f:
                     f.write(before)
@@ -3663,9 +3664,9 @@ def main():
             r = t15l_run(project, known, "approve", f"path:{other}", refused=("needs the signed release",))
             # The general advice of a failed command starts at its last message, `qpk approve: ...`.
             steps = re.findall(r"`(qpk [^`]+)`", r.stderr.split("\nqpk approve: ")[0])
-            assert steps == [f"qpk add --no-install path:{other}", "qpk lock", "qpk install"], r.stderr
+            assert steps == [f"qpk add --endpoint cpu --no-install path:{other}", "qpk lock --endpoint cpu", "qpk install --endpoint cpu"], r.stderr
             for step in steps:
-                t15l_run(project, known, *step.split()[1:])
+                run_cmd([qpk, *step.split()[1:]], cwd=project, env=known)
             assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project)
 
         t15l_case("kept package in an approval", kept_package_approve)
@@ -4847,7 +4848,7 @@ def main():
             if host == "a":
                 installed = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=project, env=env)
                 assert installed.stderr.count(build_note) == 1, installed.stderr
-                assert "qpk lock --from-source" in installed.stderr, installed.stderr
+                assert "qpk lock --endpoint cpu --from-source" in installed.stderr, installed.stderr
                 assert not os.path.exists(built), "the build ran on a ready-built archive"
                 # #2090: pasted as printed, the lock from source is for the target of the install, also when the
                 # environment names another one.
