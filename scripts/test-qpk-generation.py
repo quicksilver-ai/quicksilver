@@ -1026,7 +1026,7 @@ def refuses_two_versions(p: Project, *command: str, users: "tuple[str, ...]" = (
     r = p.run(*command)
     end = r.stderr.strip()
     assert r.returncode != 0 and "error: DependencyVersionConflict" in end, f"{command}: rc {r.returncode}: {end[-600:]}"
-    for text in ("two versions of 'base'", "`qpk update` takes it", *(f"'{user}'" for user in users)):
+    for text in ("two versions of 'base'", "`qpk update --endpoint cpu` takes it", *(f"'{user}'" for user in users)):
         assert text in end, f"{command}: no {text!r} in: {end[-900:]}"
     assert (p.dir / "quickpack.lock").read_bytes() == before, f"{command} changed the lock"
 
@@ -1328,7 +1328,7 @@ def old_project_lock_that_builds_a_program(p: Project) -> None:
     assert "built: true" in (p.dir / "quickpack.lock").read_text(), "the old lock builds nothing, so this case tests nothing"
     for args in (("verify",), ("install", "--frozen")):
         r = p.run(*args)
-        assert r.returncode != 0 and "(built=true, expected built=false); run `qpk lock`" in r.stderr, r.stderr[-400:]
+        assert r.returncode != 0 and "(built=true, expected built=false); run `qpk lock --endpoint cpu`" in r.stderr, r.stderr[-400:]
     p.ok("lock")
     for p.dir in (by_lock, by_install):
         p.ok("install")
@@ -1795,7 +1795,7 @@ def package_patch_in_an_older_lock(p: Project) -> None:
     lock = p.dir / "quickpack.lock"
     lock.write_text(OLDER_PACKAGE_PATCH_LOCK)
     r = p.run("install", "--frozen")
-    assert r.returncode != 0 and "run `qpk lock`" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+    assert r.returncode != 0 and "run `qpk lock --endpoint cpu`" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
     assert lock.read_text() == OLDER_PACKAGE_PATCH_LOCK, "a refused install changed the lock"
     p.ok("lock")
     (p.dir / "fix.patch").unlink()
@@ -1813,7 +1813,7 @@ def refused_path_in_a_lock(p: Project) -> None:
     good_manifest, good_lock = manifest.read_text(), lock.read_text()
     lock.write_text(good_lock.replace("fix.patch", '"fix:1.patch"'))
     r = p.run("lock")
-    advice = "rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run `qpk lock`"
+    advice = "rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run `qpk lock --endpoint cpu`"
     assert r.returncode != 0 and advice in r.stderr, f"lock says: {r.stderr.strip()[-400:]}"
     (p.dir / "fix.patch").rename(p.dir / "fix-1.patch")
     manifest.write_text(good_manifest.replace("fix.patch", "fix-1.patch"))
@@ -2064,7 +2064,7 @@ def publish_needs_the_locked_files(p: Project) -> None:
     patch.write_text(good)
     manifest.write_text(manifest.read_text().replace("version: 0.1.0", "version: 0.2.0"))
     r = publish("another version")
-    assert r.returncode != 0 and "run `qpk lock`" in r.stderr, f"a changed manifest: {r.stderr.strip()[-400:]}"
+    assert r.returncode != 0 and "run `qpk lock --endpoint cpu`" in r.stderr, f"a changed manifest: {r.stderr.strip()[-400:]}"
 
     # What an install of this package would refuse.
     patch.unlink()
