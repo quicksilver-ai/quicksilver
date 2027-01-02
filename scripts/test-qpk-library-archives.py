@@ -23,6 +23,7 @@ Without archives:
   (e) the public qpk of --old-qpk installs each package of --source from its source, and a Zig project compiles it.
 
   test-qpk-library-archives.py --packages DIR --archives DIR --zig ZIG [--qpk-source DIR] [--old-qpk X.Y.Z] [--tests abcdfgh]
+                               [--side-by-side]
   test-qpk-library-archives.py --packages DIR --zig ZIG --old-qpk X.Y.Z --source NAME...
 """
 
@@ -34,6 +35,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 
 OFFICIAL, OTHER = "quicksilver-ai/quicksilver", "acme/tools"
@@ -86,6 +89,7 @@ def parse():
     parser.add_argument("--old-qpk")
     parser.add_argument("--tests", default="abcdfgh")
     parser.add_argument("--source", nargs="+", default=[])
+    parser.add_argument("--side-by-side", action="store_true", help="runs the groups ab, cd, f, g and h at the same time")
     args = parser.parse_args()
     if args.source and not args.old_qpk or not args.source and not args.archives:
         parser.error("give --archives, or --source with --old-qpk")
@@ -100,8 +104,36 @@ def parse():
     return args
 
 
+def side_by_side(args):
+    """One process for each group of tests. Prints their output one after the other, and returns the exit code."""
+    given = [f"--{name.replace('_', '-')}={value}" for name in ("packages", "zig", "archives", "qpk_source", "old_qpk")
+             if (value := getattr(args, name))]
+    groups = ["".join(sorted(args.tests & set(group))) for group in ("ab", "cd", "f", "g", "h")]
+    runs, red = [], []
+    with tempfile.TemporaryDirectory() as logs:
+        try:
+            for group in filter(None, groups):
+                with open(Path(logs, group), "wb") as log:
+                    command = [sys.executable, os.path.abspath(__file__), *given, "--tests", group]
+                    runs.append((group, subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)))
+            for group, run in runs:
+                if run.wait() != 0:
+                    red.append(group)
+                print(f"===== tests {group}", flush=True)
+                print(Path(logs, group).read_text(errors="replace"), flush=True)
+        finally:
+            for _, run in runs:
+                if run.poll() is None:
+                    run.terminate()
+                    run.wait()
+    print(f"ALL {'FAIL: ' + ' '.join(red) if red else 'PASS'}", flush=True)
+    return 1 if red else 0
+
+
 def main():
     args = parse()
+    if args.side_by_side:
+        sys.exit(side_by_side(args))
     tests = args.tests
     os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
