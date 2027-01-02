@@ -653,6 +653,31 @@ expect_fail() {
   fi
 }
 
+# 4b: users build and run the bootstrap archive, so its files must equal the commit.
+check_bootstrap() {
+  env -C "$fx_repo" "$qpk_bin" publish --check --package quickpack --asset "$1/quickpack-$version-bootstrap.tar.gz"
+}
+check_bootstrap "$fx_dist" >/dev/null
+for case_name in changed extra missing; do
+  tree="$work/t4b-$case_name"
+  mkdir -p "$tree" "$tree-dist"
+  tar -xzf "$src_arc" -C "$tree"
+  case "$case_name" in
+    changed)
+      printf '\n' >> "$tree/packages/quickdevice/src/lib.zig"
+      want="'packages/quickdevice/src/lib.zig' differs from the tagged commit" ;;
+    extra)
+      printf 'const x = 1;\n' > "$tree/packages/quickpack/src/extra.zig"
+      want="contains 'packages/quickpack/src/extra.zig', which does not exist at the tagged commit" ;;
+    missing)
+      rm "$tree/packages/quickdevice/src/lib.zig"
+      want="packages/quickdevice/src/lib.zig" ;;
+  esac
+  tar -C "$tree" -czf "$tree-dist/quickpack-$version-bootstrap.tar.gz" .
+  expect_fail "4b-$case_name" "$want" check_bootstrap "$tree-dist"
+done
+echo "PASS 4b: qpk publish refuses a bootstrap archive that differs from the commit"
+
 # 5-name: publish refuses every name but the one that a version range looks for (#2023).
 cp "$src_arc" "$work/qpk-$version-source.tar.gz"
 expect_fail "5-name" "must be named 'quickpack-$version-source.tar.gz'" \
