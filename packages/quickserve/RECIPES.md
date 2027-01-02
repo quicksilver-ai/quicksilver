@@ -4,7 +4,7 @@ A recipe is a YAML file with server settings for one kind of device. When [`qsrv
 
 An *engine* is a library that runs a model. An *engine package* is an engine that you install with `qpk`. A *weight pack* is a folder with the weights of a model.
 
-A recipe holds settings only. It does not install anything, run scripts or change GPU kernels. Packages and builds belong to `quickpack.yaml` and [`qpk`](../quickpack/README.md).
+A recipe holds serving settings and chooses among the legal GPU kernels that an engine declares (through `serve.engine_options`). It does not install packages, run scripts or compile code. Packages and builds belong to `quickpack.yaml` and [`qpk`](../quickpack/README.md).
 
 ## Write a recipe
 
@@ -150,11 +150,19 @@ serve:
 
 `qsrv --variant long` uses it. `qsrv` never picks a variant by itself.
 
-A variant uses its own settings and those of its `extends` chain: here `metal/apple10@long`, `metal/apple10` and `metal/default`. Suppose that you also have `metal/m5-ultra`, which extends `apple10`. `--variant long` does not use its settings. To use them, add `metal/m5-ultra@long`, which extends `m5-ultra`.
+A variant uses its own settings and those of its `extends` chain: here `metal/apple10@long`, `metal/apple10` and `metal/default`. Suppose that you also have `metal/m5-ultra`, which extends `apple10` and adds `memory_gb: 512`. `--variant long` does not pick up `metal/m5-ultra`'s settings by itself. Because all files in the same `@long` variant namespace for overlapping devices must sit on **one** `extends` chain (otherwise `quickdevice` refuses the set with `AmbiguousOffChain`), add `metal/m5-ultra@long` extending `apple10@long` (not `m5-ultra`) and repeat only the machine overrides it needs.
 
 ## Which recipe is used
 
-`qsrv` uses the recipes of the engine package and those of your project. If both have a recipe with the same name, yours replaces the other one completely. The settings of the two files are not merged. To change one setting and keep the rest, run `qsrv recipe show`. The last recipe in `chain` is the most specific one, and its path is in parentheses. Copy that file to `recipes/<backend>/` in your project, with the same file name. Then change the copy, but keep its `target`: it must repeat every value of the recipe that it extends.
+`qsrv` uses the recipes of the engine package and those of your project.
+
+To customize a setting for your project while staying compatible with future engine updates, **extend** the engine's recipe in a **new** file name rather than copying it under the same name:
+
+- Run `qsrv recipe show` and note the last recipe in `chain` (for example `metal/apple10`).
+- Create a new file in `./recipes/<backend>/` — either a variant such as `recipes/metal/apple10@custom.yaml` (selected with `--variant custom`) or a more specific child recipe that refines `target` with exact fields such as `memory_gb` or `gpu_cores` — with `extends: apple10` and only the keys you want to change.
+- Because your file extends the package recipe, new options added in later engine releases flow into your project automatically.
+
+If a project file has the **same** name as an engine package recipe (for example `./recipes/metal/apple10.yaml`), yours replaces the package file completely and the two files are not merged. Avoid shadowing package recipes unless you intend to own every setting in that file; a shadowed copy will miss new options added by later engine updates.
 
 Then `qsrv` picks the most specific recipe that fits: the one at the end of the longest `extends` chain. It does not matter where the recipe comes from. For example, `metal/apple10` from the engine package wins over `metal/default` from your project.
 
@@ -188,6 +196,20 @@ To see the result, add the same options to `qsrv recipe show`. For the memory li
 Put them in `recipes/<backend>/` next to the `quickpack.yaml` of the engine. Users then get them with the package. `qsrv` finds them if the engine is installed as a package, or if you start `qsrv` in the engine's own folder. With `--engine <path to a library>`, it does not look next to that library.
 
 To give a variant its own weights, name the weight pack in `serve.weight`. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md) shows how to declare weight packs and engine options.
+
+### Organizing recipes and kernel choices
+
+Keep ownership cleanly separated across three layers so machine recipes stay short and portable while every active kernel choice remains visible in recipe files:
+
+1. **Kernel groups own legality and within-family mechanics.** A kernel group declares which compiled forms are legal for each weight format, step regime and row count, and owns within-family tile or plan selectors. Do not duplicate a kernel group's row limits or internal tile splits in recipes.
+2. **Backend family base recipes own cross-family kernel choices.** Put cross-family choices and audited row-crossover borders once in the lowest file in `recipes/<backend>/` that every chain needing that key passes through (for example `recipes/metal/apple10.yaml`). Every key in a shared parent must apply to every route that a child recipe below it can pin. Do not leak route-specific options from a parent into a sibling route variant (for example, have a separate route variant extend `default` rather than another route's base).
+3. **Machine and variant recipes stay thin.** Put only portable `serve:` settings (`context`, `max_concurrent`, `memory_budget_mb`, `weight`, `tokenizer`, `defaults`) and machine-measured overrides or route pins in leaf recipes. Keep repeated machine values across plain and `@variant` leaf chains equal with a contract test that runs real `quickdevice.selectChain` resolution across target device profiles.
+
+How engines handle off-route and missing kernel options:
+
+- **Route-pinned chains** (for example `--variant` pinning a specific route) refuse options that do not apply to that route, naming `engine_options.<key>`.
+- **Route-auto chains** (`route: auto`) may carry options for one of their routes; when opened on another route, the engine logs unused options clearly at startup rather than silently doing nothing.
+- **Missing kernel options** in a standalone custom recipe (one that did not extend the engine's base recipe in a new file) start with a clear warning using the engine's documented default and advise extending the package base recipe in a new file. Shipped package recipes must still declare every required choice for their route, enforced by contract tests.
 
 ## Errors
 
