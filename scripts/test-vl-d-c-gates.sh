@@ -123,7 +123,7 @@ if [ -n "\$out" ]; then
 import pathlib, struct, sys
 out_path, state_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 ver_file = state_dir / "metallib_plat_ver"
-plat_str = ver_file.read_text().strip() if ver_file.exists() else "27.2"
+plat_str = ver_file.read_text().strip() if ver_file.exists() else "27.0"
 parts = [int(x) for x in plat_str.split(".")]
 pmaj, pmin, ppat = parts[0], parts[1], (parts[2] if len(parts) > 2 else 0)
 rec = struct.pack("<I4sHHHHH4s", 22, b"VERS", 8, 2, 9, 4, 0, b"ENDT")
@@ -228,7 +228,7 @@ else
   fail "C06f declared metal4.0 without Metal 4 SDK fails closed" "rc=$rc err=$(cat "$TMP/c06f.err" 2>/dev/null)"
 fi
 
-# B-T8: compileOptions passes exact JIT-matching macros & flags + -isysroot without -mmacosx-version-min downgrade when base probes succeed.
+# B-T8: compileOptions passes exact JIT-matching macros & flags + -isysroot and the oldest supported macOS, for the probes too.
 reset_mock_state
 touch "$mock_state/allow_metal4"
 argv_log="$TMP/c06m.argv"
@@ -241,15 +241,15 @@ env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
 rm -f "$mock_state/argv_log_path"
 if [ "$rc" -eq 0 ] \
    && [ -s "$TMP/c06m/out/precompiled_metallibs.zig" ] \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -O2 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -mmacosx-version-min=27.0 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -mmacosx-version-min=27.0 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -mmacosx-version-min=27.0 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -mmacosx-version-min=27.0 -O2 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1 -c" "$argv_log" \
    && grep -Fq -- ".lang_ver = 0x00030002," "$TMP/c06m/out/precompiled_metallibs.zig" \
    && grep -Fq -- ".lang_ver = 0x00040000," "$TMP/c06m/out/precompiled_metallibs.zig" \
    && ! grep -Fq -- ".lang_ver = 0x00000000," "$TMP/c06m/out/precompiled_metallibs.zig" \
-   && ! grep -Fq -- "-mmacosx-version-min=" "$argv_log"; then
-  pass "B-T8 qs-aot passes exact math_mode.zig flags, -isysroot, exact lang_ver (no 0 wildcard), and omits -mmacosx-version-min downgrade"
+   && ! grep -Fvq -- "-mmacosx-version-min=27.0" "$argv_log"; then
+  pass "B-T8 qs-aot passes exact math_mode.zig flags, -isysroot, exact lang_ver (no 0 wildcard), and -mmacosx-version-min=27.0 in every compile"
 else
   fail "B-T8 compileOptions flags/macros" "rc=$rc argv=$(cat "$argv_log" 2>/dev/null) err=$(cat "$TMP/c06m.err" 2>/dev/null)"
 fi

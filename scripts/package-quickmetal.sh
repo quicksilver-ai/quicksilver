@@ -54,7 +54,7 @@ case "$target" in
       echo "package-quickmetal: darwin-arm64-metal requires a Darwin-arm64 host (got $(uname -s)-$(uname -m))" >&2
       exit 2
     fi
-    macos_min="27.2"
+    macos_min="$(qs_pkg_min_macos package-quickmetal "$repo_root")"
     triple="aarch64-macos.${macos_min}"
     ;;
   *)
@@ -148,10 +148,10 @@ if [[ "$current_id" != "$expected_id" ]]; then
   codesign --force --sign - "$staged_dylib"
 fi
 
-# 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos == 27.2, LC_RPATH, LC_CODE_SIGNATURE.
+# 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos == MIN_MACOS, LC_RPATH, LC_CODE_SIGNATURE.
 qs_pkg_verify_macho_dylib_hygiene package-quickmetal quickmetal "$staged_dylib" "$expected_id" eq "$macos_min"
 
-# 3b. Verify embedded AOT Metal kernel archives (`MTLB`) exist and match macos_min (27.2) so
+# 3b. Verify embedded AOT Metal kernel archives (`MTLB`) exist and match macos_min so
 #     dylib minos, .meta.json min_os, and embedded kernel archives cannot drift.
 found="$("$build_out/bin/qs-kg-validate" embedded-metallibs "$macos_min" < "$staged_dylib")"
 echo "quickmetal: verified $found embedded AOT MTLB kernel archive(s) at macOS $macos_min"

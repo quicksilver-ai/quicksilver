@@ -9,6 +9,19 @@
 # `od` + `awk` + `shasum`/`sha256sum` (no `python3` or `file`) so minimal-PATH tests
 # (such as `scripts/test-package-qpk.sh`) run without extra host tools.
 
+# Prints the oldest macOS of every package that holds precompiled Metal kernels: `MIN_MACOS` in `math_mode.zig`, the value
+# with which the kernels are compiled.
+qs_pkg_min_macos() {
+  local caller="$1" repo_root="$2" file="" version=""
+  file="$repo_root/packages/quicksilver-core/backend/math_mode.zig"
+  version="$(awk -F'"' '/^pub const MIN_MACOS = "/ { print $2 }' "$file")" || return 1
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "${caller}: no MIN_MACOS in ${file} (got '${version}')" >&2
+    return 1
+  fi
+  printf '%s\n' "$version"
+}
+
 # Returns 0 if `path` contains a `..` path component (matches `binary_inspect.zig` `hasDotDotSegment`).
 qs_pkg_has_dotdot_segment() {
   local p="$1"
