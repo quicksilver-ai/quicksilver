@@ -161,7 +161,7 @@ qs_build="${BASH_REMATCH[2]}"
 qs_version="${mlx_ver}+quicksilver.${qs_build}"
 # shellcheck source=scripts/package-lib.sh
 source "$script_dir/package-lib.sh"
-macos_min="$(qs_pkg_min_macos prepare-mlx-wheel-release "$script_dir/..")"
+macos_min="$(qs_pkg_min_macos prepare-mlx-wheel-release "$repo_root")"
 plat_tag="macosx_27_0_arm64"
 
 if [[ -z "$commit_sha" ]]; then

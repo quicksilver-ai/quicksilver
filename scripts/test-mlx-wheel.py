@@ -50,6 +50,8 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-mlx-wheel.yml"
 PREPARE_SCRIPT = REPO_ROOT / "scripts" / "prepare-mlx-wheel-release.sh"
 PACKAGE_SCRIPT = REPO_ROOT / "scripts" / "package-mlx-wheel.sh"
 VERIFY_SUITE_SCRIPT = REPO_ROOT / "scripts" / "verify-mlx-wheel-omlx-suite.sh"
+MIN_MACOS_SCRIPT = REPO_ROOT / "scripts" / "mlx-wheel-min-macos.py"
+MATH_MODE_ZIG = pathlib.Path("packages/quicksilver-core/backend/math_mode.zig")
 COMPAT_SUITES_SCRIPT = REPO_ROOT / "scripts" / "ci" / "compat-suites.sh"
 COMPAT_REQS = REPO_ROOT / "scripts" / "ci" / "compat-suites.requirements.txt"
 RELEASE_LIB = REPO_ROOT / "scripts" / "release-lib.sh"
@@ -276,6 +278,8 @@ def _make_fixture_repo(root: pathlib.Path, pin: str) -> pathlib.Path:
     (repo / "docs" / "QUICKPACK-SUPPORT.md").write_text(
         f"Pinned key: {pin}\n", encoding="utf-8"
     )
+    (repo / MATH_MODE_ZIG).parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / MATH_MODE_ZIG, repo / MATH_MODE_ZIG)
     return repo
 
 
@@ -402,6 +406,7 @@ class TestMlxWheelRelease(unittest.TestCase):
         self.assertIn("compat-suites.requirements.txt", ver_text)
         self.assertIn("--require-hashes -r \"$numpy_req\"", ver_text)
         self.assertLess(ver_text.index("--require-hashes -r \"$numpy_req\""), ver_text.index("smoke_test.py\" selfcheck"))
+        self.assertIn('scripts/mlx-wheel-min-macos.py" "$macos_min"', ver_text)
         self.assertIn('"verified": True', ver_text)
         self.assertIn('"empty_home_install": "PASS"', ver_text)
         self.assertIn('"selfcheck": "PASS"', ver_text)
@@ -638,6 +643,35 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertEqual(sub_272.returncode, 0, sub_272.stderr)
             self.assertIn("ALLOW_OK", sub_272.stdout)
 
+            # The check of the GPU verification: it passes only for a wheel whose oldest macOS is exactly the given one.
+            for wheel_min, ok, text in (
+                ("27.0", True, "accepts macOS 27.0, refuses 26.99"),
+                ("27.2", False, "must accept macOS 27.0, but: mlx 0.33.0+quicksilver.1 requires macOS 27.2"),
+                ("26.0", False, "must refuse macOS 26.99, but accepts it"),
+            ):
+                # A folder for each wheel: in one folder, Python can take the compiled file of the wheel before.
+                site = root / f"site-{wheel_min}"
+                (site / "mlx").mkdir(parents=True)
+                (site / "mlx" / "__init__.py").write_bytes(_render_mlx_init_from_build_sh("0.33.0+quicksilver.1", wheel_min))
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        (
+                            "import platform, runpy, sys\n"
+                            f"sys.path.insert(0, {str(site)!r})\n"
+                            "platform.mac_ver = lambda: ('99.0', ('', '', ''), 'arm64')\n"
+                            "sys.argv = ['mlx-wheel-min-macos.py', '27.0']\n"
+                            f"runpy.run_path({str(MIN_MACOS_SCRIPT)!r}, run_name='__main__')\n"
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode == 0, ok, f"wheel for {wheel_min}: {res.stdout}{res.stderr}")
+                self.assertIn(text, res.stdout + res.stderr)
+
     def test_qpk_release_sums_accepts_plus_wheel_names_and_rejects_unsafe_names(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -872,6 +906,18 @@ class TestMlxWheelRelease(unittest.TestCase):
             r = run_prepare(d_pin, receipt=r_pin, repo=bad_repo)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("pinned", r.stderr)
+
+            # Negative 1b: the oldest macOS comes from --repo-root, the tree of the commit, not from the tree of the script.
+            other_repo = _make_fixture_repo(root / "other-min-repo", pin)
+            zig_text = (other_repo / MATH_MODE_ZIG).read_text(encoding="utf-8")
+            self.assertIn('pub const MIN_MACOS = "27.0";', zig_text)
+            (other_repo / MATH_MODE_ZIG).write_text(
+                zig_text.replace('pub const MIN_MACOS = "27.0";', 'pub const MIN_MACOS = "27.2";'), encoding="utf-8"
+            )
+            d_min, r_min = build_valid_dist("dist-other-min")
+            r = run_prepare(d_min, receipt=r_min, repo=other_repo)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("min_os/platform_tag mismatch", r.stderr)
 
             # Negative 2: bad tag format & named tag N mismatch (qs.2 vs +quicksilver.1).
             d_tag, r_tag = build_valid_dist("dist-bad-tag")
