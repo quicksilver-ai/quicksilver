@@ -1,6 +1,6 @@
 .{
     .name = .quickgroup_rdna_matmul,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0xf27e9723ddc50e6b,
     .minimum_zig_version = "0.17.1",
     .paths = .{""},

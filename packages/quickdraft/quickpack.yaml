@@ -2,9 +2,9 @@ package:
   name: quickdraft
   # ABI v5 (QD_ABI_VERSION=5) is a hard breaking bump with no v4 compatibility shims;
   # callers must call qd_check_abi(QD_ABI_VERSION) first before any other qd_* entrypoint.
-  version: 0.5.0
+  version: 0.5.1
   kind: lib
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   header: include/quickdraft.h
   description: "Deterministic Speculative Decoding, Tree Drafting, EV Width Planning & Request Pool (libquickdraft) for Quicksilver"
 

@@ -1,8 +1,8 @@
 package:
   name: quickquant
-  version: 0.1.0
+  version: 0.1.1
   kind: lib
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   description: "Standalone 27-Format LLM Quantization, Calibration (GPTQ/AWQ), GGUF/Safetensors Conversion & KLD Evaluation Suite (qquant) for Quicksilver"
 
 scripts:
