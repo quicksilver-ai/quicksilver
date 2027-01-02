@@ -50,10 +50,9 @@ ready = load(Path(__file__).with_name("test-qpk-ready-built.py"), "ready_built")
 record = ready.record
 
 
-def add_archives(h, folder, archives, key, manifest, drop=(), elsewhere=False):
+def add_archives(h, folder, archives, key, manifest, drop=()):
     """Adds the archives of its version to one release, as `qpk publish --asset` does, and signs it again. qpk wants
-    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher. With
-    `elsewhere` the release says that each archive is for the other processor."""
+    the same quickpack.yaml in all archives of a release, so each one gets the manifest of this publisher."""
     release = json.loads((folder / "release.json").read_text())
     prefix = release["tag"].removesuffix(f"-v{release['version']}")
     for meta in sorted(archives.glob(f"{prefix}-{release['version']}-*.meta.json")):
@@ -67,10 +66,12 @@ def add_archives(h, folder, archives, key, manifest, drop=(), elsewhere=False):
                 shutil.copyfile(manifest, inside)
                 h.pack_deterministic_tar_gz(stage, str(folder / asset["name"]))
                 asset["sha256"] = h.sha256_file(str(folder / asset["name"]))
-        if elsewhere:
-            asset["arch"] = {"arm64": "x86_64", "x86_64": "arm64"}[asset["arch"]]
         release["assets"].append({**{k: v for k, v in asset.items() if k not in ("toolchain", *drop)}, "kind": "prebuilt"})
     assert len(release["assets"]) > 1, f"no archive for {release['tag']} in {archives}"
+    sign_again(h, folder, key, release)
+
+
+def sign_again(h, folder, key, release):
     for name in ("SHA256SUMS", "SHA256SUMS.sig"):
         (folder / name).unlink()
     h.sign_release_dir(str(folder), key, release)
@@ -108,7 +109,7 @@ def main():
     other = load(Path(args.packages) / "scripts/test-qpk-other-repository.py", "other_repository")
     h = other.load_helpers()
     work = Path(tempfile.mkdtemp(prefix="qpk-library-archives.")).resolve()
-    servers = []
+    servers, published = [], {}
     try:
         key = str(work / "key")
         h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
@@ -127,6 +128,28 @@ def main():
                 if folder := folders.get(release["tag"]):
                     manifest = Path(other.ROOT, folder, "quickpack.yaml")
                     add_archives(h, Path(release["dir"]), Path(args.archives), key, manifest, **how)
+            published[name] = bare, releases
+            return serve(name, slug)
+
+        def for_the_other_processor(name, slug):
+            """The same releases, byte for byte, as a computer with the other processor sees them: every archive is for
+            this one."""
+            bare, releases = published[name]
+            there = f"{name}-elsewhere"
+            shutil.copytree(work / name / "releases", work / there / "releases")
+            copies = [{**release, "dir": str(work / there / "releases" / release["tag"])} for release in releases]
+            for folder in (Path(each["dir"]) for each in copies):
+                release = json.loads((folder / "release.json").read_text())
+                archives = [asset for asset in release["assets"] if asset["kind"] == "prebuilt"]
+                for asset in archives:
+                    asset["arch"] = {"arm64": "x86_64", "x86_64": "arm64"}[asset["arch"]]
+                if archives:
+                    sign_again(h, folder, key, release)
+            published[there] = bare, copies
+            return serve(there, slug)
+
+        def serve(name, slug):
+            bare, releases = published[name]
             server = h.start_local_release_server(str(work / name / "releases"), {slug: releases}, {slug: str(bare)})
             servers.append(server)
             return slug, {
@@ -270,7 +293,7 @@ def main():
                             holds(reader, name)
 
             if "h" in tests:
-                elsewhere, frozen = publish("elsewhere", OTHER, elsewhere=True), "qpk install --endpoint cpu --frozen"
+                elsewhere, frozen = for_the_other_processor("other", OTHER),"qpk install --endpoint cpu --frozen"
                 for name in ("quickengine", "quickbatch"):
                     ready_built, building = f"qpk: {name}: ready-built for ", f"qpk: building '{name}'"
                     writer = acme(f"h-{name}-writer", name, **new)
