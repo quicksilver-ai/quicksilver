@@ -246,7 +246,7 @@ def start_standin_server(state: StandInState):
             if path.startswith("/_gh/view/"):
                 tag = urllib.parse.unquote(path[len("/_gh/view/"):])
                 with state.lock:
-                    err = state.fail_on.pop(("view", tag), None)
+                    err = state.fail_on.pop((qs.get("for", ["view"])[0], tag), None)
                     if err:
                         self._send_json(500, {"error": err})
                         return
@@ -419,8 +419,12 @@ if sub == "download":
     tag = args[2]
     out_dir = args[args.index("--dir") + 1]
     os.makedirs(out_dir, exist_ok=True)
-    with urllib.request.urlopen(f"{{BASE}}/_gh/view/{{urllib.parse.quote(tag)}}") as r:
-        meta = json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(f"{{BASE}}/_gh/view/{{urllib.parse.quote(tag)}}?for=download") as r:
+            meta = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(json.loads(e.read().decode("utf-8"))["error"] + "\\n")
+        sys.exit(1)
     for a in meta.get("assets", []):
         aname = a["name"]
         url = f"{{BASE}}/download/{{urllib.parse.quote(tag)}}/{{urllib.parse.quote(aname)}}"
@@ -543,6 +547,24 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
 
     one = ("--package", "one")
     tag = "one-v1.0.0"
+    failed_row = ("a program that qpk started did not succeed\n"
+                  "  If no line above says what to do: correct what it reports, then run the command again\nerror: CommandFailed\n")
+    # A remote that git cannot reach is named as such, without its login.
+    r = publish(*one, "--remote", "https://user:tok3n@127.0.0.1:1/x.git",
+                message="qpk publish --apply: failed to query remote 'https://127.0.0.1:1/x.git' HEAD\nqpk: git exited with code 128\n")
+    assert "tok3n" not in r.stderr and "switch to that branch" not in r.stderr, r.stderr
+    assert "\nqpk: there is no connection to that server; check the network and the proxy, then run the command again\n" in r.stderr, r.stderr
+    assert r.stderr.endswith("git could not read the remote\n  If no line above says what to do: check the network, the name of the remote"
+                             " and your access to it, then run the command again\nerror: RemoteQueryFailed\n"), r.stderr
+    # A folder whose .git names no repository: git says so, and qpk does not call it a folder outside a worktree.
+    broken = Path(work, "broken")
+    broken.mkdir()
+    (broken / ".git").write_text("gitdir: /nonexistent-qpk-repository\n")
+    r = run_cmd([qpk, "publish", "--check"], cwd=broken, env=env, check=False)
+    assert r.returncode != 0 and (
+        "qpk publish: git cannot read the current directory\nqpk: git exited with code 128\nfatal: not a git repository: ") in r.stderr, r.stderr
+    assert "not inside a git worktree" not in r.stderr and r.stderr.endswith(failed_row), r.stderr
+    print("PASS T23c: a git failure names git, with git's words, and not a wrong cause")
     # The tag exists on this machine only.
     hook = Path(remote_dir, "hooks", "pre-receive")
     hook.parent.mkdir(exist_ok=True)
@@ -563,6 +585,12 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     assert not state.releases[tag]["assets"]
     state.fail_after.add(("upload", tag))
     publish(*one, message="connection lost after upload")
+    assert state.releases[tag]["isDraft"] is True and len(state.releases[tag]["assets"]) == 1
+    # GitHub refuses the files of the draft: the message names that step and GitHub's answer, without the login.
+    state.fail_on[("download", tag)] = "HTTP 403: Resource not accessible (https://user:tok3n@api.github.com/repos/demo/monorepo)"
+    r = publish(*one, message=f"qpk publish: cannot download the files of draft '{tag}' to check them\nqpk: gh exited with code 1\n"
+                              "HTTP 403: Resource not accessible (https://api.github.com/repos/demo/monorepo)\n")
+    assert "tok3n" not in r.stderr and r.stderr.endswith(failed_row), r.stderr
     assert state.releases[tag]["isDraft"] is True and len(state.releases[tag]["assets"]) == 1
     state.fail_after.add(("publish", tag))
     publish(*one, message="connection lost after publish")
@@ -832,6 +860,14 @@ def test_key_commands(qpk: str, work: str, base_env: dict[str, str]):
     assert (keys / "first").read_bytes() == private
     key("generate", "../out", refused="is not a key name")
     key("select", "missing", refused="there is no key 'missing'")
+    # An ssh-keygen that fails: its words come out, and the error keeps its name.
+    broken_bin = Path(work, "broken-bin")
+    broken_bin.mkdir()
+    (broken_bin / "ssh-keygen").write_text("#!/bin/sh\necho 'ssh-keygen: cannot write the key' >&2\nexit 1\n")
+    (broken_bin / "ssh-keygen").chmod(0o755)
+    r = run_cmd([qpk, "key", "generate", "third"], cwd=repo, env=env | {"PATH": f"{broken_bin}:{env['PATH']}"}, check=False)
+    assert r.returncode != 0 and "qpk key: ssh-keygen failed\nqpk: ssh-keygen exited with code 1\nssh-keygen: cannot write the key\n" in r.stderr, r.stderr
+    assert r.stderr.endswith("\nerror: SshKeygenFailed\n") and not (keys / "third").exists(), r.stderr
 
     # OpenSSH reads the exported line, and names the same fingerprint.
     line = key("export", "first").stdout
@@ -902,6 +938,11 @@ def test_registry_reads(qpk: str, base_env: dict[str, str]):
         registry("history", "../orgs", refused="is not the name of an organization")
         registry("history", "busy", refused="HTTP 429): slow\\x1bdown")
         server.shutdown()
+    # No server: curl's exit is named, and the error keeps its name.
+    r = run_cmd([qpk, "registry", "orgs"], env=base_env | {"QPK_REGISTRY_URL": "http://127.0.0.1:1"}, check=False)
+    assert r.returncode != 0 and "qpk: no answer from the registry (http://127.0.0.1:1/api/orgs)\nqpk: curl exited with code 7\n" in r.stderr, r.stderr
+    assert "\nqpk: there is no connection to that server; check the network and the proxy, then run the command again\n" in r.stderr, r.stderr
+    assert r.stderr.endswith("\nerror: RegistryUnreachable\n"), r.stderr
     print("PASS T27: qpk registry shows organizations, members and changes, as text and as JSON")
 
 
