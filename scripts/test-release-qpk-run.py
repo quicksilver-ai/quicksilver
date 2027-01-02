@@ -133,6 +133,7 @@ class MacProof(unittest.TestCase):
         mac = job(CI, "macos-ci")
         self.assertRegex(mac, r"(?m)^\s+zig build test-macos ")
         self.assertIn("scripts/check-qpk-recovery.sh", mac)
+        self.assertIn("scripts/test-qpk-other-repository.py --all", mac)
         self.assertIn("scripts/test-qpk-projects.sh", CI)
         build = (ROOT / "build.zig").read_text(encoding="utf-8")
         self.assertIn('const test_step = b.step("test-macos",', build)
@@ -149,7 +150,8 @@ class MacProof(unittest.TestCase):
         users = [name for name in re.findall(r"(?m)^  ([a-z-]+):$", RELEASE.split("\njobs:\n")[1]) if short in job(RELEASE, name)]
         self.assertEqual(users, ["source"])
         ran = re.findall(r"(?m)^ +(?:scripts/ci/run-test )?((?:zig build|scripts/(?!ci/)) ?\S+)", job(RELEASE, "source"))
-        self.assertEqual([r for r in ran if r != "zig build qpk"], list(load(PROOF).SUITES))
+        proof = load(PROOF)
+        self.assertEqual([r for r in ran if r != "zig build qpk"], [*proof.SUITES, *proof.LINUX_SUITES])
 
 
 class Rerun(unittest.TestCase):
