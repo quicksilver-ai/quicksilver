@@ -2780,6 +2780,7 @@ fn dispatchFullPad96WithParams(
     if (window_size == 0 or window_size < -1) return Error.InvalidShape;
     if (q.dtype != .bfloat16 and q.dtype != .float16) return Error.InvalidDType;
     if (k.dtype != q.dtype or v.dtype != q.dtype or o.dtype != q.dtype) return Error.InvalidDType;
+    _ = try resolveFullKernel(true, q.dtype, p96.pad_to, p96.pad_to, false, p96.bq, p96.bk, p96.wm, p96.wn);
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or o.ndim != 4) return Error.InvalidShape;
 
     const B = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;

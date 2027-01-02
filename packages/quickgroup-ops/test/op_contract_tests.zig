@@ -2819,6 +2819,8 @@ test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-bui
     const valid_cases = [_]TileCase{
         .{ .is_nax = true, .dt = .bfloat16, .D = 64, .V_D = 64, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .float16, .D = 96, .V_D = 64, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .bfloat16, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .float16, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .float32, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .bfloat16, .D = 128, .V_D = 128, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .float16, .D = 256, .V_D = 256, .bq = 64, .bk = 32, .wm = 4, .wn = 2 },
@@ -2886,6 +2888,34 @@ test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-bui
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
+    // `.full_nax_pad96` D=72 (padded to 96) requires (pad_to=96, bq=64, bk=32, wm=4, wn=1) before any pad dispatch.
+    {
+        const q72 = makeBufTensor(0x100000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const k72 = makeBufTensor(0x200000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const v72 = makeBufTensor(0x300000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const o72 = makeBufTensor(0x400000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const qp = makeBufTensor(0x500000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const kp = makeBufTensor(0x600000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const vp = makeBufTensor(0x700000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const op_s = makeBufTensor(0x800000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const sc = [4]?qs.Tensor{ qp, kp, vp, op_s };
+        const bad_pad96 = [_]stock.StockSdpaPlan{
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 32, .bk = 32, .wm = 4, .wn = 1 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 64, .bk = 16, .wm = 4, .wn = 1 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 64, .bk = 32, .wm = 2, .wn = 1 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 2 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 0, .bk = 0, .wm = 0, .wn = 0 } },
+        };
+        CountingMock.resetCounts();
+        for (bad_pad96) |bp| {
+            try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, bp, q72, k72, v72, o72, 0.11785113, .{ .pad96_scratch = sc }));
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        try stock.dispatchFused(dev, &cache, &enc, .{ .full_nax_pad96 = stock.FULL_NAX_PAD96_PARAMS }, q72, k72, v72, o72, 0.11785113, .{ .pad96_scratch = sc });
+        try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
+    }
+
     // `.full_steel` D=256: bf16 accepts bk in {16, 32} (rejects 64/0); f32 accepts only bk=16 (rejects 32).
     {
         const q_bf = makeBufTensor(0x50000, 0, &.{ 1, 4, 32, 256 }, .bfloat16);
@@ -2906,6 +2936,7 @@ test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-bui
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 16, .wm = 4, .wn = 2 } }, q_bf, k_bf, v_bf, o_bf, 0.0625, .{});
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 32, .wm = 4, .wn = 2 } }, q_bf, k_bf, v_bf, o_bf, 0.0625, .{});
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 
