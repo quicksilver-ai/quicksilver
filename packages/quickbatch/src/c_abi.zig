@@ -40,8 +40,8 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 pub const QB_ABI_VERSION: u32 = 7;
 pub const QB_VERSION_MAJOR: u32 = 0;
 pub const QB_VERSION_MINOR: u32 = 6;
-pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.6.0";
+pub const QB_VERSION_PATCH: u32 = 1;
+pub const QB_VERSION_STRING: [:0]const u8 = "0.6.1";
 
 pub const QB_STATE_ATTENTION_ONLY: u32 = @backingInt(StateKinds.attention_only);
 pub const QB_STATE_HYBRID: u32 = @backingInt(StateKinds.hybrid);

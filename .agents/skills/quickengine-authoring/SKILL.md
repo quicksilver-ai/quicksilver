@@ -35,6 +35,7 @@ Every engine must implement and fail closed on:
   - Support chunked prefill cleanly; write logits when `last == true` (and write per-position logits when `prompt_logits_dump` / `qsrv kl-eval` requests full-prompt logits).
   - Never leave stale partial-chunk or speculative draft state behind when `prefill` or `decode_step` returns an error.
 - `memory_stats`: report accurate active/peak GPU and host memory bytes.
+- `submit` lifetime (`QsRequest` / `QsMedia`): every slice passed into `submit` (including prompt tokens and decoded image bytes in `QsMedia.data`) is valid only during the `submit` call; copy anything the engine retains after `submit` returns.
 
 ---
 
@@ -61,7 +62,11 @@ Never duplicate option parsing logic between recipes, `qsrv`, and `open()`:
 
 ## 4. Recipes & `quickpack.yaml` Packaging
 
-- Keep device-specific tuning in `recipes/<backend>/<device>.yaml` (`recipe.schema: 2`), never as hidden engine defaults. The folder sets the backend; `target:` has no `backend` key. For example, `recipes/cuda/linux-x86_64.yaml`:
+- Follow the **3-layer recipe & kernel ownership contract** (see `packages/quickserve/RECIPES.md` for full rules):
+  1. **Kernel groups** own legality (compiled forms per weight format, regime, and row range) and within-family tile/plan selectors. Never copy group caps or internal tile splits into recipes.
+  2. **Backend family base recipes** (`recipes/<backend>/<family>.yaml`, `recipe.schema: 2`) own cross-family kernel choices and audited speed-crossover borders, written **once** in the lowest file every chain needing the key passes through. Every key in a shared parent must apply to every route pinnable below it (`ENGINE_OPTIONS.applies_to`); route variants with disjoint options should branch from `default` instead of inheriting another route's options.
+  3. **Machine and variant leaf recipes** stay thin: portable `serve:` policy keys (`context`, `max_concurrent`, `memory_budget_mb`, `weight`, `tokenizer`, `defaults`) plus only machine-measured overrides or route pins. All files in the same `@<variant>` namespace for overlapping devices must sit on one `extends` chain so `quickdevice` `seal` passes (`AmbiguousOffChain`).
+- The folder sets the backend; `target:` has no `backend` key and uses exact predicates only (no ranges or wildcards). For example, `recipes/cuda/linux-x86_64.yaml`:
   ```yaml
   recipe:
     schema: 2
@@ -73,6 +78,7 @@ Never duplicate option parsing logic between recipes, `qsrv`, and `open()`:
     engine_options:
       prefill_chunk: 512
   ```
+- Refuse inapplicable options on route-pinned chains naming `engine_options.<key>`, log unused options on `route: auto` chains at startup, and emit a clear warning with the documented default (advising users to extend the base recipe in a new file, not copy it) when a standalone custom recipe omits an option. Verify shipped recipes in CI using real `quickdevice.selectChain` resolution across supported device profiles and variants.
 - In `quickpack.yaml`, declare `package.kind: model`, per-backend `entrypoints:` (`metal`, `cuda`, `default`) with `library: zig-out/lib/lib<name>{ext}` and `symbol: qs_engine_plugin_init_v2`, optional pinned `weights:`, and optional root `chat_template.jinja` fallback.
 
 ---
