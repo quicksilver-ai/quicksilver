@@ -78,6 +78,7 @@ scripts/test-qpk-init-template.py	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-pro
 scripts/test-qpk-inspect.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-installer-stop.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-library-archives.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-license-gate.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-licenses.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-metal.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
@@ -91,6 +92,7 @@ scripts/test-qpk-patches.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.ym
 scripts/test-qpk-prebuilt-local-smoke.py	manual	-	quickpack	Release rehearsal on an Apple Silicon Mac: ready-built packages install from a local release folder without Zig or Xcode
 scripts/test-qpk-projects.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-publish-release.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
+scripts/test-qpk-ready-built.py	manual	-	quickpack	After a release: installs the public packages without Zig. Its functions run in test-qpk-library-archives.py
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-release-dry-run.sh	ci:ci.yml:quickpack-release-linux,ci:release-qpk.yml:stage	always	quickpack	-

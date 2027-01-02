@@ -106,7 +106,7 @@ jobs:
   stage:
     needs: [route, route-mac, hosts]
     if: ${{ !cancelled() && needs.hosts.result == 'success' }}
-    timeout-minutes: 90
+    timeout-minutes: 130
     # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
     strategy:
       fail-fast: false
@@ -165,6 +165,14 @@ jobs:
           for package in $packages; do
             scripts/package-library.sh --out-dir "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" "$package" ${{ matrix.target }}
           done
+      - name: Install the libraries ready-built, and from source with the last public qpk before 0.7.6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Ubuntu 24.04 refuses `unshare` without root, and the test takes the network away from builds.
+          if [ "$(uname)" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+          scripts/ci/run-test scripts/test-qpk-library-archives.py --packages "$PWD" --qpk-source "$PWD" --zig "$(command -v zig)" \
+            --archives "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" --old-qpk 0.7.5 --tests abc
       - name: Check the licenses of all files and the source of every package
         run: scripts/ci/run-test scripts/test-qpk-own-archives.sh
       - name: Build each package in a project of another repository
