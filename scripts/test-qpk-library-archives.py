@@ -17,7 +17,8 @@ the library loads, `qpk verify` passes, and a second install with --frozen chang
   (f) the new qpk locks the ready-built library, and the old one installs from this lock, plain and with --frozen;
   (g) the old qpk locks the source, and the new one installs from this lock, plain and with --frozen;
   (h) the new qpk installs with --frozen where the release has no archive for the computer: it builds the library if the
-      lock comes from an install, and stops if the lock comes from `qpk lock` alone. With an archive that lock is enough.
+      lock comes from an install, and stops if the lock comes from `qpk lock` alone. With an archive each
+      lock is enough, also without Zig.
 Without archives:
   (e) the public qpk of --old-qpk installs each package of --source from its source, and a Zig project compiles it.
 
@@ -287,6 +288,12 @@ def main():
                     # The lock of an install.
                     if installs(writer, "qpk install --endpoint cpu", [ready_built], [building]):
                         writer.run(f"grep -A 20 '^      {name}:$' quickpack.lock")
+                        # This lock may ask for a build. A user without Zig and without an approval needs none.
+                        reader = user(f"h-{name}-installed-no-zig", name, place, **new)
+                        copy_lock(writer, reader)
+                        if reader.ready and reader.check(trust) and reader.install(frozen, name):
+                            reader.use(name)
+                            reader.check("qpk verify --endpoint cpu")
                         if reader := acme(f"h-{name}-installed-elsewhere", name, elsewhere, **new):
                             copy_lock(writer, reader)
                             if installs(reader, frozen, [building], [ready_built]):
