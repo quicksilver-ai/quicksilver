@@ -191,7 +191,8 @@ archive, built, path, os_name, arch, macos_min, zig, triple, commit = sys.argv[1
 
 def digest(file):
     with open(file, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        # Not hashlib.file_digest: the Python of macOS is 3.9.
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 meta = {
