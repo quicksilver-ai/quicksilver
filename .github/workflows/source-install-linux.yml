@@ -102,23 +102,13 @@ jobs:
           VERSION: ${{ inputs.public_qpk }}
         run: |
           args=(--packages packages-source --archives "$RUNNER_TEMP/archives" --zig "$(command -v zig)" --old-qpk "$VERSION")
-          parts=(cd)
-          if [ "$NEW_QPK" = true ]; then args+=(--qpk-source qpk-source); parts=(ab cd f g h); fi
-          if [ -n "$TESTS" ]; then read -ra parts <<< "$TESTS"; fi
-          pids=() red=0
-          for part in "${parts[@]}"; do
-            # The tests of the packages' own commit, if it has them: then this is also a trial of the release run.
-            tests=.
-            if [ -f packages-source/scripts/test-qpk-library-archives.py ]; then tests=packages-source; fi
-            "$tests/scripts/ci/run-test" "$tests/scripts/test-qpk-library-archives.py" "${args[@]}" --tests "$part" > "$RUNNER_TEMP/$part.log" 2>&1 &
-            pids+=($!)
-          done
-          for i in "${!parts[@]}"; do
-            wait "${pids[$i]}" || red=1
-            echo "===== tests ${parts[$i]}"
-            cat "$RUNNER_TEMP/${parts[$i]}.log"
-          done
-          exit "$red"
+          letters=cd
+          if [ "$NEW_QPK" = true ]; then args+=(--qpk-source qpk-source); letters=abcdfgh; fi
+          if [ -n "$TESTS" ]; then letters="${TESTS// /}"; fi
+          # The tests of the packages' own commit, if it has them: then this is also a trial of the release run.
+          tests=.
+          if [ -f packages-source/scripts/test-qpk-library-archives.py ]; then tests=packages-source; fi
+          "$tests/scripts/ci/run-test" "$tests/scripts/test-qpk-library-archives.py" "${args[@]}" --tests "$letters" --side-by-side
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: libraries-${{ matrix.target }}
