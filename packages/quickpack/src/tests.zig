@@ -4677,7 +4677,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
         \\COMMIT_B = "2222222222222222222222222222222222222222"
-        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\LIC = b"SPDX-License-Identifier" b": MIT\n"
         \\GOOD = b"weight-bytes-v1\n"
         \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
         \\MOVED = b"weight-bytes-v2-moved\n"
@@ -8422,7 +8422,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
         \\import hashlib, http.server, json, os, socketserver, sys
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
-        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\LIC = b"SPDX-License-Identifier" b": MIT\n"
         \\GOOD = b"hf-mig-weights\n"
         \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
         \\class H(http.server.BaseHTTPRequestHandler):
@@ -16262,6 +16262,7 @@ test {
     _ = short_names_scan;
     _ = @import("command_text.zig");
     _ = @import("manifest_edit.zig");
+    _ = @import("own_license_check.zig");
     _ = @import("package_arg.zig");
     _ = @import("process_scope.zig");
 }

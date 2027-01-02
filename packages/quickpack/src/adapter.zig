@@ -756,14 +756,28 @@ fn parseCmakeProject(a: Allocator, text: []const u8) Allocator.Error!CmakeMeta {
 pub const ZigZonMeta = struct {
     name: ?[]u8 = null,
     version: ?[]u8 = null,
+    /// The files and folders that Zig keeps when it fetches the package. "" is the whole folder.
+    paths: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn deinit(self: *ZigZonMeta, a: Allocator) void {
         if (self.name) |s| a.free(s);
         if (self.version) |s| a.free(s);
+        for (self.paths.items) |s| a.free(s);
+        self.paths.deinit(a);
+    }
+
+    /// True if a fetch by Zig keeps the file `rel`.
+    pub fn keeps(self: *const ZigZonMeta, rel: []const u8) bool {
+        for (self.paths.items) |raw| {
+            const p = std.mem.trimEnd(u8, raw, "/");
+            if (p.len == 0 or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, rel)) return true;
+            if (rel.len > p.len and rel[p.len] == '/' and std.mem.startsWith(u8, rel, p)) return true;
+        }
+        return false;
     }
 };
 
-/// Parses top-level `.name` (enum literal or string literal) and `.version` from `build.zig.zon`
+/// Parses top-level `.name` (enum literal or string literal), `.version` and `.paths` from `build.zig.zon`
 /// using Zig's standard `std.zig.Ast` / `std.zig.ZonGen` ZON parser (no hand line scanning).
 pub fn parseZigZon(a: Allocator, text: []const u8) (Allocator.Error || error{InvalidAdapter})!ZigZonMeta {
     if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidAdapter;
@@ -803,6 +817,19 @@ pub fn parseZigZon(a: Allocator, text: []const u8) (Allocator.Error || error{Inv
                         },
                         else => {},
                     }
+                } else if (std.mem.eql(u8, fname, "paths") and meta.paths.items.len == 0) {
+                    const list = switch (val_node) {
+                        .array_literal => |range| range,
+                        else => continue,
+                    };
+                    for (0..list.len) |i| switch (list.at(@intCast(i)).get(&zoir)) {
+                        .string_literal => |s| {
+                            const path = try a.dupe(u8, s);
+                            errdefer a.free(path);
+                            try meta.paths.append(a, path);
+                        },
+                        else => {},
+                    };
                 }
             }
             return meta;
