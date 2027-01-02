@@ -1334,7 +1334,7 @@ fi
 
 # 22. #1624 (row 5, D1, D4): `qpk add` builds like `qpk install`. When unapproved on non-TTY,
 #     it refuses pre-publish with zero manifest/lock/store/link mutation and prints the exact
-#     pasteable remedy (`qpk approve -g <spec> && qpk install -g <spec>`). Running that exact
+#     pasteable remedy (`qpk approve -g <spec> && qpk add -g <spec>`). Running that exact
 #     printed line builds and links `demo-cli`, and a subsequent unapproved re-add preserves v1.
 build_bin_pkg="$work/build-bin-pkg"
 mkdir -p "$build_bin_pkg"
@@ -1364,7 +1364,7 @@ ln -sf "$qpk" "$qpk_shim_dir/qpk"
 add_unapproved_rc=0
 (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
     "$qpk" add "path:$build_bin_pkg" >"$work/add-unapproved.log" 2>&1) || add_unapproved_rc=$?
-add_remedy=$(grep -E '^[[:space:]]+qpk approve -g .* && qpk install -g ' "$work/add-unapproved.log" | head -n 1 | sed 's/^[[:space:]]*//' || true)
+add_remedy=$(grep -E '^[[:space:]]+qpk approve -g .* && qpk add -g ' "$work/add-unapproved.log" | head -n 1 | sed 's/^[[:space:]]*//' || true)
 if [ "$add_unapproved_rc" -ne 0 ] \
     && grep -q 'BuildApprovalRequired' "$work/add-unapproved.log" \
     && [ -n "$add_remedy" ] \

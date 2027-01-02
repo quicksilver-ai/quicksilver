@@ -457,7 +457,7 @@ test ! -e quickpack.lock || note_fail "N06-dev" "quickpack.lock written"
 
 # L08 (#2090): lock takes names only, and says so for an address.
 cp quickpack.yaml before.yaml
-expect_refused "L08" "qpk lock: 'github:owner/repo' is the address of a package, but lock takes only the names of packages in quickpack.yaml; to add the package and lock it, run \`qpk add github:owner/repo\`" \
+expect_refused "L08" "qpk lock: 'github:owner/repo' is the address of a package, but lock takes only the names of packages in quickpack.yaml; to add the package and lock it, run \`qpk add --endpoint cpu github:owner/repo\`" \
     "$qpk" lock github:owner/repo --endpoint cpu || true
 test ! -e quickpack.lock || note_fail "L08" "quickpack.lock written"
 cmp -s before.yaml quickpack.yaml || note_fail "L08" "quickpack.yaml mutated"

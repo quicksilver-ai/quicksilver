@@ -538,7 +538,7 @@ echo "PASS T7: changing device_id/hostname does not alter Lock v4 section finger
   cd "$work/t3-multi"
   rm -rf .quickpack .qpk-history
   expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" check_env
-  grep -Fq "qpk install --frozen" "$work/cmd.log"
+  grep -Fq "qpk install --device $work/profiles/apple9.yaml --frozen" "$work/cmd.log"
   grep -Fq "NotInstalled" "$work/cmd.log"
   if grep -Fq "ResolutionDrift" "$work/cmd.log"; then
     echo "FAIL T8a: fresh checkout reported ResolutionDrift instead of NotInstalled" >&2
@@ -550,7 +550,7 @@ echo "PASS T7: changing device_id/hostname does not alter Lock v4 section finger
 
   rm -rf .quickpack/kernels/metal_kernel
   expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" check_env
-  grep -Fq "qpk install --frozen" "$work/cmd.log"
+  grep -Fq "qpk install --device $work/profiles/apple9.yaml --frozen" "$work/cmd.log"
   grep -Fq "NotInstalled" "$work/cmd.log"
   "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
 )

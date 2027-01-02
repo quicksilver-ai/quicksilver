@@ -994,7 +994,7 @@ def main() -> int:
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         (pa_dir / "src.txt").write_text("pa-v2\n")
         r_upd = run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
-        assert "pa is not built; run `qpk install`" in r_upd.stdout + r_upd.stderr, r_upd.stderr
+        assert "pa is not built; run `qpk install --endpoint cpu`" in r_upd.stdout + r_upd.stderr, r_upd.stderr
         assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
         v2 = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env, check=False)
         assert v2.returncode != 0, f"expected verify to fail for a package that is not built:\n{v2.stdout}\n{v2.stderr}"

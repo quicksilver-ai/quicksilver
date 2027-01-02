@@ -241,7 +241,7 @@ check_pub_symlink_case "$work/pub_sym_root"
 # patch edit, path, licenses, notices, scan, install --frozen/--offline refuse.
 rm -rf .quickpack/libs/fixture
 reject "$qpk" run --endpoint cpu --device apple-m4 hello
-grep -Fq "qpk install --frozen" log
+grep -Fq "qpk install --endpoint cpu --device apple-m4 --frozen" log
 grep -Fq "NotInstalled" log
 if grep -Fq "RAN-HELLO" log || grep -Fq "ResolutionDrift" log; then
     echo "qpk run executed or misreported drift on missing locked package" >&2

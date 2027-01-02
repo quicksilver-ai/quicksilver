@@ -2134,13 +2134,13 @@ def main():
         # Warm contradiction
         r_warm_c = run_cmd([qpk, "install", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=False)
         assert r_warm_c.returncode != 0, r_warm_c.stdout + r_warm_c.stderr
-        assert "pkg-prebuilt" in r_warm_c.stderr and "qpk lock --from-source" in r_warm_c.stderr, r_warm_c.stderr
+        assert "pkg-prebuilt" in r_warm_c.stderr and "qpk lock --endpoint cpu --from-source" in r_warm_c.stderr, r_warm_c.stderr
 
         # Cold --frozen contradiction
         shutil.rmtree(os.path.join(consumer_t14, ".quickpack"))
         r_cold_c = run_cmd([qpk, "install", "--frozen", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=False)
         assert r_cold_c.returncode != 0, r_cold_c.stdout + r_cold_c.stderr
-        assert "pkg-prebuilt" in r_cold_c.stderr and "qpk lock --from-source" in r_cold_c.stderr, r_cold_c.stderr
+        assert "pkg-prebuilt" in r_cold_c.stderr and "qpk lock --endpoint cpu --from-source" in r_cold_c.stderr, r_cold_c.stderr
 
         # 14e: tampering + backward compatibility —
         #   (1) stripping archive_kind without updating `resolution:` must fail closed
@@ -4173,7 +4173,7 @@ def main():
                 r_nm_frozen.returncode != 0
                 and "has no ready-built release asset available" in r_nm_frozen.stderr
                 and "untagged-build-lib" in r_nm_frozen.stderr
-                and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_nm_frozen.stderr
+                and "`qpk lock --endpoint cpu --from-source` or `qpk update --endpoint cpu --from-source pkg-so-pb`" in r_nm_frozen.stderr
                 and "qpk install --from-source" not in r_nm_frozen.stderr
                 and "UnboundEdge" not in r_nm_frozen.stderr
             ), f"expected B1 refusal on no-match host: rc={r_nm_frozen.returncode}\n{r_nm_frozen.stderr}"
@@ -4186,7 +4186,7 @@ def main():
                 r_nm_off.returncode != 0
                 and "an online install fetches the ready-built asset" in r_nm_off.stderr
                 and "untagged-build-lib" in r_nm_off.stderr
-                and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_nm_off.stderr
+                and "`qpk lock --endpoint cpu --from-source` or `qpk update --endpoint cpu --from-source pkg-so-pb`" in r_nm_off.stderr
                 and "qpk install --from-source" not in r_nm_off.stderr
                 and "UnboundEdge" not in r_nm_off.stderr
             ), f"expected B1-r refusal on cold --offline (no-match host): rc={r_nm_off.returncode}\n{r_nm_off.stderr}"
@@ -4206,7 +4206,7 @@ def main():
             r_pb_off.returncode != 0
             and "an online install fetches the ready-built asset" in r_pb_off.stderr
             and "untagged-build-lib" in r_pb_off.stderr
-            and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_pb_off.stderr
+            and "`qpk lock --endpoint cpu --from-source` or `qpk update --endpoint cpu --from-source pkg-so-pb`" in r_pb_off.stderr
             and "qpk install --from-source" not in r_pb_off.stderr
             and "UnboundEdge" not in r_pb_off.stderr
         ), f"expected B1-r refusal on cold --offline (matching host): rc={r_pb_off.returncode}\n{r_pb_off.stderr}"
@@ -4224,7 +4224,7 @@ def main():
             r_apioff.returncode != 0
             and "an online install fetches the ready-built asset" in r_apioff.stderr
             and "untagged-build-lib" in r_apioff.stderr
-            and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_apioff.stderr
+            and "`qpk lock --endpoint cpu --from-source` or `qpk update --endpoint cpu --from-source pkg-so-pb`" in r_apioff.stderr
             and "qpk install --from-source" not in r_apioff.stderr
             and "UnboundEdge" not in r_apioff.stderr
         ), f"expected B1-r refusal on QPK_GITHUB_API_URL=off: rc={r_apioff.returncode}\n{r_apioff.stderr}"
@@ -4242,7 +4242,7 @@ def main():
             r_untrusted.returncode != 0
             and "has no ready-built release asset available" in r_untrusted.stderr
             and "untagged-build-lib" in r_untrusted.stderr
-            and "`qpk lock --from-source` or `qpk update --from-source pkg-so-pb`" in r_untrusted.stderr
+            and "`qpk lock --endpoint cpu --from-source` or `qpk update --endpoint cpu --from-source pkg-so-pb`" in r_untrusted.stderr
             and "qpk install --from-source" not in r_untrusted.stderr
             and "UnboundEdge" not in r_untrusted.stderr
         ), f"expected B1-r refusal on untrusted publisher fallback: rc={r_untrusted.returncode}\n{r_untrusted.stderr}"
