@@ -848,6 +848,8 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
 }
 
 fn thinkCancel(e: *anyopaque, _: u64) callconv(.c) void {
+    // The handle of another mock is smaller, so the store would go to foreign memory.
+    if (e != @as(?*anyopaque, @ptrCast(g_think_state))) @panic("thinkCancel got the handle of another engine");
     const st: *ThinkEngineState = @ptrCast(@alignCast(e));
     st.cancelled.store(true, .release);
 }
@@ -5800,7 +5802,7 @@ const vision_engine_table: qe.Engine = .{
     .open = visionOpen,
     .close = capClose,
     .submit = visionSubmit,
-    .cancel = thinkCancel,
+    .cancel = capCancel,
     .step = null,
     .status = capStatus,
     .memory = capMemory,
@@ -5822,7 +5824,7 @@ const vision_no_rows_engine_table: qe.Engine = .{
     .open = visionOpen,
     .close = capClose,
     .submit = visionSubmit,
-    .cancel = thinkCancel,
+    .cancel = capCancel,
     .step = null,
     .status = capStatus,
     .memory = capMemory,
