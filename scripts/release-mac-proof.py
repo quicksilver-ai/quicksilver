@@ -21,7 +21,11 @@ REPO = "quicksilver-ai/quicksilver"
 CONTEXT = "quicksilver/mac-tests"
 # Everybody with write access can post a status, so only one from the maintainer's account counts.
 CREATOR = "davidtai"
-SUITES = ("zig build quickpack-test", "zig build quickdevice-test", "scripts/check-qpk-recovery.sh", "scripts/test-qpk-projects.sh")
+SUITES = ("zig build quickpack-test", "zig build quickdevice-test", "scripts/check-qpk-recovery.sh", "scripts/test-qpk-projects.sh",
+          "scripts/test-qpk-other-repository.py")
+# The job `source` runs this one too, but the Mac tests do not have it. It checks the licenses and the source of each
+# package, which are the same on every host. It also builds them; on the Mac the last suite above does that.
+LINUX_SUITES = ("scripts/test-qpk-own-archives.sh",)
 
 
 class Refused(Exception):
@@ -63,6 +67,9 @@ def prove(commit):
     return "\n".join([
         "Not repeated on the Mac, because the same files passed there before the merge:",
         *(f"- `{suite}`" for suite in SUITES),
+        "",
+        "Run only on the two Linux hosts:",
+        *(f"- `{suite}`" for suite in LINUX_SUITES),
         "",
         f"- merge commit {merge}, tree {merge_tree}",
         f"- tested head {head}, tree {head_tree}",
