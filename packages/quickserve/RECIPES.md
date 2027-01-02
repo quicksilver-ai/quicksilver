@@ -4,7 +4,7 @@ A recipe is a YAML file with server settings for one kind of device. When [`qsrv
 
 An *engine* is a library that runs a model. An *engine package* is an engine that you install with `qpk`. A *weight pack* is a folder with the weights of a model.
 
-A recipe holds serving settings and chooses among the legal GPU kernels that an engine declares (through `serve.engine_options`). It does not install packages, run scripts or compile code. Packages and builds belong to `quickpack.yaml` and [`qpk`](../quickpack/README.md).
+A recipe holds serving settings and can choose among the legal GPU kernels that an engine declares (through `serve.engine_options`). It does not install packages, run scripts or compile code. Packages and builds belong to `quickpack.yaml` and [`qpk`](../quickpack/README.md).
 
 ## Write a recipe
 
@@ -158,9 +158,9 @@ A variant uses its own settings and those of its `extends` chain: here `metal/ap
 
 To customize a setting for your project while staying compatible with future engine updates, **extend** the engine's recipe in a **new** file name rather than copying it under the same name:
 
-- Run `qsrv recipe show` and note the last recipe in `chain` (for example `metal/apple10`).
-- Create a new file in `./recipes/<backend>/` — either a variant such as `recipes/metal/apple10@custom.yaml` (selected with `--variant custom`) or a more specific child recipe that refines `target` with exact fields such as `memory_gb` or `gpu_cores` — with `extends: apple10` and only the keys you want to change.
-- Because your file extends the package recipe, new options added in later engine releases flow into your project automatically.
+- Run `qsrv recipe show` and note the last recipe in `chain` (for example `metal/apple10` or `metal/apple10-m5-ultra-512`).
+- **Recommended — add a variant:** create `recipes/<backend>/<that-name>@custom.yaml` with `extends: <that-name>`, repeat its `target`, and set only the keys you want to change (select it with `--variant custom`). A variant never conflicts with plain recipes, and new options added in later engine releases flow into your project automatically.
+- **Plain child recipe (only when refining a sibling's pinned field):** a plain child extending the same parent as another shipped recipe must pin a field that every sibling extending that parent also pins, with a different value (usually `memory_gb`). Otherwise `qsrv` refuses every recipe with `AmbiguousOffChain`. Always run `qsrv recipe show` after adding one.
 
 If a project file has the **same** name as an engine package recipe (for example `./recipes/metal/apple10.yaml`), yours replaces the package file completely and the two files are not merged. Avoid shadowing package recipes unless you intend to own every setting in that file; a shadowed copy will miss new options added by later engine updates.
 
@@ -202,14 +202,14 @@ To give a variant its own weights, name the weight pack in `serve.weight`. [QUIC
 Keep ownership cleanly separated across three layers so machine recipes stay short and portable while every active kernel choice remains visible in recipe files:
 
 1. **Kernel groups own legality and within-family mechanics.** A kernel group declares which compiled forms are legal for each weight format, step regime and row count, and owns within-family tile or plan selectors. Do not duplicate a kernel group's row limits or internal tile splits in recipes.
-2. **Backend family base recipes own cross-family kernel choices.** Put cross-family choices and audited row-crossover borders once in the lowest file in `recipes/<backend>/` that every chain needing that key passes through (for example `recipes/metal/apple10.yaml`). Every key in a shared parent must apply to every route that a child recipe below it can pin. Do not leak route-specific options from a parent into a sibling route variant (for example, have a separate route variant extend `default` rather than another route's base).
+2. **Backend family base recipes own cross-family kernel choices.** Put cross-family choices and audited row-crossover borders once in the lowest file in `recipes/<backend>/` that every chain needing that key passes through (for example `recipes/metal/apple10.yaml`). Every key in a shared parent must apply to every route that a child recipe below it can pin. Do not leak route-specific options from a parent into a sibling route variant: a separate route variant can extend `default` instead of another route's base, noting that it then does not inherit plain family values (`weight`, `context`, `max_concurrent`, etc.) unless it declares them itself. A variant may extend only a plain recipe or a recipe of the same `@variant`.
 3. **Machine and variant recipes stay thin.** Put only portable `serve:` settings (`context`, `max_concurrent`, `memory_budget_mb`, `weight`, `tokenizer`, `defaults`) and machine-measured overrides or route pins in leaf recipes. Keep repeated machine values across plain and `@variant` leaf chains equal with a contract test that runs real `quickdevice.selectChain` resolution across target device profiles.
 
-How engines handle off-route and missing kernel options:
+Contract for engine authors handling off-route and missing kernel options:
 
-- **Route-pinned chains** (for example `--variant` pinning a specific route) refuse options that do not apply to that route, naming `engine_options.<key>`.
-- **Route-auto chains** (`route: auto`) may carry options for one of their routes; when opened on another route, the engine logs unused options clearly at startup rather than silently doing nothing.
-- **Missing kernel options** in a standalone custom recipe (one that did not extend the engine's base recipe in a new file) start with a clear warning using the engine's documented default and advise extending the package base recipe in a new file. Shipped package recipes must still declare every required choice for their route, enforced by contract tests.
+- **Route-pinned chains** (for example `--variant` pinning a specific route) should refuse options that do not apply to that route, naming `engine_options.<key>`.
+- **Route-auto chains** (`route: auto`) may carry options for one of their routes; when opened on another route, the engine should log unused options clearly at startup rather than silently doing nothing.
+- **Missing kernel options** in a standalone custom recipe (one that did not extend the engine's base recipe in a new file) should start with a clear warning using the engine's documented default and advise extending the package base recipe in a new file. Shipped package recipes should still declare every required choice for their route, enforced by contract tests.
 
 ## Errors
 
