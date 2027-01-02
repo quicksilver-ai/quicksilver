@@ -597,9 +597,10 @@ const ReleaseJsonCheck = struct {
 
     fn sameAsset(want: *const AssetSpec, got: *const release_fetch.MetadataAsset) bool {
         if (got.has_unknown_constraint or got.is_prebuilt != (want.kind == .prebuilt) or !std.mem.eql(u8, &want.sha256, &got.sha256)) return false;
-        inline for (.{ "os", "arch", "min_os", "backend", "gpu_families", "min_metal", "required_features", "abi" }) |field| {
-            if (!manifest_edit.same(@field(want, field), @field(got, field))) return false;
-        }
+        const same = manifest_edit.same;
+        if (!same(want.os, got.os) or !same(want.arch, got.arch) or !same(want.min_os, got.min_os) or !same(want.backend, got.backend)) return false;
+        if (!same(want.gpu_families, got.gpu_families) or !same(want.min_metal, got.min_metal)) return false;
+        if (!same(want.required_features, got.required_features) or !same(want.abi, got.abi)) return false;
         if (want.binaries.len != got.binaries.len) return false;
         for (want.binaries) |w| {
             for (got.binaries) |g| {
@@ -3337,12 +3338,13 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
         defer a.free(json);
         try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", json, ReleaseJsonCheck{ .plan = bad, .source_name = assets[0].name, .assets = &assets }));
     }
-    inline for (.{ .{ "os", @as(?[]u8, @constCast("")) }, .{ "name", @as([]u8, @constCast("a+b.tar.gz")) } }) |change| {
-        var changed = assets;
-        @field(changed[1], change[0]) = change[1];
-        const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, &changed);
+    var bad_assets: [2][assets.len]AssetSpec = @splat(assets);
+    bad_assets[0][1].os = @constCast("");
+    bad_assets[1][1].name = @constCast("a+b.tar.gz");
+    for (&bad_assets) |*bad| {
+        const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, bad);
         defer a.free(json);
-        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", json, ReleaseJsonCheck{ .plan = &plan, .source_name = assets[0].name, .assets = &changed }));
+        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", json, ReleaseJsonCheck{ .plan = &plan, .source_name = assets[0].name, .assets = bad }));
     }
     var twice = assets;
     twice[2].name = twice[1].name;
