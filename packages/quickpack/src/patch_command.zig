@@ -77,6 +77,7 @@ fn capture(
         else => return error.ModifiedInstallation,
     };
     defer rec.deinit();
+    _ = try lock_reader.requirePin(entry, process_scope.get());
     var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec);
     defer digest_out.deinit(a);
     switch (digest_out) {

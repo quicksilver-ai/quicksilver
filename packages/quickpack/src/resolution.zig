@@ -125,7 +125,7 @@ pub fn checkFingerprintInDir(
         return error.AddressHoldsLogin;
     }
     for (sec.entries.items) |*e| {
-        _ = try manifest.validateLockedPin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.get());
     }
 
     if (try sec.checkFingerprintInDir(a, m, project_fd, fixed_builds)) |hit| {
@@ -197,7 +197,7 @@ pub fn fitsProject(a: Allocator, sec: *const manifest.LockSection, m: *manifest.
 
 /// Whether the lock inside the installed store has the same section. A store without a lock that can be
 /// read proves nothing.
-fn isInstalled(a: Allocator, project_fd: fsopen.Fd, sec: *const manifest.LockSection) !bool {
+pub fn isInstalled(a: Allocator, project_fd: fsopen.Fd,sec: *const manifest.LockSection) !bool {
     var installed = lock_reader.read(a, project_fd, store.STORE_LOCK_DISPLAY_PATH, "", .{
         .command = "",
         .scope = process_scope.get(),
@@ -667,7 +667,7 @@ pub fn preflightProject(
         if (!std.mem.eql(u8, &want_key, &entry_key)) return error.UnboundEdge;
     }
     for (sec.entries.items) |*e| {
-        _ = try manifest.validateLockedPin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.get());
         for (e.projectPatches()) |patch| {
             const outcome = try patchsrc.verifyLockedPatch(a, project_fd, patch.path, patch.sha256);
             if (outcome != .ok) {
@@ -803,7 +803,7 @@ pub fn preflight(
         var offset: usize = 0;
         while (offset < n) : (offset += 1) {
             const e = &sec.entries.items[(start + offset) % n];
-            const expected_hex = try manifest.validateLockedPin(e, process_scope.get());
+            const expected_hex = try manifest.validateLockedPin(e);
             const in_shared = if (gs_opt) |*gs|
                 try gs.hasValidSrcOffline(expected_hex[0..64], e.name)
             else
