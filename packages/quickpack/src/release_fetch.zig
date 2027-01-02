@@ -139,6 +139,8 @@ pub const PrebuiltHost = struct {
     unit_test_official_keys: ?[]const trust.AllowedSignerEntry = null,
     trust_publishers: []const trust.TrustPublisherOverride = &.{},
     allow_tty_trust_prompt: bool = false,
+    /// What the parents of the package at hand say about its keys (`publisher_key:`).
+    key_lines: []const trust.KeyLine = &.{},
     home_env: home_env_mod.HomeEnv = .{},
     host_backend_abi: u32 = HOST_BACKEND_ABI,
     host_engine_abi: u32 = HOST_ENGINE_ABI,
@@ -659,7 +661,10 @@ pub const SelectedReleaseArchive = struct {
     is_prebuilt: bool,
     /// `ReleaseMetadata.hasReadyBuilt`: the lock entry of a release without one has the kind `source`.
     release_has_ready_built: bool,
+    /// These three as in `AuthorizedArchive`.
     signature_verified: bool = false,
+    trusted: bool = false,
+    signer: ?trust.Fingerprint = null,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
@@ -1149,7 +1154,13 @@ pub fn verifyReleaseSignature(
 pub const AuthorizedArchive = struct {
     asset: *const MetadataAsset,
     selection_note: []const u8,
+    /// With a key that qpk knows, or one that a parent names.
     signature_verified: bool,
+    /// With a key that the user accepted, or that a trusted parent names. What this release says about the
+    /// keys of its own dependencies then counts like the user's word.
+    trusted: bool = false,
+    /// Who signed it, if somebody asked for a certain key.
+    signer: ?trust.Fingerprint = null,
 };
 
 /// Single owner answering "may this release archive be used?" (#1550).
@@ -1160,6 +1171,8 @@ pub const AuthorizedArchive = struct {
 /// 3. Without a known key, a ready-built archive is never authorized (unless interactive TTY
 ///    TOFU verifies and records the key); only the `kind: "source"` archive (`meta.source_archive`)
 ///    is authorized, and post-extract verification refuses any ready-built binaries inside it.
+/// 4. The signer satisfies `publisher_key:` of every parent, and is not a key that the user revoked. Such a
+///    line of a trusted parent takes the place of the question, if no key of the publisher is known.
 pub fn authorizeReleaseArchive(
     a: Allocator,
     io: std.Io,
@@ -1181,7 +1194,23 @@ pub fn authorizeReleaseArchive(
         return error.InvalidReleaseMetadata;
     }
 
-    const sig_verdict = try verifyReleaseSignature(
+    const signer = trust.checkReleaseSigner(
+        a,
+        io,
+        slugOwner(repo_slug) orelse return error.InvalidReleaseSignature,
+        repo_slug,
+        host.home_env,
+        host.key_lines,
+        sums_body,
+        sig_bytes_opt,
+        tool_env,
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidReleaseSignature;
+    // A named key fills a gap: it counts only for a publisher whose key qpk does not know.
+    const named = for (host.key_lines) |*line| {
+        if (line.trusted) break !try isKnownPublisher(a, host, repo_slug);
+    } else false;
+
+    const sig_verdict: SignatureVerdict = if (named) .verified else try verifyReleaseSignature(
         a,
         io,
         repo_slug,
@@ -1199,8 +1228,12 @@ pub fn authorizeReleaseArchive(
             .asset = candidate,
             .selection_note = initial_choice.selection_note,
             .signature_verified = true,
+            .trusted = true,
+            .signer = signer,
         };
     }
+    // Every line holds, but none of them can take the place of the question about the publisher.
+    const named_signer = host.key_lines.len > 0;
 
     // `.untrusted_third_party_fallback`: no known key for this third-party publisher.
     // Ready-built archives are never allowed without a verified signature.
@@ -1216,15 +1249,48 @@ pub fn authorizeReleaseArchive(
         return .{
             .asset = src_asset,
             .selection_note = SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE,
-            .signature_verified = false,
+            .signature_verified = named_signer,
+            .signer = signer,
         };
     }
 
     return .{
         .asset = src_asset,
         .selection_note = initial_choice.selection_note,
-        .signature_verified = false,
+        .signature_verified = named_signer,
+        .signer = signer,
     };
+}
+
+fn isKnownPublisher(a: Allocator, host: PrebuiltHost, repo_slug: []const u8) Error!bool {
+    var known: KnownPublishers = try .init(a, host);
+    defer known.deinit(a);
+    return known.contains(repo_slug);
+}
+
+test "error-path: isKnownPublisher" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".config/qpk");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".config/qpk/allowed_signers",
+        .data = "dave ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n",
+    });
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, home_path: []const u8) !void {
+            const host: PrebuiltHost = .{
+                .trust_publishers = &.{.{ .owner = @constCast("bob"), .fingerprint = @constCast("") }},
+                .home_env = .{ .home = home_path },
+            };
+            for ([_][]const u8{ "Bob/child", "Dave/child", "quicksilver-ai/quicksilver" }) |slug| {
+                try std.testing.expect(try isKnownPublisher(a, host, slug));
+            }
+            try std.testing.expect(!try isKnownPublisher(a, host, "carol/child"));
+        }
+    }.body, .{@as([]const u8, home)});
+    try std.testing.expect(runs >= 2);
 }
 
 /// Single Zig owner for listing a `github:<owner>/<repo>` repository's public releases (#1549).
@@ -1495,6 +1561,9 @@ pub fn filterListingByPublicReleasesAlloc(
     }
     return try out.toOwnedSlice(a);
 }
+
+/// The limit for `release.json` and `SHA256SUMS`. An install takes an answer of 16 MiB, with its headers.
+pub const RELEASE_TEXT_MAX_BYTES: usize = 15 * 1024 * 1024;
 
 pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!ReleaseMetadata {
     var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
@@ -1940,13 +2009,12 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
 fn buildSelectedArchiveAlloc(
     a: Allocator,
     meta: *const ReleaseMetadata,
-    chosen: *const MetadataAsset,
+    auth: *const AuthorizedArchive,
     download_url: []const u8,
     src_asset: *const MetadataAsset,
     src_download_url: []const u8,
-    selection_note: []const u8,
-    signature_verified: bool,
 ) Allocator.Error!SelectedReleaseArchive {
+    const chosen = auth.asset;
     const pkg_name_d = try a.dupe(u8, meta.package);
     errdefer a.free(pkg_name_d);
     const tag_d = try a.dupe(u8, meta.tag);
@@ -1973,7 +2041,7 @@ fn buildSelectedArchiveAlloc(
     errdefer if (backend_d) |s| a.free(s);
     const bins_d = try cloneBinaryEntries(a, chosen.binaries);
     errdefer freeBinaryEntries(a, bins_d);
-    const note_d = try a.dupe(u8, selection_note);
+    const note_d = try a.dupe(u8, auth.selection_note);
     return .{
         .package_name = pkg_name_d,
         .tag = tag_d,
@@ -1988,7 +2056,9 @@ fn buildSelectedArchiveAlloc(
         .source_subdir = src_sub_d,
         .is_prebuilt = chosen.is_prebuilt,
         .release_has_ready_built = meta.hasReadyBuilt(),
-        .signature_verified = signature_verified,
+        .signature_verified = auth.signature_verified,
+        .trusted = auth.trusted,
+        .signer = auth.signer,
         .os = os_d,
         .arch = arch_d,
         .min_os = min_os_d,
@@ -2147,7 +2217,7 @@ pub fn resolveVerifiedArchiveForRelease(
     try checkListedDigest(&sums, repo_slug, release.tag, chosen.name, &chosen.sha256);
     const dl_asset = try uploadedAsset(release, repo_slug, chosen.name);
     try validateGithubApiBase(dl_asset.download_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified);
+    return try buildSelectedArchiveAlloc(a, &meta, &auth, dl_asset.download_url, src_asset, src_dl_asset.download_url);
 }
 
 fn directReleaseDownloadBaseAlloc(a: Allocator, slug: []const u8, api_base: []const u8) Allocator.Error![]u8 {
@@ -2277,7 +2347,7 @@ pub fn resolveVerifiedArchiveDirect(
     const arch_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, chosen.name });
     defer a.free(arch_url);
     try validateGithubApiBase(arch_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, auth.selection_note, auth.signature_verified);
+    return try buildSelectedArchiveAlloc(a, &meta, &auth, arch_url, src_asset, src_url);
 }
 
 /// Verifies a downloaded release archive against its expected 64-hex SHA-256 digest.

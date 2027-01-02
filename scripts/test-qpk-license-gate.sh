@@ -820,9 +820,9 @@ for hidden in ignored untracked; do
     expect_file "SCOPE-refresh-keeps-$hidden-bytes" "$work/own-notices.md" "$hidden_dir/THIRD_PARTY_NOTICES.md"
 done
 
-# A CITATIONS.md over the limit of 16 MiB cannot be read back, so neither file is written.
+# A CITATIONS.md over the limit of 64 MiB cannot be read back, so neither file is written.
 cp "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
-dd if=/dev/zero of="$notices_dir/CITATIONS.md" bs=1048576 count=17 2>/dev/null
+dd if=/dev/zero of="$notices_dir/CITATIONS.md" bs=1048576 count=65 2>/dev/null
 git_fixture "$notices_dir" commit -qam "citations over the limit"
 expect_blocked "SCOPE-refresh-names-file" "$notices_dir" "could not refresh 'CITATIONS.md'" "$qpk" publish --apply --tag-only
 expect_file "SCOPE-refresh-all-or-nothing" "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"

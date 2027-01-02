@@ -16,12 +16,15 @@ const SecurityPolicy = @import("security_policy.zig").SecurityPolicy;
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const patchsrc = @import("patchsrc.zig");
+const ssh_key = @import("ssh_key.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const manifest_max_bytes: usize = 4 * 1024 * 1024;
 pub const lock_max_bytes: usize = 4 * 1024 * 1024;
-pub const MANIFEST_SCHEMA_VERSION: i64 = 1;
+/// The newest schema that this qpk reads. A manifest has schema 2 only if it uses a key that an older qpk
+/// must not ignore (`Manifest.neededSchema`), because an older qpk then asks for an update.
+pub const MANIFEST_SCHEMA_VERSION: i64 = 2;
 pub const LOCK_MAX_VERSION: i64 = 5;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
@@ -41,6 +44,7 @@ pub const DEP_KEYS = [_][]const u8{
     "build",       "limits",             "optional", "source_only", "size",
     "endpoints",   "target",             "adapter",  "patches",     "files",
     "entrypoints", "endpoint_overrides", "citation", "bibtex",
+    "publisher_key",
 };
 /// `files_from` is a key that only qpk writes, into the manifest that it generates for a closure.
 const GENERATED_DEP_KEYS = DEP_KEYS ++ [_][]const u8{"files_from"};
@@ -1547,6 +1551,8 @@ pub const DepSpec = struct {
     files: std.ArrayListUnmanaged([]u8) = .empty,
     pinned_files: std.ArrayListUnmanaged(PinnedFile) = .empty,
     entrypoints: EntrypointMap = .empty,
+    /// `<type> <base64>` of each key that may sign the release of this dependency. Empty: nothing is asked.
+    publisher_keys: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn deinit(self: *DepSpec, a: Allocator) void {
         a.free(self.name);
@@ -1576,6 +1582,8 @@ pub const DepSpec = struct {
         if (self.files_from) |s| a.free(s);
         if (self.unusable_file) |*file| file.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
+        for (self.publisher_keys.items) |key| a.free(key);
+        self.publisher_keys.deinit(a);
     }
 
     pub fn clone(self: *const DepSpec, a: Allocator) Allocator.Error!DepSpec {
@@ -1639,7 +1647,22 @@ pub const DepSpec = struct {
             errdefer v.deinit(a);
             try out.entrypoints.put(a, k, v);
         }
+        for (self.publisher_keys.items) |key| {
+            const d = try a.dupe(u8, key);
+            errdefer a.free(d);
+            try out.publisher_keys.append(a, d);
+        }
         return out;
+    }
+
+    /// Whether a version chooses this package from the releases of a GitHub repository.
+    pub fn takesRelease(self: *const DepSpec) bool {
+        if (self.version == null) return false;
+        return switch (self.source) {
+            .github => true,
+            .git => if (self.url) |u| manifest_schema.extractGithubSlug(u) != null else false,
+            else => false,
+        };
     }
 
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
@@ -1857,6 +1880,9 @@ pub const DEP_FIELDS: std.enums.EnumArray(DepField, struct { group: DepGroup, lo
     .pinned_files = .{ .group = .files, .lock = .identity, .keys = &.{"files"} },
     // Without `target:` and `arch:` of an entrypoint, which are the person's own notes.
     .entrypoints = .{ .group = .setting, .lock = .identity, .keys = &.{ "entrypoints", "endpoint_overrides" } },
+    // It says who may sign the files, not which files they are: two parents that name different keys share
+    // one package, and its release must satisfy both.
+    .publisher_keys = .{ .group = .setting, .lock = .project, .keys = &.{"publisher_key"} },
 });
 
 test "DEP_FIELDS and the parser know the same keys" {
@@ -2222,13 +2248,15 @@ pub const Manifest = struct {
         root_map.expectOnly(&MANIFEST_ROOT_KEYS, where) catch return error.InvalidManifest;
 
         // Each `notePlace` is for the errors that come after it and name no place of their own.
+        var schema: i64 = 1;
         if (root_map.getOptionalInt(i64, "schema", where) catch return error.InvalidManifest) |sv| {
             notePlace(where, root_map, "schema", VALUE_NOT_ALLOWED);
+            schema = sv;
             if (sv > MANIFEST_SCHEMA_VERSION) {
                 std.debug.print("qpk: manifest schema {d} requires a newer qpk; upgrade qpk\n", .{sv});
                 return error.InvalidManifest;
             }
-            if (sv != MANIFEST_SCHEMA_VERSION) return error.InvalidManifest;
+            if (sv < 1) return error.InvalidManifest;
         }
 
         // `package:` section (or optional root-level `name`/`version`/`description`/`license`).
@@ -2391,7 +2419,18 @@ pub const Manifest = struct {
         }
         try m.parseDepSection(allocator, root_map, "dependencies", .asset, dep_keys, where);
 
+        if (schema < m.neededSchema()) {
+            where.* = .{};
+            std.debug.print("qpk: `publisher_key:` needs `schema: 2` at the top of the file, so that an older qpk asks for an update\n", .{});
+            return error.InvalidManifest;
+        }
         return m;
+    }
+
+    /// The lowest schema that has every key of this manifest.
+    pub fn neededSchema(self: *const Manifest) i64 {
+        for (self.deps.items) |*dep| if (dep.publisher_keys.items.len > 0) return 2;
+        return 1;
     }
 
     fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind, dep_keys: []const []const u8, where: *qsyaml.Diagnostic) !void {
@@ -2441,22 +2480,24 @@ pub const Manifest = struct {
     pub fn fileTextAlloc(self: *const Manifest, allocator: Allocator) ![]u8 {
         const text = try self.serializeFor(allocator, .file, true);
         errdefer allocator.free(text);
-        var back = parseFromYaml(allocator, text) catch |err| {
+        const problem = try readBackProblemAlloc(allocator, text, .file) orelse return text;
+        defer allocator.free(problem);
+        std.debug.print("qpk: nothing changed: the new {s} would not {s}\n", .{ MANIFEST_FILE, problem });
+        return error.ManifestNotReadBack;
+    }
+
+    /// Null if the reader for `use` reads `text` back as the same manifest. Else what it would not do.
+    fn readBackProblemAlloc(a: Allocator, text: []const u8, use: TextUse) !?[]u8 {
+        const read = if (use == .generated) parseGenerated(a, text) else parseFromYaml(a, text);
+        var back = read catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s})\n", .{ MANIFEST_FILE, @errorName(err) });
-            return error.ManifestNotReadBack;
+            return try std.fmt.allocPrint(a, "be readable ({s})", .{@errorName(err)});
         };
         defer back.deinit();
-        const again = try back.serializeFor(allocator, .file, true);
-        defer allocator.free(again);
-        if (std.mem.eql(u8, text, again)) return text;
-        var want = std.mem.splitScalar(u8, text, '\n');
-        var got = std.mem.splitScalar(u8, again, '\n');
-        const line = while (want.next()) |line| {
-            if (!std.mem.eql(u8, line, got.next() orelse "")) break line;
-        } else "";
-        std.debug.print("qpk: nothing changed: the new {s} would not mean the same (at '{f}')\n", .{ MANIFEST_FILE, ScreenText{ .text = std.mem.trim(u8, line, " ") } });
-        return error.ManifestNotReadBack;
+        const again = try back.serializeFor(a, use, true);
+        defer a.free(again);
+        if (std.mem.eql(u8, text, again)) return null;
+        return try std.fmt.allocPrint(a, "mean the same (at '{f}')", .{ScreenText{ .text = firstOtherLine(text, again) }});
     }
 
     /// The project text that a lock's resolution digest covers. A package field that does not
@@ -2472,7 +2513,7 @@ pub const Manifest = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("schema: 1\npackage:\n  name: ");
+        try w.print("schema: {d}\npackage:\n  name: ", .{self.neededSchema()});
         try qsyaml.writeScalar(w, self.name);
         if (self.version) |ver| {
             try w.writeAll("\n  version: ");
@@ -2769,10 +2810,37 @@ pub const Manifest = struct {
                     try w.writeAll("    entrypoints:\n");
                     try writeSortedEntrypoints(w, allocator, &d.entrypoints, "    ", purpose);
                 }
+                if (d.publisher_keys.items.len > 0) {
+                    try w.writeAll("    publisher_key:\n");
+                    try writeStringList(w, allocator, d.publisher_keys.items, sort_lists);
+                }
             }
         }
 
         return aw.toOwnedSlice();
+    }
+};
+
+/// The first line of `text` that `again` does not have in the same place, for a message.
+fn firstOtherLine(text: []const u8, again: []const u8) []const u8 {
+    var want = std.mem.splitScalar(u8, text, '\n');
+    var got = std.mem.splitScalar(u8, again, '\n');
+    while (want.next()) |line| {
+        if (!std.mem.eql(u8, line, got.next() orelse "")) return std.mem.trim(u8, line, " ");
+    }
+    return "";
+}
+
+/// The check of `fsopen.replaceVerifiedFile` for text from `Manifest.serialize`, which the reader of
+/// `ADAPTED_MANIFEST_FILE` must read back as the same manifest.
+pub const GeneratedCheck = struct {
+    package: []const u8,
+
+    pub fn verify(self: GeneratedCheck, a: Allocator, text: []const u8) !void {
+        const problem = try Manifest.readBackProblemAlloc(a, text, .generated) orelse return;
+        defer a.free(problem);
+        std.debug.print("qpk: the manifest that qpk makes for '{s}' would not {s}; correct its `adapter:` entry, or what it and the packages in its folder ask for\n", .{ self.package, problem });
+        return error.ManifestNotReadBack;
     }
 };
 
@@ -3035,7 +3103,48 @@ fn parseDepFromMap(
         }
         try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
     }
+    if (entries.get("publisher_key")) |node| {
+        notePlace(where, entries, "publisher_key", VALUE_NOT_ALLOWED);
+        try parsePublisherKeys(a, &dep, node);
+    }
     return dep;
+}
+
+/// More keys than a publisher needs while it changes from one to the next.
+const MAX_PUBLISHER_KEYS = 8;
+
+/// One public key as in `release.pub`, or a list of them.
+fn parsePublisherKeys(a: Allocator, dep: *DepSpec, node: *const qsyaml.Node) !void {
+    // Only a version chooses a release. A full commit says already which files are meant.
+    if (!dep.takesRelease()) {
+        std.debug.print(
+            "qpk: dependency '{f}': `publisher_key:` is only for a package on GitHub with a `version:`, because only a release is signed\n",
+            .{ScreenText{ .text = dep.name }},
+        );
+        return error.InvalidManifest;
+    }
+    const items: []const qsyaml.Node = switch (node.*) {
+        .list => |*l| l.items.items,
+        else => @as(*const [1]qsyaml.Node, node),
+    };
+    if (items.len == 0 or items.len > MAX_PUBLISHER_KEYS) return error.InvalidManifest;
+    for (items) |*item| {
+        const text = item.asString("publisher_key", null) catch return error.InvalidManifest;
+        if (std.mem.indexOfAny(u8, text, "\r\n") != null) return error.InvalidManifest;
+        // A comment can follow the key.
+        var words = std.mem.tokenizeAny(u8, text, " \t");
+        const key_type = words.next() orelse return error.InvalidManifest;
+        const blob = words.next() orelse "";
+        ssh_key.validateSshPubKeyWireBlob(a, key_type, blob) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("qpk: dependency '{f}': `publisher_key:` must be a public SSH key, as in the publisher's release.pub: ssh-ed25519 AAAA...\n", .{ScreenText{ .text = dep.name }});
+            return error.InvalidManifest;
+        };
+        const key = try std.fmt.allocPrint(a, "{s} {s}", .{ key_type, blob });
+        errdefer a.free(key);
+        for (dep.publisher_keys.items) |other| if (std.mem.eql(u8, other, key)) return error.InvalidManifest;
+        try dep.publisher_keys.append(a, key);
+    }
 }
 
 /// The `files:` list of an entry, in place of the one of its short form.
@@ -5843,6 +5952,26 @@ pub const Lockfile = struct {
         return aw.toOwnedSlice();
     }
 
+    /// The text that a command writes into `quickpack.lock`. A command gets it before it changes the
+    /// installed files. `LockNotReadBack`: qpk cannot write the lock, or not read it back as the same one.
+    /// That is never `InvalidLockfile`, whose advice is about the file on the disk, and that file is good.
+    pub fn fileTextAlloc(self: *const Lockfile, allocator: Allocator) ![]u8 {
+        const text = self.serialize(allocator) catch |err| return if (err == error.InvalidLockfile) error.LockNotReadBack else err;
+        errdefer allocator.free(text);
+        var where: LockDiagnostic = .{ .scope = null };
+        var back = decodeForReaderPolicy(allocator, text, false, &where) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("qpk: {s} is not changed: the new one would not be readable (package '{f}': {s})\n", .{ LOCK_FILE, ScreenText{ .text = where.package() orelse "unknown" }, @errorName(err) });
+            return error.LockNotReadBack;
+        };
+        defer back.deinit();
+        const again = try back.serialize(allocator);
+        defer allocator.free(again);
+        if (std.mem.eql(u8, text, again)) return text;
+        std.debug.print("qpk: {s} is not changed: the new one would not mean the same (at '{f}')\n", .{ LOCK_FILE, ScreenText{ .text = firstOtherLine(text, again) } });
+        return error.LockNotReadBack;
+    }
+
     pub fn generateNotices(
         self: *const Lockfile,
         allocator: Allocator,
@@ -6126,6 +6255,34 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
     }
 }
 
+test "error-path: Lockfile.fileTextAlloc" {
+    const text = "version: 5\nsections:\n  cpu/linux/x86_64:\n    backend: cpu\n    os: linux\n    arch: x86_64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+        "      demo:\n        kind: libs\n        install_path: .quickpack/libs/demo\n        base_identity_sha256: \"" ++ test_oom_base_id ++ "\"\n        prepared_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n" ++
+        "        source: github\n        resolved: \"git+https://github.com/acme/demo.git\"\n        commit: 0123456789abcdef0123456789abcdef01234567\n        tag: v1.0.0\n        edges:\n          - from: \"root:app\"\n            want: head\n";
+    const gpa = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(gpa, text);
+    defer lf.deinit();
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, one: *const Lockfile) !void {
+            a.free(try Lockfile.fileTextAlloc(one, a));
+        }
+    }.body, .{&lf});
+    try std.testing.expect(runs >= 2);
+
+    // Tags that the writer takes and the reader refuses (#2362).
+    const long: [257]u8 = @splat('v');
+    for ([_][]const u8{ &long, "v1 0" }) |tag| {
+        try setOptDup(gpa, &lf.sections.items[0].entries.items[0].tag, tag);
+        gpa.free(try lf.serialize(gpa));
+        try std.testing.expectError(error.LockNotReadBack, lf.fileTextAlloc(gpa));
+    }
+    // A section that the writer itself refuses.
+    lf.sections.items[0].resolution = @splat('x');
+    try std.testing.expectError(error.InvalidLockfile, lf.serialize(gpa));
+    try std.testing.expectError(error.LockNotReadBack, lf.fileTextAlloc(gpa));
+    try std.testing.expectEqualStrings("b", firstOtherLine("a\n  b\nc", "a\n  x\nc"));
+}
+
 test "Q1 distinguishes v4 locks from legacy v1, v2, and v3" {
     const a = std.testing.allocator;
     var v1 = try Lockfile.decodeForReader(a, "version: 1\npackages: {}\n");
@@ -6284,7 +6441,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     var where: LockDiagnostic = .{ .scope = null };
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.decodeForReaderPolicy(a, bad_algo_lock, false, &where));
     try std.testing.expectEqualStrings("sha256", where.at.keyName().?);
-    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk",where.at.detail);
+    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk", where.at.detail);
 }
 
 test "hashField frames u64 little-endian length then bytes" {
@@ -6744,7 +6901,73 @@ test "error-path: Manifest.parseFromYaml, Manifest.parseFromYamlAt, Manifest.par
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Manifest.fileTextAlloc, closeBlock" {
+const TEST_PUBLISHER_KEYS = [_][]const u8{
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g",
+};
+
+test "publisher_key: one key or a list, for a release only, and under schema 2" {
+    const gpa = std.testing.allocator;
+    const head = "package:\n  name: app\nlibs:\n  dep:\n    source: ";
+    const release = "github\n    repo: acme/dep\n    version: ^1.0.0\n    publisher_key: ";
+    const one = TEST_PUBLISHER_KEYS[0];
+    const two = TEST_PUBLISHER_KEYS[1];
+    for ([_]struct { text: []const u8, keys: ?usize }{
+        .{ .text = "schema: 2\n" ++ head ++ release ++ one ++ " a comment\n", .keys = 1 },
+        .{ .text = "schema: 2\n" ++ head ++ release ++ "[" ++ one ++ ", " ++ two ++ "]\n", .keys = 2 },
+        .{ .text = "schema: 2\n" ++ head ++ "git\n    url: https://github.com/acme/dep.git\n    version: ^1.0.0\n    publisher_key: " ++ one ++ "\n", .keys = 1 },
+        // An older qpk would only say that it does not know the key.
+        .{ .text = head ++ release ++ one ++ "\n", .keys = null },
+        .{ .text = "schema: 1\n" ++ head ++ release ++ one ++ "\n", .keys = null },
+        .{ .text = "schema: 3\n" ++ head ++ release ++ one ++ "\n", .keys = null },
+        .{ .text = "schema: 0\n" ++ head ++ "github\n    repo: acme/dep\n", .keys = null },
+        .{ .text = "schema: 2\n" ++ head ++ "github\n    repo: acme/dep\n", .keys = 0 },
+        // Nothing here chooses a release.
+        .{ .text = "schema: 2\n" ++ head ++ "github\n    repo: acme/dep\n    rev: main\n    publisher_key: " ++ one ++ "\n", .keys = null },
+        .{ .text = "schema: 2\n" ++ head ++ "git\n    url: https://example.org/dep.git\n    version: ^1.0.0\n    publisher_key: " ++ one ++ "\n", .keys = null },
+        .{ .text = "schema: 2\n" ++ head ++ "path\n    path: ../dep\n    publisher_key: " ++ one ++ "\n", .keys = null },
+        // Not a key, a cut key, no key, and one key twice.
+        .{ .text = "schema: 2\n" ++ head ++ release ++ "SHA256:abc\n", .keys = null },
+        .{ .text = "schema: 2\n" ++ head ++ release ++ one[0 .. one.len - 4] ++ "\n", .keys = null },
+        .{ .text = "schema: 2\n" ++ head ++ release ++ "[]\n", .keys = null },
+        .{ .text = "schema: 2\n" ++ head ++ release ++ "[" ++ one ++ ", " ++ one ++ "]\n", .keys = null },
+    }) |row| {
+        errdefer std.debug.print("{s}", .{row.text});
+        const keys = row.keys orelse {
+            try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(gpa, row.text));
+            continue;
+        };
+        var m = try Manifest.parseFromYaml(gpa, row.text);
+        defer m.deinit();
+        try std.testing.expectEqual(keys, m.deps.items[0].publisher_keys.items.len);
+        const file = try m.fileTextAlloc(gpa);
+        defer gpa.free(file);
+        try std.testing.expect(std.mem.startsWith(u8, file, if (keys > 0) "schema: 2\n" else "schema: 1\n"));
+        var back = try Manifest.parseFromYaml(gpa, file);
+        defer back.deinit();
+        try std.testing.expectEqual(keys, back.deps.items[0].publisher_keys.items.len);
+        if (keys > 0) try std.testing.expectEqualStrings(one, back.deps.items[0].publisher_keys.items[0]);
+    }
+}
+
+test "error-path: parsePublisherKeys" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var doc = try qsyaml.parse(a, "[" ++ TEST_PUBLISHER_KEYS[0] ++ ", " ++ TEST_PUBLISHER_KEYS[1] ++ "]\n", .{ .max_bytes = 1024 });
+            defer doc.deinit();
+            var dep: DepSpec = .{ .name = @constCast("dep"), .version = @constCast("^1.0.0") };
+            defer {
+                for (dep.publisher_keys.items) |key| a.free(key);
+                dep.publisher_keys.deinit(a);
+            }
+            try parsePublisherKeys(a, &dep, &doc.root);
+            try std.testing.expectEqual(@as(usize, 2), dep.publisher_keys.items.len);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Manifest.fileTextAlloc, Manifest.readBackProblemAlloc, GeneratedCheck.verify, closeBlock" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     // A manifest that no file can hold, for each of the two checks.
@@ -6784,6 +7007,11 @@ test "error-path: Manifest.fileTextAlloc, closeBlock" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, one: *const Manifest) !void {
             a.free(try Manifest.fileTextAlloc(one, a));
+            const generated = try one.serialize(a);
+            defer a.free(generated);
+            try GeneratedCheck.verify(.{ .package = "app" }, a, generated);
+            a.free((try Manifest.readBackProblemAlloc(a, "package: {name: app}\n", .generated)).?);
+            a.free((try Manifest.readBackProblemAlloc(a, "package: {}\nlibs: []\n", .generated)).?);
             var aw: std.Io.Writer.Allocating = .init(a);
             defer aw.deinit();
             try aw.writer.writeAll("key:\n");

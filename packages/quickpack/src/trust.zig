@@ -20,14 +20,22 @@ const quickterm = @import("quickterm");
 const process_scope = @import("process_scope.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
+const ssh_key = @import("ssh_key.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 const user_file = @import("user_file.zig");
 
 const Allocator = std.mem.Allocator;
+const b64Val = ssh_key.b64Val;
+const isBase64Blob = ssh_key.isBase64Blob;
+const isSupportedSshKeyType = ssh_key.isSupportedSshKeyType;
+const validateSshPubKeyWireBlob = ssh_key.validateSshPubKeyWireBlob;
+const computeSshKeyFingerprintAlloc = ssh_key.computeSshKeyFingerprintAlloc;
+pub const isValidSshSha256Fingerprint = ssh_key.isValidSshSha256Fingerprint;
 
 pub const ALLOWED_SIGNERS_FILE_NAME: []const u8 = "allowed_signers";
-const MAX_ALLOWED_SIGNERS_BYTES = 512 * 1024;
+pub const REVOKED_KEYS_FILE_NAME: []const u8 = "revoked_keys";
+pub const MAX_ALLOWED_SIGNERS_BYTES = 512 * 1024;
 pub const SSH_SIGN_NAMESPACE: []const u8 = "qpk-release";
 
 pub const Error = error{
@@ -39,7 +47,12 @@ pub const Error = error{
     InvalidSshKey,
     KeyFileReadableByOthers,
     InvalidAllowedSigners,
+    AllowedSignersFull,
     InvalidTrustOverride,
+    InvalidRevokedKeys,
+    RevokedKeysFull,
+    RevokedKey,
+    KeyNotAllowed,
     SshKeygenNotFound,
     SshKeygenFailed,
     IoFailed,
@@ -225,203 +238,6 @@ pub fn parseTrustPublisherOverrideAlloc(a: Allocator, raw: []const u8) Error!Tru
     return .{ .owner = owner, .fingerprint = fp };
 }
 
-pub fn isValidSshSha256Fingerprint(fp: []const u8) bool {
-    if (!std.mem.startsWith(u8, fp, "SHA256:")) return false;
-    const body = fp["SHA256:".len..];
-    if (body.len < 32 or body.len > 64) return false;
-    for (body) |c| {
-        const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '+' or c == '/' or c == '=';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-pub fn isSupportedSshKeyType(kt: []const u8) bool {
-    return std.mem.eql(u8, kt, "ssh-ed25519") or
-        std.mem.eql(u8, kt, "ssh-rsa") or
-        std.mem.eql(u8, kt, "ecdsa-sha2-nistp256") or
-        std.mem.eql(u8, kt, "ecdsa-sha2-nistp384") or
-        std.mem.eql(u8, kt, "ecdsa-sha2-nistp521") or
-        std.mem.eql(u8, kt, "sk-ssh-ed25519@openssh.com") or
-        std.mem.eql(u8, kt, "sk-ecdsa-sha2-nistp256@openssh.com");
-}
-
-fn isBase64Blob(s: []const u8) bool {
-    if (s.len < 16 or s.len > 16384) return false;
-    for (s) |c| {
-        const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '+' or c == '/' or c == '=';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-fn readSshWireString(buf: []const u8, pos: *usize) ?[]const u8 {
-    if (buf.len - pos.* < 4) return null;
-    const len: usize = std.mem.readInt(u32, buf[pos.*..][0..4], .big);
-    pos.* += 4;
-    if (buf.len - pos.* < len) return null;
-    const out = buf[pos.* .. pos.* + len];
-    pos.* += len;
-    return out;
-}
-
-const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64Val(c: u8) ?u6 {
-    return switch (c) {
-        'A'...'Z' => @intCast(c - 'A'),
-        'a'...'z' => @intCast(c - 'a' + 26),
-        '0'...'9' => @intCast(c - '0' + 52),
-        '+' => 62,
-        '/' => 63,
-        else => null,
-    };
-}
-
-/// Strict RFC 4648 standard Base64 decoder (checks multiple-of-4 length, canonical zero
-/// padding bits, and bounds without invoking `std.base64`).
-fn base64DecodeStandardAlloc(a: Allocator, src: []const u8) Error![]u8 {
-    if (src.len < 4 or src.len % 4 != 0) return error.InvalidSshKey;
-    const pad: usize = if (src[src.len - 1] == '=')
-        (if (src[src.len - 2] == '=') @as(usize, 2) else @as(usize, 1))
-    else
-        0;
-    const out_len = (src.len / 4) * 3 - pad;
-    if (out_len < 12 or out_len > 16384) return error.InvalidSshKey;
-    const out = try a.alloc(u8, out_len);
-    errdefer a.free(out);
-
-    var si: usize = 0;
-    var di: usize = 0;
-    while (si < src.len) : (si += 4) {
-        const is_last = (si + 4 == src.len);
-        const c0 = src[si];
-        const c1 = src[si + 1];
-        const c2 = src[si + 2];
-        const c3 = src[si + 3];
-        const v0: u32 = b64Val(c0) orelse return error.InvalidSshKey;
-        const v1: u32 = b64Val(c1) orelse return error.InvalidSshKey;
-        if (is_last and pad == 2) {
-            if (c2 != '=' or c3 != '=') return error.InvalidSshKey;
-            if ((v1 & 0x0f) != 0) return error.InvalidSshKey;
-            out[di] = @intCast((v0 << 2) | (v1 >> 4));
-            di += 1;
-        } else if (is_last and pad == 1) {
-            const v2: u32 = b64Val(c2) orelse return error.InvalidSshKey;
-            if (c3 != '=') return error.InvalidSshKey;
-            if ((v2 & 0x03) != 0) return error.InvalidSshKey;
-            out[di] = @intCast((v0 << 2) | (v1 >> 4));
-            out[di + 1] = @intCast(((v1 & 0x0f) << 4) | (v2 >> 2));
-            di += 2;
-        } else {
-            const v2: u32 = b64Val(c2) orelse return error.InvalidSshKey;
-            const v3: u32 = b64Val(c3) orelse return error.InvalidSshKey;
-            out[di] = @intCast((v0 << 2) | (v1 >> 4));
-            out[di + 1] = @intCast(((v1 & 0x0f) << 4) | (v2 >> 2));
-            out[di + 2] = @intCast(((v2 & 0x03) << 6) | v3);
-            di += 3;
-        }
-    }
-    return out;
-}
-
-fn base64EncodeStandardNoPad32(digest: *const [32]u8) [43]u8 {
-    var out: [43]u8 = undefined;
-    var si: usize = 0;
-    var di: usize = 0;
-    while (si < 30) : (si += 3) {
-        const b0: u32 = digest[si];
-        const b1: u32 = digest[si + 1];
-        const b2: u32 = digest[si + 2];
-        out[di] = B64_ALPHA[(b0 >> 2) & 0x3f];
-        out[di + 1] = B64_ALPHA[((b0 & 0x03) << 4) | (b1 >> 4)];
-        out[di + 2] = B64_ALPHA[((b1 & 0x0f) << 2) | (b2 >> 6)];
-        out[di + 3] = B64_ALPHA[b2 & 0x3f];
-        di += 4;
-    }
-    const r0: u32 = digest[30];
-    const r1: u32 = digest[31];
-    out[40] = B64_ALPHA[(r0 >> 2) & 0x3f];
-    out[41] = B64_ALPHA[((r0 & 0x03) << 4) | (r1 >> 4)];
-    out[42] = B64_ALPHA[(r1 & 0x0f) << 2];
-    return out;
-}
-
-/// Base64-decodes an OpenSSH public-key blob and validates its RFC 4253 / PROTOCOL.u2f
-/// wire structure against `key_type` (rejecting invalid base64, mismatched wire type,
-/// truncated fields, wrong Ed25519 key length, and trailing garbage).
-fn decodeAndValidateSshPubKeyWireAlloc(
-    a: Allocator,
-    key_type: []const u8,
-    key_blob_b64: []const u8,
-) Error![]u8 {
-    if (!isSupportedSshKeyType(key_type) or !isBase64Blob(key_blob_b64)) {
-        return error.InvalidSshKey;
-    }
-    const decoded = try base64DecodeStandardAlloc(a, key_blob_b64);
-    errdefer a.free(decoded);
-
-    var pos: usize = 0;
-    const wire_type = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-    if (!std.mem.eql(u8, wire_type, key_type)) return error.InvalidSshKey;
-
-    if (std.mem.eql(u8, key_type, "ssh-ed25519")) {
-        const pk = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        if (pk.len != 32) return error.InvalidSshKey;
-    } else if (std.mem.eql(u8, key_type, "ssh-rsa")) {
-        const e = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        const n = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        if (e.len == 0 or n.len == 0) return error.InvalidSshKey;
-    } else if (std.mem.startsWith(u8, key_type, "ecdsa-sha2-")) {
-        const want_curve = key_type["ecdsa-sha2-".len..];
-        const curve = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        const q = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        if (!std.mem.eql(u8, curve, want_curve) or q.len == 0) return error.InvalidSshKey;
-    } else if (std.mem.eql(u8, key_type, "sk-ssh-ed25519@openssh.com")) {
-        const pk = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        const app = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        if (pk.len != 32 or app.len == 0) return error.InvalidSshKey;
-    } else if (std.mem.eql(u8, key_type, "sk-ecdsa-sha2-nistp256@openssh.com")) {
-        const curve = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        const q = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        const app = readSshWireString(decoded, &pos) orelse return error.InvalidSshKey;
-        if (!std.mem.eql(u8, curve, "nistp256") or q.len == 0 or app.len == 0) return error.InvalidSshKey;
-    } else {
-        return error.InvalidSshKey;
-    }
-
-    if (pos != decoded.len) return error.InvalidSshKey;
-    return decoded;
-}
-
-/// Validates that `key_blob_b64` decodes as a well-formed OpenSSH public key of `key_type`.
-pub fn validateSshPubKeyWireBlob(
-    a: Allocator,
-    key_type: []const u8,
-    key_blob_b64: []const u8,
-) Error!void {
-    const decoded = try decodeAndValidateSshPubKeyWireAlloc(a, key_type, key_blob_b64);
-    a.free(decoded);
-}
-
-/// Computes the OpenSSH `SHA256:<unpadded-base64>` fingerprint of a validated public-key blob
-/// (identical to `ssh-keygen -lf` without spawning a subprocess).
-pub fn computeSshKeyFingerprintAlloc(
-    a: Allocator,
-    key_type: []const u8,
-    key_blob_b64: []const u8,
-) Error![]u8 {
-    const decoded = try decodeAndValidateSshPubKeyWireAlloc(a, key_type, key_blob_b64);
-    defer a.free(decoded);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(decoded, &digest, .{});
-    const b64 = base64EncodeStandardNoPad32(&digest);
-    const out = try a.alloc(u8, "SHA256:".len + b64.len);
-    @memcpy(out[0.."SHA256:".len], "SHA256:");
-    @memcpy(out["SHA256:".len..], &b64);
-    return out;
-}
-
 pub fn isSshSignatureArmored(bytes: []const u8) bool {
     return std.mem.indexOf(u8, bytes, "-----BEGIN SSH SIGNATURE-----") != null;
 }
@@ -536,6 +352,44 @@ fn rewriteAllowedSignersAlloc(a: Allocator, raw: []const u8, removed: []const bo
     return try buf.toOwnedSlice(a);
 }
 
+/// The entries that a file must have after `rewriteAllowedSignersAlloc`.
+const RewrittenSigners = struct {
+    existing: []const AllowedSignerEntry,
+    removed: []const bool,
+    added: ?AllowedSignerEntry,
+
+    pub fn verify(self: RewrittenSigners, a: Allocator, text: []const u8) user_file.CheckError!void {
+        const got = parseAllowedSigners(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ReadsDifferently;
+        defer freeEntries(a, got);
+        var n: usize = 0;
+        for (self.existing, 0..) |want, i| {
+            if (i < self.removed.len and self.removed[i]) continue;
+            if (n == got.len or !sameEntry(want, got[n])) return error.ReadsDifferently;
+            n += 1;
+        }
+        if (self.added) |want| {
+            if (n == got.len or !sameEntry(want, got[n])) return error.ReadsDifferently;
+            n += 1;
+        }
+        if (n != got.len) return error.ReadsDifferently;
+    }
+};
+
+fn sameEntry(x: AllowedSignerEntry, y: AllowedSignerEntry) bool {
+    return std.mem.eql(u8, x.owner, y.owner) and std.mem.eql(u8, x.key_type, y.key_type) and std.mem.eql(u8, x.key_blob, y.key_blob);
+}
+
+fn writeAllowedSigners(a: Allocator, update: *const user_file.Update, raw: []const u8, want: RewrittenSigners) Error!void {
+    const text = try rewriteAllowedSignersAlloc(a, raw, want.removed, want.added);
+    defer a.free(text);
+    update.write(a, text, want) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
+        error.ReadsDifferently => error.InvalidAllowedSigners,
+        error.TooLarge => error.AllowedSignersFull,
+    };
+}
+
 pub fn parseTrustPublisherOverridesAlloc(a: Allocator, raw_vals: []const []const u8) Error![]TrustPublisherOverride {
     if (raw_vals.len == 0) return &.{};
     var out: std.ArrayListUnmanaged(TrustPublisherOverride) = .empty;
@@ -570,6 +424,247 @@ pub fn loadAllowedSigners(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]
     const raw = (try user_file.readAlloc(a, path, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES)) orelse return &.{};
     defer a.free(raw);
     return try parseAllowedSigners(a, raw);
+}
+
+/// `SHA256:` and the digest of a public key, as `ssh-keygen -l` prints it.
+pub const Fingerprint = [50]u8;
+
+fn toFingerprint(text: []const u8) Error!Fingerprint {
+    if (text.len != @typeInfo(Fingerprint).array.len or !isValidSshSha256Fingerprint(text)) return error.InvalidSshKey;
+    return text[0..@typeInfo(Fingerprint).array.len].*;
+}
+
+/// The keys that qpk never accepts, whoever names them: the fingerprints in `revoked_keys` beside
+/// `allowed_signers`, one on each line. Text after a fingerprint is a note of the user.
+pub fn loadRevokedKeys(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]Fingerprint {
+    const path = (try home_env_mod.qpkConfigDirOptional(a, home_env)) orelse return &.{};
+    defer a.free(path);
+    const raw = (try user_file.readAlloc(a, path, REVOKED_KEYS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES)) orelse return &.{};
+    defer a.free(raw);
+    return parseRevokedKeys(a, raw);
+}
+
+fn parseRevokedKeys(a: Allocator, text: []const u8) Error![]Fingerprint {
+    var out: std.ArrayListUnmanaged(Fingerprint) = .empty;
+    errdefer out.deinit(a);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        var words = std.mem.tokenizeAny(u8, raw_line, " \t\r");
+        const word = words.next() orelse continue;
+        if (word[0] == '#') continue;
+        const fp = toFingerprint(word) catch {
+            std.debug.print("qpk trust: {s} line {d} does not start with the fingerprint of a key (SHA256:...)\n", .{ REVOKED_KEYS_FILE_NAME, line_no });
+            return error.InvalidRevokedKeys;
+        };
+        try out.append(a, fp);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn holdsKey(keys: []const Fingerprint, fp: *const Fingerprint) bool {
+    for (keys) |*key| if (std.mem.eql(u8, key, fp)) return true;
+    return false;
+}
+
+/// The keys that `revoked_keys` must have after `revokeKey`.
+const MoreRevoked = struct {
+    old: []const Fingerprint,
+    added: *const Fingerprint,
+
+    pub fn verify(self: MoreRevoked, a: Allocator, text: []const u8) user_file.CheckError!void {
+        const got = parseRevokedKeys(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ReadsDifferently;
+        defer a.free(got);
+        if (got.len != self.old.len + 1) return error.ReadsDifferently;
+        for (self.old, got[0..self.old.len]) |*want, *key| if (!std.mem.eql(u8, want, key)) return error.ReadsDifferently;
+        if (!std.mem.eql(u8, self.added, &got[self.old.len])) return error.ReadsDifferently;
+    }
+};
+
+/// Adds a key to `revoked_keys`. Returns false if it was there.
+pub fn revokeKey(a: Allocator, home_env: home_env_mod.HomeEnv, fingerprint: []const u8) Error!bool {
+    const fp = toFingerprint(fingerprint) catch return error.InvalidTrustOverride;
+    const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
+    defer a.free(cfg_dir);
+    var update = try user_file.Update.begin(a, cfg_dir, REVOKED_KEYS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
+    defer update.end();
+    const raw = try update.read(a);
+    defer if (raw) |r| a.free(r);
+    const old = raw orelse "";
+    const keys = try parseRevokedKeys(a, old);
+    defer a.free(keys);
+    if (holdsKey(keys, &fp)) return false;
+    const gap: []const u8 = if (old.len == 0 or old[old.len - 1] == '\n') "" else "\n";
+    const text = try std.mem.concat(a, u8, &.{ old, gap, &fp, "\n" });
+    defer a.free(text);
+    update.write(a, text, MoreRevoked{ .old = keys, .added = &fp }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
+        error.ReadsDifferently => error.InvalidRevokedKeys,
+        error.TooLarge => error.RevokedKeysFull,
+    };
+    return true;
+}
+
+/// The keys that one parent names for a dependency with `publisher_key:`. They always restrict: the
+/// release must have a signature of one of them.
+pub const KeyLine = struct {
+    /// The parent, for messages.
+    by: []u8,
+    keys: []SshPublicKeyInfo,
+    /// The file with the line is the user's own, a full commit that the user wrote, or from a release with a
+    /// trusted signature. Then no question is needed about a publisher that the user does not know.
+    trusted: bool,
+
+    pub fn init(a: Allocator, by: []const u8, keys: []const []const u8, trusted: bool) Error!KeyLine {
+        const by_d = try a.dupe(u8, by);
+        errdefer a.free(by_d);
+        var out: std.ArrayListUnmanaged(SshPublicKeyInfo) = .empty;
+        errdefer {
+            for (out.items) |*key| key.deinit(a);
+            out.deinit(a);
+        }
+        try out.ensureTotalCapacityPrecise(a, keys.len);
+        for (keys) |key| out.appendAssumeCapacity(try keyInfo(a, key));
+        return .{ .by = by_d, .keys = try out.toOwnedSlice(a), .trusted = trusted };
+    }
+
+    pub fn deinit(self: *KeyLine, a: Allocator) void {
+        a.free(self.by);
+        for (self.keys) |*key| key.deinit(a);
+        a.free(self.keys);
+    }
+
+    fn find(self: *const KeyLine, signer: *const Fingerprint) ?*const SshPublicKeyInfo {
+        for (self.keys) |*key| if (std.mem.eql(u8, key.fingerprint, signer)) return key;
+        return null;
+    }
+
+    /// Whether the line has a key with this fingerprint.
+    pub fn allows(self: *const KeyLine, signer: *const Fingerprint) bool {
+        return self.find(signer) != null;
+    }
+
+    pub fn eql(self: *const KeyLine, other: *const KeyLine) bool {
+        if (self.trusted != other.trusted or self.keys.len != other.keys.len or !std.mem.eql(u8, self.by, other.by)) return false;
+        for (self.keys, other.keys) |*x, *y| if (!std.mem.eql(u8, x.fingerprint, y.fingerprint)) return false;
+        return true;
+    }
+};
+
+/// The GitHub owner whose release `dep` takes, or null if no version chooses a release.
+fn releaseOwner(dep: *const manifest.DepSpec) ?[]const u8 {
+    if (!dep.takesRelease()) return null;
+    const address = (if (dep.source == .git) dep.url else dep.repo) orelse return null;
+    const slug = manifest.extractGithubSlug(address) orelse address;
+    return slug[0 .. std.mem.indexOfScalar(u8, slug, '/') orelse return null];
+}
+
+/// Names for `dep` the keys that the user trusts for its publisher, in place of what it named before. Nothing
+/// changes for a publisher that `entries` does not have.
+pub fn nameTrustedKeys(a: Allocator, dep: *manifest.DepSpec, entries: []const AllowedSignerEntry) Allocator.Error!void {
+    const owner = releaseOwner(dep) orelse return;
+    var keys: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (keys.items) |key| a.free(key);
+        keys.deinit(a);
+    }
+    for (entries) |*entry| {
+        if (!std.ascii.eqlIgnoreCase(entry.owner, owner)) continue;
+        try keys.ensureUnusedCapacity(a, 1);
+        keys.appendAssumeCapacity(try entry.canonicalKeyAlloc(a));
+    }
+    if (keys.items.len == 0) return;
+    for (dep.publisher_keys.items) |key| a.free(key);
+    dep.publisher_keys.deinit(a);
+    dep.publisher_keys = keys;
+}
+
+/// Whether a release with this dependency leaves it open who signs it: a version chooses a package of another
+/// publisher, and no key is named. qpk has the key of `quicksilver-ai` from the start.
+pub fn needsNamedKey(dep: *const manifest.DepSpec, own_repo: []const u8) bool {
+    if (dep.publisher_keys.items.len > 0) return false;
+    const owner = releaseOwner(dep) orelse return false;
+    const own = own_repo[0 .. std.mem.indexOfScalar(u8, own_repo, '/') orelse own_repo.len];
+    return !std.ascii.eqlIgnoreCase(owner, own) and !std.ascii.eqlIgnoreCase(owner, OFFICIAL_OWNER);
+}
+
+/// The parts of `<type> <base64>`.
+fn keyInfo(a: Allocator, key: []const u8) Error!SshPublicKeyInfo {
+    const space = std.mem.indexOfScalar(u8, key, ' ') orelse return error.InvalidSshKey;
+    const fingerprint = try computeSshKeyFingerprintAlloc(a, key[0..space], key[space + 1 ..]);
+    errdefer a.free(fingerprint);
+    const key_type = try a.dupe(u8, key[0..space]);
+    errdefer a.free(key_type);
+    const key_blob = try a.dupe(u8, key[space + 1 ..]);
+    errdefer a.free(key_blob);
+    return .{ .key_type = key_type, .key_blob = key_blob, .canonical_line = try a.dupe(u8, key), .fingerprint = fingerprint };
+}
+
+/// Says that the signer of a release does not satisfy every parent, with the keys that each one names.
+pub fn printRefusedSigner(repo_slug: []const u8, signer: ?*const Fingerprint, lines: []const KeyLine) void {
+    if (signer) |fp| {
+        std.debug.print("qpk: refusing the release of '{s}': it is signed with the key {s}, which is not allowed here\n", .{ repo_slug, fp });
+    } else std.debug.print("qpk: refusing the release of '{s}': it has no valid signature, and a package asks for one\n", .{repo_slug});
+    for (lines) |*line| {
+        std.debug.print("  '{s}' allows ", .{manifest.displayFrom(line.by)});
+        for (line.keys, 0..) |*key, i| std.debug.print("{s}{s}", .{ if (i > 0) ", " else "", key.fingerprint });
+        std.debug.print("\n", .{});
+    }
+    std.debug.print("  If the publisher has a new key, compare it with an independent source and change `publisher_key:`, or use a newer version of the package that names it.\n", .{});
+}
+
+/// Checks the signature of a release against what its parents and the user say about single keys. Null if
+/// nobody says anything; what qpk knows about the publisher is then the only rule (`verifyKnownPublisher`).
+pub fn checkReleaseSigner(
+    a: Allocator,
+    io: std.Io,
+    owner: []const u8,
+    repo_slug: []const u8,
+    home_env: home_env_mod.HomeEnv,
+    lines: []const KeyLine,
+    sums_body: []const u8,
+    sig_bytes_opt: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) Error!?Fingerprint {
+    const revoked = try loadRevokedKeys(a, home_env);
+    defer a.free(revoked);
+    if (lines.len == 0 and (revoked.len == 0 or sig_bytes_opt == null)) return null;
+
+    var signer: ?Fingerprint = null;
+    if (sig_bytes_opt) |sig| if (isSshSignatureArmored(sig)) {
+        if (!try tools.isToolAvailable(a, .ssh_keygen_verify, tool_env)) {
+            std.debug.print("qpk: ssh-keygen (OpenSSH >= 8.2) is required to check who signed the release of '{s}'; install openssh-client\n", .{repo_slug});
+            return error.SshKeygenNotFound;
+        }
+        if (try checkNovalidateFingerprintAlloc(a, io, sums_body, sig, tool_env)) |fp| {
+            defer a.free(fp);
+            signer = try toFingerprint(fp);
+        }
+    };
+    if (signer) |*fp| if (holdsKey(revoked, fp)) {
+        std.debug.print("qpk: refusing the release of '{s}': it is signed with the key {s}, which you revoked ({s}). Use a version that is signed with another key\n", .{ repo_slug, fp, REVOKED_KEYS_FILE_NAME });
+        return error.RevokedKey;
+    };
+    if (lines.len == 0) return signer;
+
+    const fp = signer orelse {
+        printRefusedSigner(repo_slug, null, lines);
+        return error.KeyNotAllowed;
+    };
+    for (lines) |*line| {
+        const key = line.find(&fp) orelse {
+            printRefusedSigner(repo_slug, &fp, lines);
+            return error.KeyNotAllowed;
+        };
+        const only: [1]AllowedSignerEntry = .{.{ .owner = @constCast(owner), .key_type = key.key_type, .key_blob = key.key_blob }};
+        if (!try verifyWithSingleOwnerAllowedSigners(a, io, owner, &only, sums_body, sig_bytes_opt.?, tool_env)) {
+            printRefusedSigner(repo_slug, null, lines);
+            return error.KeyNotAllowed;
+        }
+    }
+    return fp;
 }
 
 fn parseFingerprintFromKeygenLine(line: []const u8) ?[]const u8 {
@@ -860,18 +955,16 @@ pub fn addTrustedPublisher(
 
     const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
     defer a.free(cfg_dir);
-    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME);
+    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
 
+    const new: AllowedSignerEntry = .{ .owner = owner, .key_type = info.key_type, .key_blob = info.key_blob };
     for (existing) |e| {
-        if (std.mem.eql(u8, e.owner, owner) and
-            std.mem.eql(u8, e.key_type, info.key_type) and
-            std.mem.eql(u8, e.key_blob, info.key_blob))
-        {
+        if (sameEntry(e, new)) {
             const kt = try a.dupe(u8, info.key_type);
             errdefer a.free(kt);
             const fp = try a.dupe(u8, info.fingerprint);
@@ -884,13 +977,7 @@ pub fn addTrustedPublisher(
         }
     }
 
-    const text = try rewriteAllowedSignersAlloc(a, raw orelse "", &.{}, .{
-        .owner = owner,
-        .key_type = info.key_type,
-        .key_blob = info.key_blob,
-    });
-    defer a.free(text);
-    try update.write(a, text);
+    try writeAllowedSigners(a, &update, raw orelse "", .{ .existing = existing, .removed = &.{}, .added = new });
 
     const kt = try a.dupe(u8, info.key_type);
     errdefer a.free(kt);
@@ -949,9 +1036,9 @@ pub fn removeTrustedPublisher(
 
     const cfg_dir = try home_env_mod.qpkConfigDir(a, home_env);
     defer a.free(cfg_dir);
-    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME);
+    var update = try user_file.Update.begin(a, cfg_dir, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
     defer update.end();
-    const raw = try update.read(a, MAX_ALLOWED_SIGNERS_BYTES);
+    const raw = try update.read(a);
     defer if (raw) |r| a.free(r);
     const existing = try parseAllowedSigners(a, raw orelse "");
     defer freeEntries(a, existing);
@@ -976,11 +1063,7 @@ pub fn removeTrustedPublisher(
     if (fingerprint_opt != null and removed == 0) {
         return error.TrustedKeyNotFound;
     }
-    if (removed > 0) {
-        const text = try rewriteAllowedSignersAlloc(a, raw orelse "", drop, null);
-        defer a.free(text);
-        try update.write(a, text);
-    }
+    if (removed > 0) try writeAllowedSigners(a, &update, raw orelse "", .{ .existing = existing, .removed = drop, .added = null });
     return removed;
 }
 
@@ -1004,6 +1087,7 @@ pub fn promptTrustPublisher(
             "  key: {s} {s}\n" ++
             "  note: a key shipped with the release does not prove who the publisher is;\n" ++
             "        compare this fingerprint against an independent source.\n" ++
+            "        With y, this publisher can also say which keys may sign the packages that its own packages need.\n" ++
             "Trust publisher '{s}' (key {s})? y installs the ready-built package; N builds from source, nothing is lost [y/N] ",
         .{ owner, repo_slug, key_type, fingerprint, owner, fingerprint },
     );
@@ -1409,7 +1493,195 @@ pub fn verifyThirdPartySshRelease(
     return .untrusted_fallback;
 }
 
-test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, checkSigningKeyFile, deriveSshPublicKeyFromSigningKeyAlloc, signTextAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyKnownPublisher, verifyOfficialRelease, verifyThirdPartySshRelease" {
+const TEST_KEYS = [_][]const u8{
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g",
+};
+
+test "needsNamedKey: only a version of another publisher leaves the signer open" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, bool }{
+        .{ "github\n    repo: bob/child\n    version: ^1.0.0", true },
+        .{ "git\n    url: https://github.com/bob/child.git\n    version: ^1.0.0", true },
+        .{ "github\n    repo: Alice/child\n    version: ^1.0.0", false },
+        .{ "github\n    repo: Quicksilver-AI/quicksilver\n    version: ^1.0.0", false },
+        .{ "github\n    repo: bob/child\n    rev: 0123456789abcdef0123456789abcdef01234567", false },
+        .{ "hf\n    repo: bob/child\n    rev: 0123456789abcdef0123456789abcdef01234567", false },
+        .{ "github\n    repo: bob/child\n    version: ^1.0.0\n    publisher_key: " ++ TEST_KEYS[0], false },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        const text = try std.mem.concat(a, u8, &.{ "schema: 2\npackage:\n  name: app\nlibs:\n  child:\n    source: ", row[0], "\n" });
+        defer a.free(text);
+        var m = try manifest.Manifest.parseFromYaml(a, text);
+        defer m.deinit();
+        try std.testing.expectEqual(row[1], needsNamedKey(&m.deps.items[0], "alice/tools"));
+    }
+}
+
+test "error-path: nameTrustedKeys, KeyLine.init, keyInfo, toFingerprint" {
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var dep: manifest.DepSpec = .{ .name = &.{}, .repo = @constCast("Bob/child"), .version = @constCast("^1.0.0") };
+            defer {
+                for (dep.publisher_keys.items) |key| a.free(key);
+                dep.publisher_keys.deinit(a);
+            }
+            const blobs = .{ TEST_KEYS[0]["ssh-ed25519 ".len..], TEST_KEYS[1]["ssh-ed25519 ".len..] };
+            const old: AllowedSignerEntry = .{ .owner = @constCast("bob"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(blobs[0]) };
+            const new: AllowedSignerEntry = .{ .owner = @constCast("bob"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(blobs[1]) };
+            const other: AllowedSignerEntry = .{ .owner = @constCast("carol"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(blobs[1]) };
+            for ([_]struct { []const AllowedSignerEntry, []const []const u8 }{
+                .{ &.{old}, TEST_KEYS[0..1] },
+                .{ &.{ old, other, new }, TEST_KEYS[0..2] },
+                .{ &.{new}, TEST_KEYS[1..2] },
+                .{ &.{other}, TEST_KEYS[1..2] },
+            }) |row| {
+                try nameTrustedKeys(a, &dep, row[0]);
+                try std.testing.expectEqual(row[1].len, dep.publisher_keys.items.len);
+                for (row[1], dep.publisher_keys.items) |want, got| try std.testing.expectEqualStrings(want, got);
+            }
+
+            var line = try KeyLine.init(a, "root:app", dep.publisher_keys.items, true);
+            defer line.deinit(a);
+            var key = try keyInfo(a, TEST_KEYS[1]);
+            defer key.deinit(a);
+            try std.testing.expect(line.allows(&try toFingerprint(key.fingerprint)));
+            var first = try keyInfo(a, TEST_KEYS[0]);
+            defer first.deinit(a);
+            try std.testing.expect(!line.allows(&try toFingerprint(first.fingerprint)));
+            try std.testing.expectError(error.InvalidSshKey, toFingerprint("SHA256:abc"));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: revokeKey, loadRevokedKeys, parseRevokedKeys, MoreRevoked.verify" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(home);
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, home_env: home_env_mod.HomeEnv) !void {
+            const one = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            const two = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+            for ([_][]const u8{ one, two, one }) |fp| _ = try revokeKey(alloc, home_env, fp);
+            try std.testing.expect(!try revokeKey(alloc, home_env, two));
+            const keys = try loadRevokedKeys(alloc, home_env);
+            defer alloc.free(keys);
+            try std.testing.expectEqual(@as(usize, 2), keys.len);
+            try std.testing.expect(holdsKey(keys, one[0..50]) and holdsKey(keys, two[0..50]));
+
+            const noted = try parseRevokedKeys(alloc, "# mine\n\n" ++ one ++ "  stolen 2026\r\n");
+            defer alloc.free(noted);
+            try std.testing.expectEqual(@as(usize, 1), noted.len);
+
+            const want: MoreRevoked = .{ .old = noted, .added = two[0..50] };
+            try MoreRevoked.verify(want, alloc, "# mine\n" ++ one ++ "\n" ++ two ++ "\n");
+            for ([_][]const u8{ "", one, two ++ "\n" ++ one, one ++ "\n" ++ one, one ++ "\n" ++ two ++ "\n" ++ two, one ++ "\nbob" }) |other| {
+                if (MoreRevoked.verify(want, alloc, other)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.ReadsDifferently) return err;
+            }
+        }
+    }.body, .{home_env_mod.HomeEnv{ .home = home }});
+    try std.testing.expect(runs >= 2);
+
+    // A key that makes the file too large for its reader is refused, and the old file stays (#2362).
+    const cfg = try home_env_mod.qpkConfigDir(a, .{ .home = home });
+    defer a.free(cfg);
+    var dir = try fsopen.openDir(a, fsopen.CWD, cfg, .{ .source = .home_config, .max_bytes = 0 });
+    defer dir.close();
+    const full = try a.alloc(u8, MAX_ALLOWED_SIGNERS_BYTES);
+    defer a.free(full);
+    @memset(full, '#');
+    try fsopen.replaceFile(a, dir.fd, REVOKED_KEYS_FILE_NAME, full, .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(error.RevokedKeysFull, revokeKey(a, .{ .home = home }, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    const kept = try loadRevokedKeys(a, .{ .home = home });
+    defer a.free(kept);
+    try std.testing.expectEqual(@as(usize, 0), kept.len);
+    try std.testing.expectError(error.InvalidRevokedKeys, parseRevokedKeys(a, "bob ssh-ed25519 AAAA\n"));
+    try std.testing.expectError(error.InvalidTrustOverride, revokeKey(a, .{ .home = home }, "SHA256:short"));
+}
+
+test "error-path: checkReleaseSigner" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const tool_env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" };
+    const sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo.tar.gz\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums });
+    const sums_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS", .{root});
+    defer a.free(sums_path);
+
+    var keys: [2]SshPublicKeyInfo = undefined;
+    var sigs: [2][]u8 = undefined;
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        keys[i].deinit(a);
+        a.free(sigs[i]);
+    };
+    for ([_][]const u8{ "k1", "k2" }, 0..) |name, i| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, name });
+        defer a.free(path);
+        const sig_path = try std.fmt.allocPrint(a, "{s}.sig", .{path});
+        defer a.free(sig_path);
+        var gen = try tools.run(a, io, .ssh_keygen_sign, .{ .tool_args = &.{ "-t", "ed25519", "-N", "", "-f", path }, .env_lookup = tool_env });
+        gen.deinit(a);
+        keys[i] = try deriveSshPublicKeyFromSigningKeyAlloc(a, io, path, tool_env);
+        errdefer keys[i].deinit(a);
+        try signAndSelfVerifySumsSsh(a, io, path, &keys[i], sums_path, sums, sig_path, tool_env);
+        const sig_name = try std.fmt.allocPrint(a, "{s}.sig", .{name});
+        defer a.free(sig_name);
+        sigs[i] = try tmp.dir.readFileAlloc(io, sig_name, a, .limited(64 * 1024));
+        made += 1;
+    }
+
+    var one = try KeyLine.init(a, "one", &.{keys[0].canonical_line}, false);
+    defer one.deinit(a);
+    var two = try KeyLine.init(a, "two", &.{keys[1].canonical_line}, true);
+    defer two.deinit(a);
+    var both = try KeyLine.init(a, "both", &.{ keys[1].canonical_line, keys[0].canonical_line }, true);
+    defer both.deinit(a);
+    const home: home_env_mod.HomeEnv = .{ .home = root };
+    const check = struct {
+        fn run(alloc: Allocator, he: home_env_mod.HomeEnv, lines: []const KeyLine, body_text: []const u8, sig: ?[]const u8, env: tools.EnvLookup) Error!?Fingerprint {
+            return checkReleaseSigner(alloc, std.testing.io, "bob", "bob/child", he, lines, body_text, sig, env);
+        }
+    }.run;
+    // Nobody asks for a key.
+    try std.testing.expectEqual(@as(?Fingerprint, null), try check(a, home, &.{}, sums, sigs[0], tool_env));
+    for ([_][]const KeyLine{ &.{one}, &.{both}, &.{ one, both }, &.{ both, one } }) |lines| {
+        const got = (try check(a, home, lines, sums, sigs[0], tool_env)).?;
+        try std.testing.expectEqualStrings(keys[0].fingerprint, &got);
+    }
+    // Another key, a parent that is not satisfied in both orders, no signature, one of other text, none that can be read.
+    for ([_][]const KeyLine{ &.{two}, &.{ one, two }, &.{ two, one } }) |lines| {
+        try std.testing.expectError(error.KeyNotAllowed, check(a, home, lines, sums, sigs[0], tool_env));
+    }
+    try std.testing.expectError(error.KeyNotAllowed, check(a, home, &.{one}, sums, null, tool_env));
+    try std.testing.expectError(error.KeyNotAllowed, check(a, home, &.{one}, sums ++ "x", sigs[0], tool_env));
+    try std.testing.expectError(error.KeyNotAllowed, check(a, home, &.{one}, sums, "text", tool_env));
+    try std.testing.expectError(error.SshKeygenNotFound, check(a, home, &.{one}, sums, sigs[0], .{ .path_override = "/nonexistent" }));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, he: home_env_mod.HomeEnv, line: KeyLine, sig: []const u8, env: tools.EnvLookup) !void {
+            try std.testing.expect(try checkReleaseSigner(alloc, std.testing.io, "bob", "bob/child", he, &.{line}, sums, sig, env) != null);
+        }
+    }.body, .{ home, one, @as([]const u8, sigs[0]), tool_env });
+    try std.testing.expect(runs >= 2);
+
+    // A revoked key is refused with and without a line, and only that key.
+    try std.testing.expect(try revokeKey(a, home, keys[0].fingerprint));
+    try std.testing.expectError(error.RevokedKey, check(a, home, &.{}, sums, sigs[0], tool_env));
+    try std.testing.expectError(error.RevokedKey, check(a, home, &.{both}, sums, sigs[0], tool_env));
+    try std.testing.expect(try check(a, home, &.{both}, sums, sigs[1], tool_env) != null);
+}
+
+test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, checkSigningKeyFile, deriveSshPublicKeyFromSigningKeyAlloc, signTextAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyKnownPublisher, verifyOfficialRelease, verifyThirdPartySshRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1644,6 +1916,17 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
         const want = try std.fmt.allocPrint(a, "# my keys\n\n  # rotated in 2026\nbob {s}\n", .{pub2.canonical_line});
         defer a.free(want);
         try std.testing.expectEqualStrings(want, after);
+
+        // A key that makes the file too large for its reader is refused, and a publisher can still be removed (#2362).
+        const comment = try a.alloc(u8, MAX_ALLOWED_SIGNERS_BYTES - want.len);
+        defer a.free(comment);
+        @memset(comment, '#');
+        comment[comment.len - 1] = '\n';
+        const full = try std.mem.concat(a, u8, &.{ comment, want });
+        defer a.free(full);
+        try fsopen.replaceFile(a, kdir.fd, ALLOWED_SIGNERS_FILE_NAME, full, .{ .source = .project, .max_bytes = 0 });
+        try std.testing.expectError(error.AllowedSignersFull, addTrustedPublisher(a, io, keep_he, "alice", pub1.canonical_line, tool_env));
+        try std.testing.expectEqual(@as(usize, 1), try removeTrustedPublisher(a, io, keep_he, "bob", null, tool_env));
     }
 
     // #1865 item 2: pure-Zig wire validation & fingerprint parity with `ssh-keygen -lf`,
@@ -1893,6 +2176,31 @@ test "error-path: rewriteAllowedSignersAlloc" {
             try std.testing.expectEqualStrings(raw ++ "\n", same);
         }
     }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: RewrittenSigners.verify, writeAllowedSigners" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer std.testing.allocator.free(dir);
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir_path: []const u8) !void {
+            const blob = "AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u";
+            const alice: AllowedSignerEntry = .{ .owner = @constCast("alice"), .key_type = @constCast("ssh-ed25519"), .key_blob = @constCast(blob) };
+            const bob: AllowedSignerEntry = .{ .owner = @constCast("bob"), .key_type = alice.key_type, .key_blob = alice.key_blob };
+            const want: RewrittenSigners = .{ .existing = &.{alice}, .removed = &.{true}, .added = bob };
+            try RewrittenSigners.verify(want, a, "bob ssh-ed25519 " ++ blob ++ "\n");
+            for ([_][]const u8{ "", "alice ssh-ed25519 " ++ blob, "bob ssh-ed25519 " ++ blob ++ "\nalice ssh-ed25519 " ++ blob }) |other| {
+                if (RewrittenSigners.verify(want, a, other)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |err| if (err != error.ReadsDifferently) return err;
+            }
+            var update = try user_file.Update.begin(a, dir_path, ALLOWED_SIGNERS_FILE_NAME, MAX_ALLOWED_SIGNERS_BYTES);
+            defer update.end();
+            try writeAllowedSigners(a, &update, "# keys\nalice ssh-ed25519 " ++ blob ++ "\n", want);
+        }
+    }.body, .{dir});
     try std.testing.expect(runs >= 2);
 }
 

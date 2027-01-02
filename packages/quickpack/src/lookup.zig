@@ -558,25 +558,27 @@ pub fn listModelWeights(a: Allocator, project_dir: []const u8) LookupError![][]u
 /// sorted order. Packages with no matching entrypoint for `endpoint` are skipped; symlink
 /// escapes and malformed manifests fail closed. A package whose entrypoint library has not
 /// been built yet stays in the returned list so selecting it reports `error.NotInstalled`
-/// instead of silently falling back. Caller frees with `freeStringSlice`.
+/// instead of silently falling back. `arch` is the architecture of the lock section that
+/// `checkLock` checks. Caller frees with `freeStringSlice`.
 pub fn listEntrypointPackages(
     a: Allocator,
     io: std.Io,
     project_dir: []const u8,
     kind: DepKind,
     endpoint: []const u8,
+    arch: []const u8,
 ) LookupError![][]u8 {
     if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
-    const Ctx = struct { io: std.Io, project_dir: []const u8, kind: DepKind, endpoint: []const u8 };
+    const Ctx = struct { io: std.Io, project_dir: []const u8, kind: DepKind, endpoint: []const u8, arch: []const u8 };
     return readProjectScoped(
         [][]u8,
         a,
         project_dir,
         error.StoreMissing,
-        Ctx{ .io = io, .project_dir = project_dir, .kind = kind, .endpoint = endpoint },
+        Ctx{ .io = io, .project_dir = project_dir, .kind = kind, .endpoint = endpoint, .arch = arch },
         struct {
             fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError![][]u8 {
-                return listEntrypointPackagesInScope(alloc, ctx.io, ctx.project_dir, proj_dir, ctx.kind, ctx.endpoint);
+                return listEntrypointPackagesInScope(alloc, ctx.io, ctx.project_dir, proj_dir, ctx.kind, ctx.endpoint, ctx.arch);
             }
         }.read,
         deinitStringSlicePtr,
@@ -590,6 +592,7 @@ fn listEntrypointPackagesInScope(
     proj_dir: *const store.Dir,
     kind: DepKind,
     endpoint: []const u8,
+    arch: []const u8,
 ) LookupError![][]u8 {
     const all_names = try listPackagesUnlocked(a, project_dir, kind);
     defer freeStringSlice(a, all_names);
@@ -612,6 +615,7 @@ fn listEntrypointPackagesInScope(
     };
 
     const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
+    const section_key = dep_manifest.sectionKeyForBackend(lf_ptr, endpoint, os_name, arch);
     var matched: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer {
         for (matched.items) |s| a.free(s);
@@ -638,7 +642,7 @@ fn listEntrypointPackagesInScope(
         defer pkg_dir.close();
 
         const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
-        const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, endpoint, os_name), dep_opt, name);
+        const ref = dep_manifest.findPackageRef(lf_ptr, section_key, dep_opt, name);
         var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, ref) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileTooBig => return error.FileTooBig,
@@ -761,22 +765,24 @@ fn resolveRootEntrypointInScope(
 ///   `manifest.resolveDepEntrypointWithSource` / `manifest.resolveDepEntrypoint`, #786/#839).
 /// - Requires `spec.library` to exist as a regular file contained under `package_dir` with no
 ///   symlink escape (`error.NotInstalled` if absent, `error.PathEscape` on symlink/traversal/dir).
+/// - `arch` is the architecture of the lock section that `checkLock` checks.
 pub fn resolveEntrypoint(
     a: Allocator,
     io: std.Io,
     project_dir: []const u8,
     name: []const u8,
     endpoint: []const u8,
+    arch: []const u8,
 ) LookupError!ResolvedEntrypoint {
     if (!manifest.isSafeName(name)) return error.InvalidName;
     if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
-    const Ctx = struct { io: std.Io, project_dir: []const u8, name: []const u8, endpoint: []const u8 };
+    const Ctx = struct { io: std.Io, project_dir: []const u8, name: []const u8, endpoint: []const u8, arch: []const u8 };
     return readProjectScoped(
         ResolvedEntrypoint,
         a,
         project_dir,
         error.StoreMissing,
-        Ctx{ .io = io, .project_dir = project_dir, .name = name, .endpoint = endpoint },
+        Ctx{ .io = io, .project_dir = project_dir, .name = name, .endpoint = endpoint, .arch = arch },
         struct {
             fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError!ResolvedEntrypoint {
                 var proj_manifest_opt = try readOptionalProjectManifest(alloc, proj_dir);
@@ -857,7 +863,8 @@ pub fn resolveEntrypoint(
                 const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
                 const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
-                const ref = dep_manifest.findPackageRef(lf_ptr, dep_manifest.sectionKeyForBackend(lf_ptr, ctx.endpoint, os_name), dep_opt, ctx.name);
+                const section_key = dep_manifest.sectionKeyForBackend(lf_ptr, ctx.endpoint, os_name, ctx.arch);
+                const ref = dep_manifest.findPackageRef(lf_ptr, section_key, dep_opt, ctx.name);
                 var ep = (dep_manifest.loadDepEntrypoint(alloc, ctx.io, dep_opt, &pkg_dir, ctx.endpoint, os_name, ref) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.FileTooBig => return error.FileTooBig,
@@ -1426,7 +1433,7 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = consumer_yaml });
 
     // 1) Happy path: package metal-specific wins over consumer default; returns package_dir + library_path + symbols.
-    var ep = try resolveEntrypoint(a, io, proj, "my_engine", "metal");
+    var ep = try resolveEntrypoint(a, io, proj, "my_engine", "metal", "arm64");
     defer ep.deinit(a);
     try std.testing.expectEqual(DepKind.lib, ep.kind);
     const exp_pkg_dir = try std.fmt.allocPrint(a, "{s}/.quickpack/libs/my_engine", .{proj});
@@ -1439,21 +1446,21 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     try std.testing.expectEqualStrings("qs_engine_shutdown", ep.shutdown_symbol.?);
 
     // 2) Consumer default fallback works when endpoint has no specific match.
-    var ep_cpu = try resolveEntrypoint(a, io, proj, "my_engine", "cpu");
+    var ep_cpu = try resolveEntrypoint(a, io, proj, "my_engine", "cpu", "arm64");
     defer ep_cpu.deinit(a);
     try std.testing.expectEqualStrings("consumer_default_sym", ep_cpu.symbol.?);
 
     // 3) Missing compiled library file -> error.NotInstalled (hint: run `qpk install`).
-    try std.testing.expectError(error.NotInstalled, resolveEntrypoint(a, io, proj, "my_engine", "cuda"));
+    try std.testing.expectError(error.NotInstalled, resolveEntrypoint(a, io, proj, "my_engine", "cuda", "arm64"));
 
     // 4) File symlink library escaping package_dir -> error.PathEscape.
-    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "hip"));
+    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "hip", "arm64"));
 
     // 5) Intermediate directory symlink escaping package_dir -> error.PathEscape.
-    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "rdna4"));
+    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "rdna4", "arm64"));
 
     // 6) Directory at library path (non-regular) -> error.PathEscape.
-    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "rdna4-dir"));
+    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "rdna4-dir", "arm64"));
 
     // 7) validateLibraryRelPath rejects absolute and `..` paths directly.
     try std.testing.expectError(error.PathEscape, validateLibraryRelPath("/etc/passwd"));
@@ -1480,15 +1487,15 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     const proj_nd = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_nodefault", .{&tmp.sub_path});
     defer a.free(proj_nd);
     // Works with NO project quickpack.yaml (scans DepKind.ALL -> finds .backend).
-    var ep_nd = try resolveEntrypoint(a, io, proj_nd, "metal_only", "metal");
+    var ep_nd = try resolveEntrypoint(a, io, proj_nd, "metal_only", "metal", "arm64");
     defer ep_nd.deinit(a);
     try std.testing.expectEqual(DepKind.backend, ep_nd.kind);
     try std.testing.expectEqualStrings("m_init", ep_nd.symbol.?);
-    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj_nd, "metal_only", "cuda"));
+    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj_nd, "metal_only", "cuda", "arm64"));
     const proj_empty = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_nostore", .{&tmp.sub_path});
     defer a.free(proj_empty);
     try tmp.dir.createDirPath(io, "proj_nostore");
-    try std.testing.expectError(error.StoreMissing, resolveEntrypoint(a, io, proj_empty, "metal_only", "metal"));
+    try std.testing.expectError(error.StoreMissing, resolveEntrypoint(a, io, proj_empty, "metal_only", "metal", "arm64"));
 }
 
 test "quickpack_lookup: projectBackends and checkLock multi-section v4, drift, legacy, earlier-v4, and CWD isolation" {
@@ -1883,7 +1890,7 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_p20/.quickpack/libs/trans_pkg/libnative.so", .data = "native" });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_p20/.quickpack/libs/trans_pkg/liboverlay.so", .data = "overlay" });
 
-    var ep = try resolveEntrypoint(a, io, proj, "trans_pkg", "cpu");
+    var ep = try resolveEntrypoint(a, io, proj, "trans_pkg", "cpu", "arm64");
     defer ep.deinit(a);
     try std.testing.expect(std.mem.endsWith(u8, ep.library_path, "/.quickpack/libs/trans_pkg/liboverlay.so"));
     try std.testing.expectEqualStrings("overlay_init", ep.symbol.?);
@@ -1953,9 +1960,79 @@ test "quickpack_lookup: the lock section of the endpoint says which manifest of 
         try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "x" });
     }
 
-    var ep = try resolveEntrypoint(a, io, proj, "two", "cpu");
+    var ep = try resolveEntrypoint(a, io, proj, "two", "cpu", arch);
     defer ep.deinit(a);
     try std.testing.expectEqualStrings("native_init", ep.symbol.?);
+}
+
+test "quickpack_lookup: the adapter of a package comes from the lock section of the caller's architecture (#2077)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj/.quickpack/libs/two");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "package:\n  name: app\n  version: 0.1.0\n" });
+
+    // The x86_64 section comes first and names an adapter that has no cpu entrypoint; the arm64 section names no adapter.
+    const os = backend_catalog.osNameFromTag(builtin.os.tag);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const entry =
+        \\      two:
+        \\        kind: libs
+        \\        source: path
+        \\        resolved: path:upstream
+        \\        base_identity_sha256: "qpk-base-inputs-v1:
+    ++ sha ++
+        \\"
+        \\        install_path: .quickpack/libs/two
+        \\        prepared_sha256: "sha256-tree-v2:
+    ++ sha ++
+        \\"
+        \\        edges:
+        \\          - from: "root:app"
+        \\            want: head
+        \\
+    ;
+    const lock = try std.fmt.allocPrint(a,
+        \\version: 5
+        \\sections:
+        \\  cpu/{s}/x86_64:
+        \\    backend: cpu
+        \\    os: {s}
+        \\    arch: x86_64
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\{s}        adapter: overlay
+        \\  cpu/{s}/arm64:
+        \\    backend: cpu
+        \\    os: {s}
+        \\    arch: arm64
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\{s}
+    , .{ os, os, entry, os, os, entry });
+    defer a.free(lock);
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.lock", .data = lock });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/two/quickpack.yaml", .data = "package:\n  name: two\n  version: 1.0.0\nentrypoints:\n  default:\n    library: libnative.so\n    symbol: native_init\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/two/.quickpack-adapted.yaml", .data = "package:\n  name: two\n  version: 1.0.0\nentrypoints:\n  cuda:\n    library: liboverlay.so\n    symbol: overlay_init\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/two/libnative.so", .data = "x" });
+
+    var ep = try resolveEntrypoint(a, io, proj, "two", "cpu", "arm64");
+    defer ep.deinit(a);
+    try std.testing.expectEqualStrings("native_init", ep.symbol.?);
+    const listed = try listEntrypointPackages(a, io, proj, .lib, "cpu", "arm64");
+    defer freeStringSlice(a, listed);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("two", listed[0]);
+
+    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj, "two", "cpu", "x86_64"));
+    const listed_x86 = try listEntrypointPackages(a, io, proj, .lib, "cpu", "x86_64");
+    defer freeStringSlice(a, listed_x86);
+    try std.testing.expectEqual(@as(usize, 0), listed_x86.len);
 }
 
 test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {
@@ -2271,7 +2348,7 @@ test "quickpack_lookup: resolveRootEntrypoint, resolveEntrypoint on root model, 
     try std.testing.expect((try resolveRootEntrypoint(a, io, proj, .model, "other", "metal")) == null);
     try std.testing.expect((try resolveRootEntrypoint(a, io, proj, .model, null, "cuda")) == null);
     // resolveEntrypoint with root package name on missing endpoint -> EntrypointNotFound (not StoreMissing).
-    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj, "qwen4", "cuda"));
+    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj, "qwen4", "cuda", "arm64"));
 
     // Create the built dylib -> both resolveRootEntrypoint and resolveEntrypoint("qwen4") succeed.
     try tmp.dir.writeFile(io, .{ .sub_path = "root_model/zig-out/lib/libqwen4.dylib", .data = "macho" });
@@ -2286,7 +2363,7 @@ test "quickpack_lookup: resolveRootEntrypoint, resolveEntrypoint on root model, 
         try std.testing.expectEqualStrings("qs_engine_v1", ep.symbol.?);
     }
     {
-        var ep = try resolveEntrypoint(a, io, proj, "qwen4", "metal");
+        var ep = try resolveEntrypoint(a, io, proj, "qwen4", "metal", "arm64");
         defer ep.deinit(a);
         try std.testing.expectEqualStrings(proj, ep.package_dir);
         try std.testing.expectEqualStrings("qs_engine_v1", ep.symbol.?);
@@ -2315,13 +2392,13 @@ test "quickpack_lookup: resolveRootEntrypoint, resolveEntrypoint on root model, 
         .data = "package:\n  name: metal_unbuilt\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libu.dylib\n",
     });
 
-    const metal_models = try listEntrypointPackages(a, io, consumer, .model, "metal");
+    const metal_models = try listEntrypointPackages(a, io, consumer, .model, "metal", "arm64");
     defer freeStringSlice(a, metal_models);
     try std.testing.expectEqual(@as(usize, 2), metal_models.len);
     try std.testing.expectEqualStrings("metal_ready", metal_models[0]);
     try std.testing.expectEqualStrings("metal_unbuilt", metal_models[1]);
 
-    const cuda_models = try listEntrypointPackages(a, io, consumer, .model, "cuda");
+    const cuda_models = try listEntrypointPackages(a, io, consumer, .model, "cuda", "arm64");
     defer freeStringSlice(a, cuda_models);
     try std.testing.expectEqual(@as(usize, 1), cuda_models.len);
     try std.testing.expectEqualStrings("cuda_only", cuda_models[0]);
@@ -2369,7 +2446,7 @@ test "error-path: normalizedProjectDir, listPackages, listEntrypointPackages, re
 
     const r_ep_list = try qsgate.run(struct {
         fn run(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
-            const items = try listEntrypointPackages(alloc, io_h, path, .model, "metal");
+            const items = try listEntrypointPackages(alloc, io_h, path, .model, "metal", "arm64");
             freeStringSlice(alloc, items);
         }
     }.run, .{ io, proj });

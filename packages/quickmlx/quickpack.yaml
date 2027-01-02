@@ -1,8 +1,8 @@
 package:
   name: quickmlx
-  version: 0.1.1
+  version: 0.1.2
   kind: lib
-  license: Apache-2.0 AND MIT
+  license: Apache-2.0 AND MIT AND BSD-3-Clause
   description: "MLX 0.33.0 compatible mlx_* runtime on Quicksilver, with the custom kernel and MXFP dispatchers (adapts MLX code, MIT, see NOTICE)"
 
 scripts:
@@ -39,7 +39,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-catalog
-    version: "^0.1.0"
+    version: "^0.1.1"
   quickgroup-elem:
     source: github
     repo: quicksilver-ai/quicksilver
@@ -49,7 +49,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-ops-host
-    version: "^0.1.0"
+    version: "^0.1.1"
   quicksilver-core:
     source: github
     repo: quicksilver-ai/quicksilver

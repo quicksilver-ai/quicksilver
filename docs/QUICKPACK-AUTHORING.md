@@ -450,6 +450,38 @@ The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is y
 
 The section [Signed releases](../packages/quickpack/README.md#signed-releases) of the quickpack README shows how users trust your key.
 
+#### Name the keys of your dependencies
+
+If your package needs a package of another publisher, and names it by a version, also name the key that must sign its releases:
+
+```yaml
+schema: 2
+package:
+  name: my-pkg
+  version: 0.1.0
+libs:
+  fastmath:
+    source: github
+    repo: acme/fastmath
+    version: ^2.0.0
+    publisher_key: ssh-ed25519 AAAA...
+```
+
+`qpk` then takes `fastmath` only from a release with a signature of this key, and stops for a missing or other signature. This holds for the source archive too, and also without a terminal.
+
+- **Where the key comes from:** get the key line, or its fingerprint, from the publisher's own channel. If you trust the publisher already (`qpk trust add`), `qpk add acme/fastmath@^2.0.0` writes the line for you.
+- **Who must do this:** `qpk publish` refuses a release that names a package of another publisher by a version and has no `publisher_key:` for it. Packages of `quicksilver-ai` do not need it, because `qpk` has that key from the start. A dependency with a full commit needs no key: the commit says already which files it means.
+- **`schema: 2`:** the key needs this line at the top of the file. An older `qpk` then says that it needs an update.
+- **When the publisher changes its key:** write a list with the old and the new key, and make a new release of your package. Take the old key out when no version in your range needs it.
+
+```yaml
+    publisher_key:
+      - ssh-ed25519 AAAA...old
+      - ssh-ed25519 AAAA...new
+```
+
+**What your users see.** A user who accepted your key accepts the keys that you name too: `qpk` installs the ready-built archive of `fastmath` without a question. This counts only for a publisher whose key the user does not have. If the user trusts another key for it, both must fit, and `qpk` stops and shows them. If two packages name keys for one dependency, its release must satisfy both.
+
 #### Publish
 
 ```sh
@@ -534,7 +566,7 @@ Do these steps yourself at once. Do not wait for users:
 
 Then tell users to do these steps at once, on every computer and in every CI job:
 
-1. Remove the old key with `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that it prints `removed 1 key(s) for <publisher>`. Without `--fingerprint`, `qpk trust remove` also removes the new key if the user already added it.
+1. Refuse the old key for good with `qpk trust revoke SHA256:<old>`. This also holds if another package names the old key for yours. Then remove it with `qpk trust remove <publisher> --fingerprint SHA256:<old>`. Check that this prints `removed 1 key(s) for <publisher>`. Without `--fingerprint`, `qpk trust remove` also removes the new key if the user already added it.
 2. Change every `--trust-publisher <publisher>=SHA256:<old>` to the new fingerprint. Delete every CI `qpk trust add` line for the old key. Never trust both keys.
 3. Add the new key with `qpk trust add <publisher> "<new .pub line>"`.
 

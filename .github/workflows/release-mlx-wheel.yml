@@ -1,12 +1,12 @@
 name: Release MLX Wheels
 # Builds and publishes signed prebuilt macOS arm64 wheels for `mlx-0.33.0+quicksilver.<N>`
-# (cp311, cp312, cp313, wheel tag `macosx_27_0_arm64`, Mach-O minos & runtime guard 27.2).
+# (cp311, cp312, cp313, wheel tag `macosx_27_0_arm64`, Mach-O minos & runtime guard 27.0).
 #
 # Split hosted-build / GPU-receipt release model:
 # 1. `workflow_dispatch` (with `build_run_id` empty) builds the three wheels on the hosted
 #    `xcode-27` Mac, checks Mach-O / minos / ad-hoc signature / PEP 427 format WITHOUT
 #    importing them, marks them `not verified, needs a receipt`, and uploads artifacts.
-# 2. Bare-metal macOS 27.2+ Apple Silicon GPU hardware downloads those EXACT wheel files and
+# 2. Bare-metal macOS 27.0+ Apple Silicon GPU hardware downloads those EXACT wheel files and
 #    runs `scripts/verify-mlx-wheel-omlx-suite.sh` (empty-HOME install + self-check on all
 #    three ABIs, full oMLX suite on cp312, MLX parity + oMLX model-loading on cp311/cp313),
 #    emitting `omlx-suite-receipt.json` bound to the commit, `build_run_id`, and all three
@@ -142,9 +142,9 @@ jobs:
           {
             echo "## MLX Wheels Built (\`$RELEASE_TAG\` @ \`${GITHUB_SHA:0:12}\`)"
             echo ""
-            echo "**Status:** \`not verified, needs a receipt\` (Mach-O, minos 27.2, signature, and PEP 427 format checked; wheels were not imported on this host)."
+            echo "**Status:** \`not verified, needs a receipt\` (Mach-O, minos 27.0, signature, and PEP 427 format checked; wheels were not imported on this host)."
             echo ""
-            echo "Download artifact \`mlx-wheels-darwin-arm64\` from run \`$GITHUB_RUN_ID\` onto bare-metal macOS 27.2+ Apple Silicon GPU hardware and run:"
+            echo "Download artifact \`mlx-wheels-darwin-arm64\` from run \`$GITHUB_RUN_ID\` onto bare-metal macOS 27.0+ Apple Silicon GPU hardware and run:"
             echo ""
             echo '```sh'
             echo "scripts/verify-mlx-wheel-omlx-suite.sh \\"

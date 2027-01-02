@@ -1,6 +1,6 @@
 .{
     .name = .quickmlx,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0x715f1730215fe5ce,
     .minimum_zig_version = "0.17.1",
     .paths = .{

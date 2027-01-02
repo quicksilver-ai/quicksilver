@@ -238,7 +238,7 @@ EOF_INIT
     py_tag=$("$python" -I -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
     min_major="${macos_min%%.*}"
     # PEP 425 / packaging.tags emits only macosx_<major>_0_<arch> on macOS 11+;
-    # exact minor minimum (e.g. 27.2) is enforced by mlx/__init__.py and Mach-O minos.
+    # exact minimum is enforced by mlx/__init__.py and Mach-O minos.
     if [[ "$min_major" -ge 11 ]]; then
       tag_minor="0"
     else

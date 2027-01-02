@@ -17,7 +17,7 @@ This document is the authoritative development guide for contributors and coding
 | `packages/quickdevice/` | `quickdevice` hardware prober, backend catalog (`src/backend_catalog.zig`), device profiles, and schema-2 recipe matcher |
 | `packages/quickengine/` | Standalone copy-out `qs_engine_plugin_init_v2` / `QsModelVtable` v3 / `qs_engine_options_schema_v1` C ABI (`include/quickengine.h`) |
 | `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, `KvPool`, weight decoders, `qquant` CLI, and `eval-kld` |
-| `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, streaming, tokenizer bridge) |
+| `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickgrammar/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, JSON Schema output, streaming, tokenizer bridge) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, OOM fault injection, strict YAML 1.2, env allowlist, handles, memory planning, TTY helpers) |
 | `packages/quickgroup-*/` | Composable GPU kernel groups, one folder each. A group name has `_` where its folder has `-`: the group `nax_bf16` is in `packages/quickgroup-nax-bf16/` |
 | `packages/quickgroup-catalog/` | The list of all Metal kernel units, and the tools that generate and precompile them |

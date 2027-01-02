@@ -10,7 +10,7 @@ Verifies without needing a GPU or Xcode:
    `omlx-main.log` and `libquicksilver-unstripped.dylib`, and never silently overwrites drafts).
 2. Real `pip` PEP 425 tag check (`macosx_27_0_arm64` accepted, `macosx_27_2_arm64` refused;
    fails if `pip` is missing) and subprocess test of `bindings/mlx/build.sh`'s exact
-   generated `mlx/__init__.py` macOS < 27.2 guard (raises `ImportError` before `mlx.core` loads).
+   generated `mlx/__init__.py` macOS < 27.0 guard (raises `ImportError` before `mlx.core` loads).
 3. Direct tests of the real Zig `qpk-release-sums` binary (NO Python fallback): accepts PEP 440
    `+quicksilver.N` wheel names, rejects `/`, `..`, leading `-`, and control bytes.
 4. `scripts/prepare-mlx-wheel-release.sh` end-to-end signed assembly using `qpk-release-sums`
@@ -19,7 +19,7 @@ Verifies without needing a GPU or Xcode:
    - bad tag format and named tag N mismatch (`qs.2` vs `+quicksilver.1`)
    - stray file in `--dist`
    - tampered wheel `RECORD` entry, `METADATA` Version, `WHEEL` Tag, embedded `libquicksilver.dylib`,
-     and missing macOS `(27, 2)` guard in `mlx/__init__.py`
+     and missing macOS `(27, 0)` guard in `mlx/__init__.py`
    - tampered wheel bytes vs `.meta.json` digest
    - `quicksilver_commit` mismatch
    - wrong `min_os` / `platform_tag`
@@ -50,6 +50,8 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-mlx-wheel.yml"
 PREPARE_SCRIPT = REPO_ROOT / "scripts" / "prepare-mlx-wheel-release.sh"
 PACKAGE_SCRIPT = REPO_ROOT / "scripts" / "package-mlx-wheel.sh"
 VERIFY_SUITE_SCRIPT = REPO_ROOT / "scripts" / "verify-mlx-wheel-omlx-suite.sh"
+MIN_MACOS_SCRIPT = REPO_ROOT / "scripts" / "mlx-wheel-min-macos.py"
+MATH_MODE_ZIG = pathlib.Path("packages/quicksilver-core/backend/math_mode.zig")
 COMPAT_SUITES_SCRIPT = REPO_ROOT / "scripts" / "ci" / "compat-suites.sh"
 COMPAT_REQS = REPO_ROOT / "scripts" / "ci" / "compat-suites.requirements.txt"
 RELEASE_LIB = REPO_ROOT / "scripts" / "release-lib.sh"
@@ -58,7 +60,7 @@ FETCH_TAG_SCRIPT = REPO_ROOT / "scripts" / "ci" / "fetch-release-tag.sh"
 FETCH_TAG_CALL = 'scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"'
 
 
-def _render_mlx_init_from_build_sh(qs_version: str, macos_min: str = "27.2") -> bytes:
+def _render_mlx_init_from_build_sh(qs_version: str, macos_min: str = "27.0") -> bytes:
     """Render the exact `mlx/__init__.py` template directly from `bindings/mlx/build.sh`."""
     src = BUILD_SH.read_text(encoding="utf-8")
     m = re.search(r'cat > "\$pkg/__init__\.py" <<EOF_INIT\n(.*?)\nEOF_INIT\n', src, re.S)
@@ -79,7 +81,7 @@ def _make_synthetic_wheel(
     qs_build: int = 1,
     cp_tag: str = "cp312",
     plat_tag: str = "macosx_27_0_arm64",
-    macos_min: str = "27.2",
+    macos_min: str = "27.0",
     commit_sha: str = "a" * 40,
     stripped_lib_bytes: bytes = b"stripped-libquicksilver",
     unstripped_lib_bytes: bytes = b"unstripped-libquicksilver-dwarf",
@@ -276,6 +278,8 @@ def _make_fixture_repo(root: pathlib.Path, pin: str) -> pathlib.Path:
     (repo / "docs" / "QUICKPACK-SUPPORT.md").write_text(
         f"Pinned key: {pin}\n", encoding="utf-8"
     )
+    (repo / MATH_MODE_ZIG).parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / MATH_MODE_ZIG, repo / MATH_MODE_ZIG)
     return repo
 
 
@@ -402,6 +406,7 @@ class TestMlxWheelRelease(unittest.TestCase):
         self.assertIn("compat-suites.requirements.txt", ver_text)
         self.assertIn("--require-hashes -r \"$numpy_req\"", ver_text)
         self.assertLess(ver_text.index("--require-hashes -r \"$numpy_req\""), ver_text.index("smoke_test.py\" selfcheck"))
+        self.assertIn('scripts/mlx-wheel-min-macos.py" "$macos_min"', ver_text)
         self.assertIn('"verified": True', ver_text)
         self.assertIn('"empty_home_install": "PASS"', ver_text)
         self.assertIn('"selfcheck": "PASS"', ver_text)
@@ -527,10 +532,10 @@ class TestMlxWheelRelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             whl_ok, _, _ = _make_synthetic_wheel(
-                root, cp_tag="cp312", plat_tag="macosx_27_0_arm64", macos_min="27.2"
+                root, cp_tag="cp312", plat_tag="macosx_27_0_arm64", macos_min="27.0"
             )
             whl_bad, _, _ = _make_synthetic_wheel(
-                root, cp_tag="cp312", plat_tag="macosx_27_2_arm64", macos_min="27.2"
+                root, cp_tag="cp312", plat_tag="macosx_27_2_arm64", macos_min="27.0"
             )
 
             # Fail (do not skip) if pip is missing.
@@ -574,7 +579,7 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertNotEqual(dry_bad.returncode, 0, "pip unexpectedly accepted macosx_27_2_arm64")
 
             # Run a real subprocess on the rendered bindings/mlx/build.sh __init__.py reporting
-            # macOS 27.1 and verify `import mlx.core` raises ImportError BEFORE mlx/core.py runs.
+            # macOS 26.6 and verify `import mlx.core` raises ImportError BEFORE mlx/core.py runs.
             pkg_root = root / "pkg-site"
             mlx_dir = pkg_root / "mlx"
             mlx_dir.mkdir(parents=True)
@@ -583,7 +588,7 @@ class TestMlxWheelRelease(unittest.TestCase):
             marker = root / "core_loaded.marker"
             (mlx_dir / "core.py").write_text(
                 f"import pathlib; pathlib.Path({str(marker)!r}).write_text('LOADED')\n"
-                "raise AssertionError('mlx.core must not load on macOS < 27.2')\n",
+                "raise AssertionError('mlx.core must not load on macOS < 27.0')\n",
                 encoding="utf-8",
             )
 
@@ -596,16 +601,16 @@ class TestMlxWheelRelease(unittest.TestCase):
                         "import platform, sys\n"
                         f"sys.path.insert(0, {str(pkg_root)!r})\n"
                         "sys.platform = 'darwin'\n"
-                        "platform.mac_ver = lambda: ('27.1', ('', '', ''), 'arm64')\n"
+                        "platform.mac_ver = lambda: ('26.6', ('', '', ''), 'arm64')\n"
                         "try:\n"
                         "    import mlx.core\n"
                         "except ImportError as exc:\n"
-                        "    assert 'requires macOS 27.2 or newer' in str(exc), str(exc)\n"
-                        "    assert 'macOS 27.1' in str(exc), str(exc)\n"
+                        "    assert 'requires macOS 27.0 or newer' in str(exc), str(exc)\n"
+                        "    assert 'macOS 26.6' in str(exc), str(exc)\n"
                         "    assert 'mlx.core' not in sys.modules\n"
                         "    print('GUARD_OK')\n"
                         "else:\n"
-                        "    raise SystemExit('expected ImportError on macOS 27.1')\n"
+                        "    raise SystemExit('expected ImportError on macOS 26.6')\n"
                     ),
                 ],
                 capture_output=True,
@@ -613,9 +618,9 @@ class TestMlxWheelRelease(unittest.TestCase):
             )
             self.assertEqual(sub_271.returncode, 0, f"stderr:\n{sub_271.stderr}\nstdout:\n{sub_271.stdout}")
             self.assertIn("GUARD_OK", sub_271.stdout)
-            self.assertFalse(marker.exists(), "mlx.core was imported despite macOS 27.1 guard!")
+            self.assertFalse(marker.exists(), "mlx.core was imported despite macOS 26.6 guard!")
 
-            # Verify macOS 27.2 passes the guard and proceeds to import mlx.core.
+            # Verify macOS 27.0 passes the guard and proceeds to import mlx.core.
             (mlx_dir / "core.py").write_text("VALUE = 42\n", encoding="utf-8")
             sub_272 = subprocess.run(
                 [
@@ -626,7 +631,7 @@ class TestMlxWheelRelease(unittest.TestCase):
                         "import platform, sys\n"
                         f"sys.path.insert(0, {str(pkg_root)!r})\n"
                         "sys.platform = 'darwin'\n"
-                        "platform.mac_ver = lambda: ('27.2', ('', '', ''), 'arm64')\n"
+                        "platform.mac_ver = lambda: ('27.0', ('', '', ''), 'arm64')\n"
                         "import mlx.core as mx\n"
                         "assert mx.VALUE == 42\n"
                         "print('ALLOW_OK')\n"
@@ -637,6 +642,35 @@ class TestMlxWheelRelease(unittest.TestCase):
             )
             self.assertEqual(sub_272.returncode, 0, sub_272.stderr)
             self.assertIn("ALLOW_OK", sub_272.stdout)
+
+            # The check of the GPU verification: it passes only for a wheel whose oldest macOS is exactly the given one.
+            for wheel_min, ok, text in (
+                ("27.0", True, "accepts macOS 27.0, refuses 26.99"),
+                ("27.2", False, "must accept macOS 27.0, but: mlx 0.33.0+quicksilver.1 requires macOS 27.2"),
+                ("26.0", False, "must refuse macOS 26.99, but accepts it"),
+            ):
+                # A folder for each wheel: in one folder, Python can take the compiled file of the wheel before.
+                site = root / f"site-{wheel_min}"
+                (site / "mlx").mkdir(parents=True)
+                (site / "mlx" / "__init__.py").write_bytes(_render_mlx_init_from_build_sh("0.33.0+quicksilver.1", wheel_min))
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        (
+                            "import platform, runpy, sys\n"
+                            f"sys.path.insert(0, {str(site)!r})\n"
+                            "platform.mac_ver = lambda: ('99.0', ('', '', ''), 'arm64')\n"
+                            "sys.argv = ['mlx-wheel-min-macos.py', '27.0']\n"
+                            f"runpy.run_path({str(MIN_MACOS_SCRIPT)!r}, run_name='__main__')\n"
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode == 0, ok, f"wheel for {wheel_min}: {res.stdout}{res.stderr}")
+                self.assertIn(text, res.stdout + res.stderr)
 
     def test_qpk_release_sums_accepts_plus_wheel_names_and_rejects_unsafe_names(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -713,7 +747,7 @@ class TestMlxWheelRelease(unittest.TestCase):
                         qs_build=1,
                         cp_tag=cp,
                         plat_tag="macosx_27_0_arm64",
-                        macos_min="27.2",
+                        macos_min="27.0",
                         commit_sha=commit_sha,
                         stripped_lib_bytes=stripped,
                         unstripped_lib_bytes=unstripped,
@@ -784,7 +818,7 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertEqual(prov["mlx_version"], "0.33.0+quicksilver.1")
             self.assertEqual(prov["qs_build"], 1)
             self.assertEqual(prov["platform_tag"], "macosx_27_0_arm64")
-            self.assertEqual(prov["min_os"], "27.2")
+            self.assertEqual(prov["min_os"], "27.0")
             self.assertEqual(prov["commit"], commit_sha)
             self.assertEqual(prov["libquicksilver_stripped_sha256"], hashlib.sha256(stripped).hexdigest())
             self.assertEqual(prov["libquicksilver_unstripped_sha256"], hashlib.sha256(unstripped).hexdigest())
@@ -873,6 +907,18 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("pinned", r.stderr)
 
+            # Negative 1b: the oldest macOS comes from --repo-root, the tree of the commit, not from the tree of the script.
+            other_repo = _make_fixture_repo(root / "other-min-repo", pin)
+            zig_text = (other_repo / MATH_MODE_ZIG).read_text(encoding="utf-8")
+            self.assertIn('pub const MIN_MACOS = "27.0";', zig_text)
+            (other_repo / MATH_MODE_ZIG).write_text(
+                zig_text.replace('pub const MIN_MACOS = "27.0";', 'pub const MIN_MACOS = "27.2";'), encoding="utf-8"
+            )
+            d_min, r_min = build_valid_dist("dist-other-min")
+            r = run_prepare(d_min, receipt=r_min, repo=other_repo)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("min_os/platform_tag mismatch", r.stderr)
+
             # Negative 2: bad tag format & named tag N mismatch (qs.2 vs +quicksilver.1).
             d_tag, r_tag = build_valid_dist("dist-bad-tag")
             self.assertNotEqual(run_prepare(d_tag, tag="v0.33.0", receipt=r_tag).returncode, 0)
@@ -917,7 +963,7 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("embedded libquicksilver.dylib sha256 mismatch", r.stderr)
 
-            # Negative 8: missing macOS (27, 2) guard in mlx/__init__.py.
+            # Negative 8: missing macOS (27, 0) guard in mlx/__init__.py.
             d_guard, r_guard = build_valid_dist(
                 "dist-bad-guard", cp312={"init_override": b"# no macos guard\n"}
             )
@@ -1071,12 +1117,12 @@ class TestMlxWheelRelease(unittest.TestCase):
                     qs_build=1,
                     cp_tag=changed_cp,
                     plat_tag="macosx_27_0_arm64",
-                    macos_min="27.2",
+                    macos_min="27.0",
                     commit_sha=commit_sha,
                     stripped_lib_bytes=stripped,
                     unstripped_lib_bytes=unstripped,
                     init_override=(
-                        _render_mlx_init_from_build_sh("0.33.0+quicksilver.1", "27.2") + b"\n"
+                        _render_mlx_init_from_build_sh("0.33.0+quicksilver.1", "27.0") + b"\n"
                     ),
                 )
                 r = run_prepare(d_1b, receipt=r_1b)

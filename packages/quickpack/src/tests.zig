@@ -4677,7 +4677,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
         \\COMMIT_B = "2222222222222222222222222222222222222222"
-        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\LIC = b"SPDX-License-Identifier" b": MIT\n"
         \\GOOD = b"weight-bytes-v1\n"
         \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
         \\MOVED = b"weight-bytes-v2-moved\n"
@@ -5294,7 +5294,7 @@ test "qsyaml: strict manifest, adapter, and recipe decoding (D3, D7, M01/M05/M06
     try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "kind: cmake\nunknown_adapter_key: true\n"));
 
     // D3 version gates (> supported refused across manifest, lock, adapter).
-    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "schema: 2\npackage:\n  name: demo\n"));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "schema: 3\npackage:\n  name: demo\n"));
     try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.decodeForReader(alloc, "version: 4\nresolution: null\npackages: {}\n"));
     try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "schema: 2\nkind: cmake\n"));
 }
@@ -8422,7 +8422,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
         \\import hashlib, http.server, json, os, socketserver, sys
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
-        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\LIC = b"SPDX-License-Identifier" b": MIT\n"
         \\GOOD = b"hf-mig-weights\n"
         \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
         \\class H(http.server.BaseHTTPRequestHandler):
@@ -10796,7 +10796,7 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
     defer alloc.free(dummy_lib);
     try tmp.dir.writeFile(io, .{ .sub_path = dummy_lib, .data = "dummy" });
 
-    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu");
+    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu", "arm64");
     defer resolved.deinit(alloc);
     const want_suffix = try std.fmt.allocPrint(alloc, "/zig-out/lib/libextdemo{s}", .{host_ext});
     defer alloc.free(want_suffix);
@@ -10835,6 +10835,8 @@ test {
     _ = @import("publish_gate.zig");
     _ = @import("publish_odb.zig");
     _ = @import("security_policy.zig");
+    _ = @import("replaced.zig");
+    _ = @import("running.zig");
 }
 
 comptime {
@@ -16262,8 +16264,10 @@ test {
     _ = short_names_scan;
     _ = @import("command_text.zig");
     _ = @import("manifest_edit.zig");
+    _ = @import("own_license_check.zig");
     _ = @import("package_arg.zig");
     _ = @import("process_scope.zig");
+    _ = @import("ssh_key.zig");
 }
 
 /// Gives each field of a dependency, of its adapter and of an entrypoint a value of its own. The
@@ -16310,6 +16314,7 @@ const FieldValues = struct {
             .files => try dep.files.append(a, try a.dupe(u8, "a.txt")),
             .pinned_files => try dep.pinned_files.append(a, .{ .dest = try a.dupe(u8, "a.json"), .sha256 = sha.* }),
             .entrypoints => try setEntrypoints(a, &dep.entrypoints),
+            .publisher_keys => try dep.publisher_keys.append(a, try a.dupe(u8, "ssh-ed25519 AAAA")),
         }
     }
 
@@ -16363,6 +16368,8 @@ const FieldValues = struct {
 
     const LIST_AND_MAP: []const manifest.DepField = &.{ .adapter_recipe, .pinned_files };
     const MAP_AND_FILE: []const manifest.DepField = &.{ .adapter_overlay, .files };
+    /// Fields that came after the texts below. Without a value, they change no lock.
+    const LATER: []const manifest.DepField = &.{.publisher_keys};
 
     fn hasExtraDepKey(f: manifest.DepField) bool {
         for (manifest.DEP_FIELDS.get(f).keys) |key| {
@@ -16392,12 +16399,12 @@ test "a dependency with every field keeps the identity and the text that locks o
     // A changed value here makes every existing lock with such a dependency invalid.
     for ([_]struct { without: []const manifest.DepField, identity: []const u8, text: []const u8 }{
         .{
-            .without = FieldValues.LIST_AND_MAP,
+            .without = FieldValues.LIST_AND_MAP ++ FieldValues.LATER,
             .identity = "qpk-base-inputs-v1:c508fda603a71b76b7d8dd0744c43742d4b6f662e5f39ca6f7f88ea68153364b",
             .text = "4b66906326bb8980f4dbd7e28e2fba3f3ee923cea87b1efc0cfc051717263236",
         },
         .{
-            .without = FieldValues.MAP_AND_FILE,
+            .without = FieldValues.MAP_AND_FILE ++ FieldValues.LATER,
             .identity = "qpk-base-inputs-v1:9679ec2e85678e7e3afa3e8ff8336c0820babf571ed1c3190b4fef1f3ccf12f8",
             .text = "514292a6c448e1edd1ea558a913db69f249538282d373321d2a3429feff10d41",
         },

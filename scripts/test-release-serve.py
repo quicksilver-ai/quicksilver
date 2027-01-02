@@ -226,7 +226,7 @@ class Serve:
         self.start("sixteen", [*sixteen, *any_port], empty, new, [*dflash2, r"max_concurrent=16 "], [r"fitted to \d+ by memory"])
         self.answer("sixteen", sixteen, empty, new, "dflash2")
         oq4e = ["--variant", "oq4e", "--model", str(oq4e_pack)]
-        text = self.start("oq4e", [*oq4e, *any_port], empty, new, [r"engine_says=qwen4 route=oq4e ", r"chat template: chat_template\.jinja of the engine package"], ["draft_model", "drafter=dflash2"])
+        text = self.start("oq4e", [*oq4e, *any_port], empty, new, [r"engine_says=qwen4 route=oq4e ", r"chat template: chat_template\.jinja of the engine package"], [r'draft_model(?!="")', "drafter=dflash2"])
         self.answer("oq4e", oq4e, empty, new, "mtp" if re.search(r"drafter=mtp\b", text) else "none")
         self.start("updated", [*default, *any_port], empty, updated, dflash2)
         self.answer("updated", default, empty, updated, "dflash2")
