@@ -4,7 +4,7 @@ package:
   version: 0.1.7
   publish: true
   kind: lib
-  license: Apache-2.0
+  license: Apache-2.0 AND PSF-2.0
   description: "Minimalistic OpenAI-Compatible HTTP Serving Package & CLI for Quicksilver"
 
 bin:

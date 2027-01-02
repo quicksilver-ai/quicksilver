@@ -33,7 +33,7 @@ my-package/
 ## 2. Manifest Rules (`quickpack.yaml`)
 
 - **Strict YAML 1.2 subset (`qsyaml`)**: no tabs, no duplicate keys.
-- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (an SPDX ID or expression; `qpk publish` accepts only `Apache-2.0`, or `Apache-2.0 AND MIT` for code from MLX, in `quicksilver-ai` repositories), and `header` (relative path to public C header whenever exporting native symbols).
+- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (an SPDX ID or expression; in `quicksilver-ai` repositories it names `Apache-2.0` and, joined with `AND`, the license of every file from somebody else: `MIT`, `BSD-3-Clause` or `PSF-2.0`. `qpk publish` compares it with the files and wants the text of each of these licenses, with its copyright line, in the package's `NOTICE`), and `header` (relative path to public C header whenever exporting native symbols).
 - **Non-standalone internal packages**: set `package.standalone: false` if a package only builds inside its monorepo (`qpk` refuses standalone install and points callers to `source_only: true`).
 - **Cross-platform `entrypoints:`**:
   - Always use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux).

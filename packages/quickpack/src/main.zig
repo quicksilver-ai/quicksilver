@@ -3135,6 +3135,16 @@ fn validatePublishPackage(
         .fd = pkg_dir_h.fd,
         .path = @constCast(validate_dir),
     };
+    const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    // The path is where the package lies in `proj_dir_view`. A supplied archive also holds other packages, which have
+    // their own `package.license`. Its files of this package are those of the commit (`verifySuppliedSourceArchive`).
+    const at_top = pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, ".");
+    const own_path = if (unpacked_archive_path != null and !at_top)
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ proj_dir_view.path, pkg_rel })
+    else
+        try allocator.dupe(u8, proj_dir_view.path);
+    defer allocator.free(own_path);
+    const own_dir_view: store.Dir = .{ .allocator = allocator, .fd = pkg_dir_h.fd, .path = own_path };
     var gate = try publish_gate.publishLicenseGate(allocator, io, .{
         .project_name = m.name,
         .project_version = m.version,
@@ -3145,6 +3155,7 @@ fn validatePublishPackage(
         .policy = policy_opt,
         .manifest_opt = &m,
         .mode = .publish,
+        .own_dir = if (is_official_repo) &own_dir_view else null,
     });
     defer gate.deinit();
     gate.print(.publish);
@@ -3213,13 +3224,7 @@ fn validatePublishPackage(
     };
 
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
-    const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
-    if (is_official_repo) {
-        if (!publish_gate.isOfficialLicense(lic_s)) {
-            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages, or 'Apache-2.0 AND MIT' with code from MLX (found '{s}')\n", .{lic_s});
-            return error.InvalidLicensePolicy;
-        }
-    } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
+    if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
         std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
     }

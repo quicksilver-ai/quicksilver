@@ -52,6 +52,9 @@ pub const GateOptions = struct {
     /// global container root itself (which has no project `LICENSE`) while still auditing
     /// every locked dependency strictly. Ignored in `.publish` mode.
     skip_project_root: bool = false,
+    /// The folder of the package, if it is one of an official repository. Then its files, its
+    /// `package.license` and its NOTICE must agree (`license.checkOwnPackage`). Its path lies in `project_dir`.
+    own_dir: ?*const store.Dir = null,
 };
 
 pub const DepResult = struct {
@@ -72,6 +75,7 @@ pub const GateReport = struct {
     project_name: []u8,
     skipped_project_root: bool = false,
     project_report: license.LicenseReport,
+    own_report: ?license.OwnReport = null,
     deps: std.ArrayListUnmanaged(DepResult) = .empty,
     store_mismatch: bool = false,
     store_mismatch_reason: ?[]u8 = null,
@@ -87,6 +91,7 @@ pub const GateReport = struct {
     pub fn deinit(self: *GateReport) void {
         self.allocator.free(self.project_name);
         self.project_report.deinit();
+        if (self.own_report) |*r| r.deinit();
         for (self.deps.items) |*d| d.deinit(self.allocator);
         self.deps.deinit(self.allocator);
         if (self.store_mismatch_reason) |r| self.allocator.free(r);
@@ -213,6 +218,9 @@ pub const GateReport = struct {
                 self.project_report.block_reason orelse "disallowed license",
             });
         }
+        if (self.own_report) |*own| for (own.problems.items) |problem| {
+            std.debug.print("qpk: [LICENSE BLOCKED] '{s}': {s}\n", .{ self.project_name, problem });
+        };
         for (self.deps.items) |*d| {
             if (d.report) |*rep| {
                 for (rep.ignored_waivers.items) |iw| {
@@ -438,6 +446,10 @@ pub fn publishLicenseGate(
 
     if (gate.project_report.blocked) {
         gate.blocked_count += 1;
+    }
+    if (opts.own_dir) |dir| {
+        gate.own_report = try license.checkOwnPackage(allocator, dir, opts.project_name, &gate.project_report);
+        if (gate.own_report.?.problems.items.len > 0) gate.blocked_count += 1;
     }
 
     // Step 2: Check every locked dependency (all kinds: libs, kernels, backends, plugins, weights, assets).
@@ -1175,18 +1187,6 @@ test "error-path: readCommitDeps" {
         }
     }.body, .{ dir.fd, &neighbours });
     try std.testing.expect(runs >= 2);
-}
-
-/// The licenses that a package of an official repository may declare. MIT is for the parts that come from MLX.
-pub fn isOfficialLicense(spdx: []const u8) bool {
-    return std.mem.eql(u8, spdx, "Apache-2.0") or std.mem.eql(u8, spdx, "Apache-2.0 AND MIT");
-}
-
-test "isOfficialLicense" {
-    for ([_][]const u8{ "Apache-2.0", "Apache-2.0 AND MIT" }) |ok| try std.testing.expect(isOfficialLicense(ok));
-    for ([_][]const u8{ "", "MIT", "Apache-2.0 OR MIT", "Apache-2.0 AND GPL-3.0", "Apache-2.0 AND MIT AND GPL-3.0" }) |bad| {
-        try std.testing.expect(!isOfficialLicense(bad));
-    }
 }
 
 fn checkZigFileForEscapingPaths(

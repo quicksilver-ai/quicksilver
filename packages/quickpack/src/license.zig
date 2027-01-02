@@ -15,6 +15,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const adapter = @import("adapter.zig");
 const address = @import("address.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -2417,6 +2418,432 @@ pub fn checkPackageLicense(
     _ = io;
     _ = is_code_pkg;
     return checkPackageTree(allocator, dir, policy_opt, .{});
+}
+
+// ── Our Own Packages: the files, `package.license` and the NOTICE say the same (#2459) ──
+
+/// `text` is a sentence of the license. A file with this sentence and a copyright line has the license text.
+pub const OwnLicense = struct {
+    spdx: []const u8,
+    text: []const u8,
+};
+
+/// The only list of licenses that a package of an official repository may have. The first one is the license
+/// of our own code; its text is in the LICENSE at the top of the repository.
+pub const OWN_LICENSES = [_]OwnLicense{
+    .{ .spdx = "Apache-2.0", .text = "Apache License" },
+    .{ .spdx = "MIT", .text = "Permission is hereby granted, free of charge, to any person obtaining a copy" },
+    .{ .spdx = "BSD-3-Clause", .text = "Redistribution and use in source and binary forms, with or without modification" },
+    .{ .spdx = "PSF-2.0", .text = "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2" },
+};
+
+/// One bit for each row of `OWN_LICENSES`.
+pub const OwnSet = u8;
+
+fn ownBit(i: usize) OwnSet {
+    return @as(OwnSet, 1) << @intCast(i);
+}
+
+const OwnParse = struct {
+    set: OwnSet = 0,
+    ok: bool = true,
+
+    fn atom(_: void, base: []const u8, exc: ?[]const u8) OwnParse {
+        if (exc == null) {
+            for (OWN_LICENSES, 0..) |lic, i| if (std.mem.eql(u8, lic.spdx, base)) return .{ .set = ownBit(i) };
+        }
+        return .{ .ok = false };
+    }
+
+    fn both(a: OwnParse, b: OwnParse) OwnParse {
+        return .{ .set = a.set | b.set, .ok = a.ok and b.ok };
+    }
+
+    /// Our packages do not leave a choice to the user.
+    fn either(_: OwnParse, _: OwnParse) OwnParse {
+        return .{ .ok = false };
+    }
+};
+
+/// The licenses in `expr`, or null if it is not a list of rows of `OWN_LICENSES` joined with AND.
+pub fn ownLicenses(expr: []const u8) ?OwnSet {
+    const got = SpdxParser.eval(OwnParse, expr, {}, OwnParse.atom, OwnParse.both, OwnParse.either) orelse return null;
+    return if (got.ok) got.set else null;
+}
+
+/// True if `expr` is what an official package may declare: Apache-2.0, alone or with others of `OWN_LICENSES`.
+pub fn isOwnDeclaration(expr: []const u8) bool {
+    return (ownLicenses(expr) orelse 0) & ownBit(0) != 0;
+}
+
+/// What is wrong with the licenses of one of our packages. Empty if all is right.
+pub const OwnReport = struct {
+    allocator: Allocator,
+    problems: std.ArrayListUnmanaged([]u8) = .empty,
+
+    pub fn deinit(self: *OwnReport) void {
+        for (self.problems.items) |p| self.allocator.free(p);
+        self.problems.deinit(self.allocator);
+    }
+
+    fn add(self: *OwnReport, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        const text = try std.fmt.allocPrint(self.allocator, fmt, args);
+        errdefer self.allocator.free(text);
+        try self.problems.append(self.allocator, text);
+    }
+};
+
+/// Has one row for each file that comes from another project, with its license.
+pub const PROVENANCE_FILE: [:0]const u8 = "PROVENANCE.tsv";
+
+fn readOwnFile(a: Allocator, dir: *const store.Dir, rel: []const u8, max_bytes: usize) DeclaredError!?[]u8 {
+    return fsopen.readOptional(a, dir.fd, rel, .{ .source = .walk, .max_bytes = max_bytes }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => error.OutOfMemory,
+        else => error.UnreadableRootLicense,
+    };
+}
+
+/// The licenses in the column `license` of PROVENANCE.tsv. `verifyProvenanceTsv` of quickgroup-common checks the
+/// other columns against the files, in the tests of each group.
+fn addProvenance(out: *OwnReport, text: []const u8, has: *[OWN_LICENSES.len]?[]const u8) Allocator.Error!void {
+    var path_col: ?usize = null;
+    var license_col: ?usize = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0 or line[0] == '#') continue;
+        const is_header = license_col == null;
+        var path: []const u8 = "";
+        var spdx: []const u8 = "";
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        var i: usize = 0;
+        while (cols.next()) |col| : (i += 1) {
+            if (is_header) {
+                if (std.mem.eql(u8, col, "local_path")) path_col = i;
+                if (std.mem.eql(u8, col, "license")) license_col = i;
+            } else {
+                if (i == path_col.?) path = col;
+                if (i == license_col.?) spdx = col;
+            }
+        }
+        if (is_header) {
+            if (path_col != null and license_col != null) continue;
+            return out.add("the first line of {s} must name the columns local_path and license", .{PROVENANCE_FILE});
+        }
+        const set = ownLicenses(spdx) orelse {
+            try out.add("{s} has the license '{s}' for {s}, which our packages may not have", .{ PROVENANCE_FILE, spdx, path });
+            continue;
+        };
+        for (has, 0..) |*first, n| if (set & ownBit(n) != 0 and first.* == null) {
+            first.* = path;
+        };
+    }
+}
+
+/// The one owner of the license rule for our own packages. The licenses of the files of a package must be the
+/// ones in `package.license`, and the package must have the text of each one that is not Apache-2.0, in a NOTICE
+/// or LICENSE file that a fetch by Zig keeps.
+///
+/// A file counts with its SPDX line, with a license text in a NOTICE or LICENSE file, and with its row in
+/// PROVENANCE.tsv. Code of somebody else that says nothing about it cannot be found here.
+///
+/// `tree` is the report on the files that ship. They can hold other packages too, as the source archive of qpk
+/// does, so only the findings below `dir.path` count. `dir` is open on the same files of the package.
+pub fn checkOwnPackage(
+    a: Allocator,
+    dir: *const store.Dir,
+    package_name: []const u8,
+    tree: *const LicenseReport,
+) (DeclaredError || error{InvalidAdapter})!OwnReport {
+    var out: OwnReport = .{ .allocator = a };
+    errdefer out.deinit();
+
+    const provenance = try readOwnFile(a, dir, PROVENANCE_FILE, MANIFEST_MAX_BYTES);
+    defer if (provenance) |text| a.free(text);
+
+    var zon: ?adapter.ZigZonMeta = null;
+    defer if (zon) |*z| z.deinit(a);
+    if (try readOwnFile(a, dir, "build.zig.zon", MANIFEST_MAX_BYTES)) |text| {
+        defer a.free(text);
+        zon = adapter.parseZigZon(a, text) catch |err| {
+            if (err != error.OutOfMemory) std.debug.print("qpk: {s}: build.zig.zon is not valid\n", .{package_name});
+            return err;
+        };
+    }
+
+    var declared: OwnSet = 0;
+    var texts: OwnSet = 0;
+    // For each license, the first file that has it.
+    var has: [OWN_LICENSES.len]?[]const u8 = @splat(null);
+    for (tree.findings.items) |f| {
+        if (f.waived) continue;
+        if (!std.mem.startsWith(u8, f.path, dir.path) or f.path.len <= dir.path.len or f.path[dir.path.len] != '/') continue;
+        const rel = f.path[dir.path.len + 1 ..];
+        const set = ownLicenses(f.spdx) orelse {
+            try out.add("{s} has the license '{s}', which our packages may not have", .{ rel, f.spdx });
+            continue;
+        };
+        if (std.mem.eql(u8, rel, manifest.MANIFEST_FILE)) {
+            declared = set;
+            continue;
+        }
+        for (&has, 0..) |*first, i| if (set & ownBit(i) != 0 and first.* == null) {
+            first.* = rel;
+        };
+        const base = std.fs.path.basename(rel);
+        if (!isLicenseFileName(base) and !isNoticeFileName(base)) continue;
+        if (zon) |*z| if (!z.keeps(rel)) {
+            try out.add("{s} is not in .paths of build.zig.zon, so a fetch by Zig drops it", .{rel});
+            continue;
+        };
+        const text = (try readOwnFile(a, dir, rel, LICENSE_FILE_MAX_BYTES)) orelse continue;
+        defer a.free(text);
+        if (std.mem.indexOf(u8, text, "Copyright") == null) continue;
+        for (OWN_LICENSES, 0..) |lic, i| if (std.mem.indexOf(u8, text, lic.text) != null) {
+            texts |= ownBit(i);
+        };
+    }
+    if (provenance) |text| try addProvenance(&out, text, &has);
+
+    if (declared & ownBit(0) == 0) try out.add("package.license must have {s}, the license of our own code", .{OWN_LICENSES[0].spdx});
+    for (OWN_LICENSES[1..], 1..) |lic, i| {
+        const says = declared & ownBit(i) != 0;
+        if (has[i]) |path| {
+            if (!says) try out.add("{s} has the license {s}, but package.license does not say it", .{ path, lic.spdx });
+        } else if (says) try out.add("package.license says {s}, but no file has it", .{lic.spdx});
+        if ((says or has[i] != null) and texts & ownBit(i) == 0)
+            try out.add("no NOTICE or LICENSE file has the text of {s} with its copyright line", .{lic.spdx});
+    }
+    return out;
+}
+
+/// The rule for a folder that holds one package and nothing else. What the general check refuses is a problem too.
+pub fn checkOwnFolder(
+    a: Allocator,
+    dir: *const store.Dir,
+    package_name: []const u8,
+) (DeclaredError || error{ LicenseAccountingMismatch, InvalidAdapter })!OwnReport {
+    var tree = try checkPackageTree(a, dir, null, .{ .package_name = package_name });
+    defer tree.deinit();
+    var out = try checkOwnPackage(a, dir, package_name, &tree);
+    errdefer out.deinit();
+    if (tree.blocked) try out.add("{s}: {s}", .{ tree.block_path.?, tree.block_reason.? });
+    return out;
+}
+
+test "#2459: in an archive with other packages, only the files of the package count, with its waivers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture = "// " ++ MARKER_ASCII ++ " GPL-3.0-only\n";
+    try tmp.dir.createDirPath(io, "packages/demo");
+    try tmp.dir.createDirPath(io, "packages/demo-more");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/quickpack.yaml", .data = "package:\n  name: demo\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/fixture.zig", .data = fixture });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo-more/lib.zig", .data = "// " ++ MARKER_ASCII ++ " MIT\n" });
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const own = try std.fmt.allocPrint(a, "{s}/packages/demo", .{root});
+    defer a.free(own);
+    var archive = try store.Dir.openPath(a, root);
+    defer archive.close();
+    var dir = try store.Dir.openPath(a, own);
+    defer dir.close();
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture, &digest, .{});
+    var policy: LicensePolicy = .{};
+    defer policy.deinit(a);
+    // A waiver names the file from the top of the archive.
+    try policy.waive.append(a, .{
+        .package = try a.dupe(u8, "demo"),
+        .path = try a.dupe(u8, "packages/demo/fixture.zig"),
+        .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
+        .reason = try a.dupe(u8, "fixture"),
+    });
+    for ([_]?*const LicensePolicy{ &policy, null }, [_]usize{ 0, 1 }) |p, problems| {
+        var tree = try checkPackageTree(a, &archive, p, .{ .package_name = "demo" });
+        defer tree.deinit();
+        var got = try checkOwnPackage(a, &dir, "demo", &tree);
+        defer got.deinit();
+        try std.testing.expectEqual(problems, got.problems.items.len);
+    }
+}
+
+test "#2459: checkOwnPackage compares the files, package.license and the NOTICE" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const mit = "Third-party code\nCopyright (c) 2026 Example\nLicensed under the MIT License.\n\n" ++
+        "Permission is hereby granted, free of charge, to any person obtaining a copy\nof this software, without restriction.\n";
+    const bsd = "Copyright (c) 2026 Example\nRedistribution and use in source and binary forms, with or without modification,\n" ++
+        "are permitted.\n* Neither the name of the copyright holder may be used.\n";
+    const mit_line = "// " ++ MARKER_ASCII ++ " MIT\n";
+    const header = "local_path\tsource_repo\tcommit_sha\tsource_path\tlicense\tsha256\n";
+    const Case = struct {
+        name: []const u8,
+        license: []const u8 = "Apache-2.0",
+        source: []const u8 = "// " ++ MARKER_ASCII ++ " Apache-2.0\n",
+        notice: []const u8 = "",
+        provenance: []const u8 = "",
+        paths: []const u8 = "\"\"",
+        /// A part of the message of each problem, in order.
+        want: []const []const u8 = &.{},
+    };
+    const cases = [_]Case{
+        .{ .name = "only our own code" },
+        .{ .name = "all right with MIT", .license = "Apache-2.0 AND MIT", .source = mit_line, .notice = mit },
+        .{ .name = "three licenses", .license = "Apache-2.0 AND MIT AND BSD-3-Clause", .notice = mit ++ bsd },
+        .{
+            // quickgroup-common, qs_nonfinite, quickquant: once the file says it.
+            .name = "a file with MIT and nothing else",
+            .source = mit_line,
+            .want = &.{ "src/lib.zig has the license MIT", "no NOTICE or LICENSE file has the text of MIT" },
+        },
+        .{
+            // The six quickgroup-rdna packages, quickformats, quickdraft.
+            .name = "a NOTICE with MIT that package.license does not say",
+            .notice = mit,
+            .want = &.{"NOTICE has the license MIT, but package.license does not say it"},
+        },
+        .{
+            // quickmlx.
+            .name = "a NOTICE with BSD that package.license does not say",
+            .license = "Apache-2.0 AND MIT",
+            .notice = mit ++ bsd,
+            .want = &.{"NOTICE has the license BSD-3-Clause, but package.license does not say it"},
+        },
+        .{
+            .name = "package.license says more than the files",
+            .license = "Apache-2.0 AND MIT",
+            .want = &.{ "package.license says MIT, but no file has it", "no NOTICE or LICENSE file has the text of MIT" },
+        },
+        .{
+            .name = "a NOTICE that only names the license",
+            .license = "Apache-2.0 AND MIT",
+            .notice = "Copyright (c) 2026 Example\nLicensed under the MIT License. The text is in another package.\n",
+            .want = &.{"no NOTICE or LICENSE file has the text of MIT"},
+        },
+        .{
+            .name = "a NOTICE without a copyright line",
+            .license = "Apache-2.0 AND MIT",
+            .notice = "Permission is hereby granted, free of charge, to any person obtaining a copy, without restriction.\n",
+            .want = &.{"no NOTICE or LICENSE file has the text of MIT"},
+        },
+        .{
+            .name = "a fetch by Zig drops the NOTICE",
+            .license = "Apache-2.0 AND MIT",
+            .notice = mit,
+            .paths = "\"src\", \"build.zig.zon\"",
+            .want = &.{ "NOTICE is not in .paths", "no NOTICE or LICENSE file has the text of MIT" },
+        },
+        .{ .name = "the NOTICE is in .paths", .license = "Apache-2.0 AND MIT", .notice = mit, .paths = "\"src\", \"NOTICE\"" },
+        .{
+            // quickgroup-rdna-drafter and -sampling: no file there has an MIT line.
+            .name = "only PROVENANCE.tsv says MIT",
+            .provenance = "# a comment\n" ++ header ++ "src/lib.zig\ta/b\t0\tx.s\tMIT\t0\n",
+            .want = &.{ "src/lib.zig has the license MIT", "no NOTICE or LICENSE file has the text of MIT" },
+        },
+        .{
+            .name = "a license in PROVENANCE.tsv that we do not allow",
+            .provenance = header ++ "src/lib.zig\ta/b\t0\tx.s\tISC\t0\n",
+            .want = &.{"PROVENANCE.tsv has the license 'ISC' for src/lib.zig"},
+        },
+        .{
+            .name = "PROVENANCE.tsv without its columns",
+            .provenance = "src/lib.zig\tMIT\n",
+            .want = &.{"must name the columns"},
+        },
+        .{ .name = "a license that we do not allow", .source = "// " ++ MARKER_ASCII ++ " ISC\n", .want = &.{"src/lib.zig has the license 'ISC'"} },
+        .{ .name = "a choice", .source = "// " ++ MARKER_ASCII ++ " MIT OR Apache-2.0\n", .want = &.{"'MIT OR Apache-2.0'"} },
+        .{
+            .name = "package.license without our own",
+            .license = "MIT",
+            .notice = mit,
+            .want = &.{"package.license must have Apache-2.0"},
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "src");
+        const yaml = try std.fmt.allocPrint(a, "package:\n  name: demo\n  license: {s}\n", .{case.license});
+        defer a.free(yaml);
+        const zon = try std.mem.concat(a, u8, &.{ ".{ .name = .demo, .paths = .{ ", case.paths, " } }\n" });
+        defer a.free(zon);
+        try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml });
+        try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = zon });
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.zig", .data = case.source });
+        if (case.notice.len > 0) try tmp.dir.writeFile(io, .{ .sub_path = "NOTICE", .data = case.notice });
+        if (case.provenance.len > 0) try tmp.dir.writeFile(io, .{ .sub_path = PROVENANCE_FILE, .data = case.provenance });
+        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer a.free(root);
+        var dir = try store.Dir.openPath(a, root);
+        defer dir.close();
+        var got = try checkOwnFolder(a, &dir, "demo");
+        defer got.deinit();
+        errdefer for (got.problems.items) |p| std.debug.print("got: {s}\n", .{p});
+        try std.testing.expectEqual(case.want.len, got.problems.items.len);
+        for (case.want, got.problems.items) |want, problem| {
+            try std.testing.expect(std.mem.indexOf(u8, problem, want) != null);
+        }
+    }
+}
+
+test "#2459: isOwnDeclaration takes only Apache-2.0, alone or joined with our other licenses" {
+    for ([_][]const u8{ "Apache-2.0", "Apache-2.0 AND MIT", "Apache-2.0 AND MIT AND BSD-3-Clause", "Apache-2.0 AND PSF-2.0" }) |ok|
+        try std.testing.expect(isOwnDeclaration(ok));
+    for ([_][]const u8{ "", "MIT", "Apache-2.0 OR MIT", "Apache-2.0 AND GPL-3.0", "Apache-2.0 AND MIT AND GPL-3.0", "Apache-2.0 AND", "apache-2.0" }) |bad|
+        try std.testing.expect(!isOwnDeclaration(bad));
+}
+
+test "error-path: checkOwnPackage, checkOwnFolder, readOwnFile, addProvenance" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: demo\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = .demo, .paths = .{ \"src\", \"NOTICE\" } }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.zig", .data = "// " ++ MARKER_ASCII ++ " ISC\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "NOTICE", .data = "Copyright Example\nMIT License\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = PROVENANCE_FILE, .data = "local_path\tlicense\na.s\tISC\n" });
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    var dir = try store.Dir.openPath(std.testing.allocator, root);
+    defer dir.close();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, d: *const store.Dir) !void {
+            var got = try checkOwnFolder(a, d, "demo");
+            defer got.deinit();
+            try std.testing.expectEqual(@as(usize, 4), got.problems.items.len);
+            var tree = try checkPackageTree(a, d, null, .{ .package_name = "demo" });
+            defer tree.deinit();
+            var same = try checkOwnPackage(a, d, "demo", &tree);
+            defer same.deinit();
+            try std.testing.expectEqual(@as(usize, 4), same.problems.items.len);
+
+            const text = (try readOwnFile(a, d, PROVENANCE_FILE, MANIFEST_MAX_BYTES)).?;
+            defer a.free(text);
+            var out: OwnReport = .{ .allocator = a };
+            defer out.deinit();
+            var has: [OWN_LICENSES.len]?[]const u8 = @splat(null);
+            try addProvenance(&out, text, &has);
+            try std.testing.expectEqual(@as(usize, 1), out.problems.items.len);
+        }
+    }.body, .{&dir});
+    try std.testing.expect(runs >= 2);
+
+    // A build.zig.zon that does not parse is an error: without it nobody knows what a fetch by Zig keeps.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = " });
+    try std.testing.expectError(error.InvalidAdapter, checkOwnFolder(std.testing.allocator, &dir, "demo"));
+    try tmp.dir.deleteFile(io, "build.zig.zon");
+
+    // A folder in the place of the file is an error, not "no file".
+    try tmp.dir.deleteFile(io, PROVENANCE_FILE);
+    try tmp.dir.createDirPath(io, PROVENANCE_FILE);
+    try std.testing.expectError(error.UnreadableRootLicense, checkOwnFolder(std.testing.allocator, &dir, "demo"));
 }
 
 // ── Declared-License Reader (root-only, never blocks, fails on unreadable root) ──
