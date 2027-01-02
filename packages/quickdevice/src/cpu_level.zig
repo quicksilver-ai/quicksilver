@@ -8,7 +8,7 @@ const builtin = @import("builtin");
 pub const X86Level = enum { x86_64, x86_64_v2, x86_64_v3, x86_64_v4 };
 
 /// The registers that name the features. A CPUID leaf that the processor does not have is 0.
-pub const Registers = struct {
+pub const Registers = packed struct(u128) {
     leaf1_ecx: u32 = 0,
     leaf7_ebx: u32 = 0,
     extended1_ecx: u32 = 0,
@@ -16,15 +16,11 @@ pub const Registers = struct {
     xcr0: u32 = 0,
 
     fn has(self: Registers, need: Registers) bool {
-        inline for (register_names) |name| {
-            const mask = @field(need, name);
-            if (@field(self, name) & mask != mask) return false;
-        }
-        return true;
+        const have: u128 = @bitCast(self);
+        const mask: u128 = @bitCast(need);
+        return have & mask == mask;
     }
 };
-
-const register_names = @typeInfo(Registers).@"struct".field_names;
 
 const OSXSAVE: u32 = 1 << 27;
 
@@ -106,25 +102,22 @@ fn readXcr0() u32 {
 }
 
 test "cpu_level: a processor has a level only with every feature of it and of the levels below" {
-    var registers: Registers = .{};
+    var all: u128 = 0;
     var below: X86Level = .x86_64;
-    try std.testing.expectEqual(below, levelOf(registers));
+    try std.testing.expectEqual(below, levelOf(.{}));
     for (steps) |step| {
-        inline for (register_names) |name| @field(registers, name) |= @field(step.adds, name);
-        try std.testing.expectEqual(step.level, levelOf(registers));
-        inline for (register_names) |name| {
-            for (0..32) |bit| {
-                const mask = @as(u32, 1) << @intCast(bit);
-                if (@field(step.adds, name) & mask == 0) continue;
-                var less = registers;
-                @field(less, name) &= ~mask;
-                try std.testing.expectEqual(below, levelOf(less));
-            }
+        const adds: u128 = @bitCast(step.adds);
+        all |= adds;
+        try std.testing.expectEqual(step.level, levelOf(@bitCast(all)));
+        for (0..128) |bit| {
+            const mask = @as(u128, 1) << @intCast(bit);
+            if (adds & mask != 0) try std.testing.expectEqual(below, levelOf(@bitCast(all & ~mask)));
         }
         below = step.level;
     }
 
     // All of v3 and v4, without one feature of v2.
+    var registers: Registers = @bitCast(all);
     registers.extended1_ecx &= ~@as(u32, 1);
     try std.testing.expectEqual(X86Level.x86_64, levelOf(registers));
 }
