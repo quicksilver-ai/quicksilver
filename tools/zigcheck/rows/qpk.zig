@@ -133,6 +133,8 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/lock_reader.zig" },
             .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReader" },
             .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReaderPolicy" },
+            // It reads its own new text back before the text becomes `quickpack.lock` (#2362).
+            .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.fileTextAlloc" },
         },
         .include_tests = false,
         .rule = .{
@@ -1325,6 +1327,9 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
         \\        _ = bytes;
         \\        _ = rewrite;
         \\    }
+        \\    pub fn fileTextAlloc(a: anytype, bytes: []const u8) !void {
+        \\        return decodeForReaderPolicy(a, bytes, false);
+        \\    }
         \\};
         \\
     ;
@@ -1396,6 +1401,7 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
             \\    pub fn sneaky(a: anytype, bytes: []const u8) !void {
             \\        _ = try Lockfile.decodeForReader(a, bytes);
             \\    }
+            \\    pub fn fileTextAlloc() void {}
             \\};
             \\
         ;

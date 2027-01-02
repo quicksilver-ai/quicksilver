@@ -224,14 +224,14 @@ const ReadsAs = struct {
     }
 };
 
-/// `refused` is the error for data that `parseConfigYaml` would not read back.
-fn writeConfig(a: Allocator, update: *const user_file.Update, data: *const ConfigData, refused: Error) Error!void {
+/// `InvalidConfigValue`: `parseConfigYaml` would not read `data` back.
+fn writeConfig(a: Allocator, update: *const user_file.Update, data: *const ConfigData) Error!void {
     const yaml = try serializeConfigYamlAlloc(a, data);
     defer a.free(yaml);
     update.write(a, yaml, ReadsAs{ .want = data }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.IoFailed => error.IoFailed,
-        error.ReadsDifferently, error.TooLarge => refused,
+        error.ReadsDifferently, error.TooLarge => error.InvalidConfigValue,
     };
 }
 
@@ -288,7 +288,7 @@ pub fn setKey(
         },
         .publish_sign => data.sign = parseBoolValue(text).?,
     }
-    try writeConfig(a, &update, &data, error.InvalidConfigValue);
+    try writeConfig(a, &update, &data);
 }
 
 pub fn unsetKey(
@@ -326,7 +326,7 @@ pub fn unsetKey(
             }
         },
     }
-    if (changed) try writeConfig(a, &update, &data, error.InvalidConfigFile);
+    if (changed) try writeConfig(a, &update, &data);
     return changed;
 }
 
@@ -460,7 +460,7 @@ test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOption
             {
                 var update = try user_file.Update.begin(alloc, std.fs.path.dirname(gp).?, CONFIG_FILE_NAME, MAX_CONFIG_BYTES);
                 defer update.end();
-                try writeConfig(alloc, &update, &d, error.InvalidConfigFile);
+                try writeConfig(alloc, &update, &d);
             }
             var d2 = try loadConfigFile(alloc, gp);
             defer d2.deinit(alloc);
@@ -549,7 +549,7 @@ test "qpk config set and unset wait for a command that changes the same file" {
         std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
         const waited = !other.done.load(.acquire);
         const held: ConfigData = .{ .signing_key = @constCast("/k"), .sign = if (value == null) true else null };
-        const written = writeConfig(a, &update, &held, error.InvalidConfigFile);
+        const written = writeConfig(a, &update, &held);
         update.end();
         thread.join();
         try written;
