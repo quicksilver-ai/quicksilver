@@ -138,6 +138,11 @@ jobs:
       - if: ${{ !cancelled() }}
         working-directory: packages/quickpack
         run: zig build fault-cli
+      # As in a release. Debug uses another backend of the compiler.
+      - if: ${{ !cancelled() }}
+        run: |
+          zig build qpk quickdevice -Dprecompile-metal=false -Doptimize=ReleaseFast
+          zig-out/bin/qpk --version
 
   source-packages:
     if: inputs.source_packages
