@@ -1,6 +1,6 @@
 .{
     .name = .quickgroup_rdna_drafter,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x71478b1372e44295,
     .minimum_zig_version = "0.17.1",
     .paths = .{""},
