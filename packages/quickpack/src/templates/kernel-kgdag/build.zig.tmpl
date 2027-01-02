@@ -20,8 +20,8 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{ .root_source_file = b.path("src/gen.zig"), .target = target, .imports = imports }),
     });
     for ([_]struct { []const u8, std.Build.LazyPath }{
-        .{ "fusion/map_core.qkh.hpp", quicksilver.path("packages/groups/fusion/kernels/map_core.qkh.hpp") },
-        .{ "fusion/smoke_bf16_hooks.qkh.hpp", quicksilver.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") },
+        .{ "fusion/map_core.qkh.hpp", quicksilver.path("packages/quickgroup-fusion/kernels/map_core.qkh.hpp") },
+        .{ "fusion/smoke_bf16_hooks.qkh.hpp", quicksilver.path("packages/quickgroup-fusion/kernels/smoke_bf16_hooks.qkh.hpp") },
         .{ "kernels/scale.qkh.hpp", b.path("kernels/scale.qkh.hpp") },
     }) |file| gen.root_module.addAnonymousImport(file[0], .{ .root_source_file = file[1] });
     const metal_source = b.addRunArtifact(gen).addOutputFileArg("scale.metal");

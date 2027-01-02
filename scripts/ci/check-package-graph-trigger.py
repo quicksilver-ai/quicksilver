@@ -21,7 +21,7 @@ Triggers E1-E4 when ANY of the following holds:
      - `tests/consumer/**`
   2. File-lifecycle rule: a `.zig` file under a package root (`packages/**`) is added, deleted, or renamed.
   3. Import rule: an added (`+`) or removed (`-`) diff line in any `.zig` file under a package
-     root or `src/**` contains a non-relative `@import("...")` (i.e. target does not end with `.zig`).
+     root contains a non-relative `@import("...")` (i.e. target does not end with `.zig`).
 
 The package roots come from `tools/zigcheck/roots.tsv`, the table that zigcheck and the Zig checks read.
 """
@@ -54,7 +54,6 @@ EXACT_FILES = {
     "tools/zigcheck/roots.tsv",
 }
 
-CORE_SOURCE_ROOT = "src"
 PACKAGE_ROOTS = repo_roots.package_roots()
 
 
@@ -83,7 +82,7 @@ def path_matches_dep_fact(path: str) -> bool:
 
 
 def is_tracked_zig_source(path: str) -> bool:
-    return path.endswith(".zig") and under_any(path, PACKAGE_ROOTS + (CORE_SOURCE_ROOT,))
+    return path.endswith(".zig") and under_any(path, PACKAGE_ROOTS)
 
 
 def line_has_non_relative_import(line: str) -> bool:
@@ -158,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     ns_out = git_capture(args.repo, ["diff", "--name-status", f"{args.base}...{args.head}"])
-    diff_out = git_capture(args.repo, ["diff", "-U0", f"{args.base}...{args.head}", "--", *PACKAGE_ROOTS, CORE_SOURCE_ROOT])
+    diff_out = git_capture(args.repo, ["diff", "-U0", f"{args.base}...{args.head}", "--", *PACKAGE_ROOTS])
     should_run, reasons = evaluate_diff(ns_out.splitlines(), diff_out)
 
     val = "true" if should_run else "false"

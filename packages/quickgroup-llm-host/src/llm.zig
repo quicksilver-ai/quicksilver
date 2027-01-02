@@ -121,7 +121,7 @@ fn rmsNormResidualDims(
     };
 }
 
-/// Argument contract for `rmsNormResidual` (`packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp`):
+/// Argument contract for `rmsNormResidual` (`packages/quickgroup-llm/kernels/llm_transcendental_core.qkh.hpp`):
 /// - `x_out` is `buffer_rw` (stores `xo[h]` then loads `xo[h]`) with `in_place_with = .x`.
 /// - `normed` is `buffer_wo` (stores `no[h]` only, never loads it).
 /// - `weight` is optional, `row_contiguous` on `.metal` (reads `w[h]`), with `extent = .at_least`.

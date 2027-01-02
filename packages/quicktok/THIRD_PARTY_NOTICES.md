@@ -1,6 +1,6 @@
 # Third-Party Software Notices
 
-Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.0**.
+Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.2**.
 
 ## Summary
 

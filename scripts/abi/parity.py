@@ -46,7 +46,7 @@ HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
 ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
 # Zig names a test by the path of its file below the test root, gpu_tests.zig. scripts/ci/test-run-gpu-tests.py has the same
 # pattern and checks that the two are equal.
-GPU_TEST_NAME_RE = re.compile(r'(src\.gpu_tests\.\w+|packages\.(?:[\w-]+\.)+test\.gpu\.\w+)\.test\.(.+)')
+GPU_TEST_NAME_RE = re.compile(r'(packages\.quicksilver-core\.gpu_tests\.\w+|packages\.(?:[\w-]+\.)+test\.gpu\.\w+)\.test\.(.+)')
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -318,7 +318,7 @@ def load_host_dependent(path=HOST_DEPENDENT):
             fail(f'{rid}: duplicate gpu_test entry')
         named = GPU_TEST_NAME_RE.fullmatch(rid)
         if not named:
-            fail(f'{rid}: gpu_test id must start with src.gpu_tests.<area>.test. or packages.<package>.test.gpu.<area>.test.')
+            fail(f'{rid}: gpu_test id must start with packages.quicksilver-core.gpu_tests.<area>.test. or packages.<package>.test.gpu.<area>.test.')
         module, test_name = named.groups()
         src_path = root / (module.replace('.', '/') + '.zig')
         if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
@@ -1509,7 +1509,7 @@ def selftest():
             ('gpu_test non-family device', hdr + f'gpu_test\t{valid_gpu_test}\tnot-paravirtual\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test paravirtual device', hdr + f'gpu_test\t{valid_gpu_test}\tApple Paravirtual device\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test bad remover', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t667\n', 'gpu_test remover must be an issue #N'),
-            ('gpu_test unknown test', hdr + 'gpu_test\tpackages.groups.ops.test.gpu.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
+            ('gpu_test unknown test', hdr + 'gpu_test\tpackages.quickgroup-ops.test.gpu.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
             ('gpu_test duplicate', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\ngpu_test\t{valid_gpu_test}\tM5\t#667\n', 'duplicate gpu_test entry'),
             ('crlf', (hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').replace('\n', '\r\n'), 'no \\r'),
             ('wrong header', 'id\tdevice\tremover\n', 'the header must be'),

@@ -19,9 +19,9 @@
 #      HSACOs directly under outer `timeout` with zero package installs or compilation on the box.
 #
 # Batch-1 kernels:
-#   - `k_qsa_samp_topk`        (`packages/groups/rdna_sampling/kernels/gfx1151/qsa_samp_topk.s`)
-#   - `qs_fmt_quant_q8_1_f32`  (`packages/groups/formats/kernels/qs_formats_quant.qk.hpp`)
-#   - `k_qsa_topk`             (`packages/groups/rdna_attn/kernels/gfx1151/qsa_topk.s`)
+#   - `k_qsa_samp_topk`        (`packages/quickgroup-rdna-sampling/kernels/gfx1151/qsa_samp_topk.s`)
+#   - `qs_fmt_quant_q8_1_f32`  (`packages/quickgroup-formats/kernels/qs_formats_quant.qk.hpp`)
+#   - `k_qsa_topk`             (`packages/quickgroup-rdna-attn/kernels/gfx1151/qsa_topk.s`)
 #
 # Hang safety (two layers):
 #   1. Inner per-dispatch timeout inside `qs-rdna-hsa-parity` (`DISPATCH_TIMEOUT_NS = 10s` in
@@ -256,10 +256,10 @@ parse_args() {
     PREFLIGHT_FILE="${OUT_DIR}/preflight.txt"
     SUMMARY_LOG="${OUT_DIR}/summary.log"
 
-    RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/groups/common/include"
-    SAMP_TOPK_SRC="${ROOT_DIR}/packages/groups/rdna_sampling/kernels/${CHIP}/qsa_samp_topk.s"
-    Q8_SRC="${ROOT_DIR}/packages/groups/formats/kernels/qs_formats_quant.qk.hpp"
-    ATTN_TOPK_SRC="${ROOT_DIR}/packages/groups/rdna_attn/kernels/${CHIP}/qsa_topk.s"
+    RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/quickgroup-common/include"
+    SAMP_TOPK_SRC="${ROOT_DIR}/packages/quickgroup-rdna-sampling/kernels/${CHIP}/qsa_samp_topk.s"
+    Q8_SRC="${ROOT_DIR}/packages/quickgroup-formats/kernels/qs_formats_quant.qk.hpp"
+    ATTN_TOPK_SRC="${ROOT_DIR}/packages/quickgroup-rdna-attn/kernels/${CHIP}/qsa_topk.s"
     SCRIPT_SHA256="$(file_sha256 "$SCRIPT_PATH")"
     CLANG_VER="prebuilt"
 }
@@ -489,8 +489,8 @@ build_batch_hsacos() {
     SAMP_TOPK_WRONG_SHA="$(file_sha256 "${target_dir}/samp_topk_wrong.hsaco")"
 
     # 2. Compile qs_fmt_quant_q8_1_f32 (real + 1-line planted wrong copy that zeroes block sum hdr[1]).
-    # Read single-owner precise flags from `packages/groups/common/math-mode-args.tsv` (#520 MM-3).
-    local mm_tsv="${ROOT_DIR}/packages/groups/common/math-mode-args.tsv"
+    # Read single-owner precise flags from `packages/quickgroup-common/math-mode-args.tsv` (#520 MM-3).
+    local mm_tsv="${ROOT_DIR}/packages/quickgroup-common/math-mode-args.tsv"
     if [ ! -f "$mm_tsv" ]; then
         echo "[run-rdna-hsa-parity] ERROR: missing single-owner math-mode args file: ${mm_tsv}" >&2
         exit 1
@@ -561,7 +561,7 @@ build_batch_hsacos() {
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
         -std=c++14 -O2 "${precise_mm_flags[@]}" \
-        -I"$staged_inc_dir" -I"${ROOT_DIR}/packages/groups/formats/kernels" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
+        -I"$staged_inc_dir" -I"${ROOT_DIR}/packages/quickgroup-formats/kernels" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
     Q8_WRONG_SHA="$(file_sha256 "${target_dir}/q8_wrong.hsaco")"
 
     # 3. Assemble k_qsa_topk (real + 1-instruction planted wrong copy omitting OKEY negative-float inversion).

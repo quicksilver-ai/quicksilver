@@ -39,8 +39,8 @@ Before any full benchmark sweep, run these on the target GPU:
 2. **Alternating requests (short, long, short) in one server.** This catches stale state (KV cache, recurrent state, drafter state) that leaks across slot reuse and regime changes.
 3. **Speculative decoding parity, including 0-accept rounds.** Greedy output with drafting on must be bit-identical to drafting off in every round: 0 accepted, some accepted, all accepted, stop on EOS.
 4. **No compile after load.** Across cold and warm requests:
-   - `rt_jit == 0`: no run-time shader compile. Count it with `Device.markRuntimeCompiles` and `Device.runtimeCompileCountForNames` (`src/device.zig`).
-   - No late function-constant prewarm: every specialized pipeline that a request uses was built at load. Request paths use `PipelineCache.requireBundleFc` or `quickgroup_fusion.params.requireAndBindSpecialized`, which fail closed with `PipelineNotPrepared` on a miss (`src/device.zig`, `packages/groups/fusion/src/params.zig`).
+   - `rt_jit == 0`: no run-time shader compile. Count it with `Device.markRuntimeCompiles` and `Device.runtimeCompileCountForNames` (`packages/quicksilver-core/device.zig`).
+   - No late function-constant prewarm: every specialized pipeline that a request uses was built at load. Request paths use `PipelineCache.requireBundleFc` or `quickgroup_fusion.params.requireAndBindSpecialized`, which fail closed with `PipelineNotPrepared` on a miss (`packages/quicksilver-core/device.zig`, `packages/quickgroup-fusion/src/params.zig`).
 
 ## 4. Multi-shape speed gate
 

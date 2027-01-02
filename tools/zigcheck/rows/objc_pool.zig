@@ -33,7 +33,7 @@ pub const rows = [_]Row{
                 },
                 .owner_rows = &.{
                     .{
-                        .path = "src/backend/metal.zig",
+                        .path = "packages/quicksilver-core/backend/metal.zig",
                         .decl = "c_raw",
                         .prefixes = &.{
                             "qs_metal_",
@@ -51,7 +51,7 @@ pub const rows = [_]Row{
                         .forbid_pub_container = true,
                     },
                     .{
-                        .path = "src/backend/metal.zig",
+                        .path = "packages/quicksilver-core/backend/metal.zig",
                         .decl = "c_raw_probes",
                         .prefixes = &.{
                             "qs_metal_",
@@ -108,13 +108,13 @@ pub const rows = [_]Row{
         // and `c_ffi` identifiers to their own declarations and `objc_pool.Caller` instantiations.
         .id = "OBJC-POOL-3",
         .added_by = "objc-pool-906",
-        .scope = &.{ "src/backend/metal.zig", "packages/quickdevice/src/observe.zig" },
+        .scope = &.{ "packages/quicksilver-core/backend/metal.zig", "packages/quickdevice/src/observe.zig" },
         .owners = &.{
-            .{ .path = "src/backend/metal.zig", .decl = "c_raw" },
-            .{ .path = "src/backend/metal.zig", .decl = "c_raw_probes" },
-            .{ .path = "src/backend/metal.zig", .decl = "C" },
-            .{ .path = "src/backend/metal.zig", .decl = "CP" },
-            .{ .path = "src/backend/metal.zig", .decl = "CP_measure" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .decl = "c_raw" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .decl = "c_raw_probes" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .decl = "C" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .decl = "CP" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .decl = "CP_measure" },
             .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi" },
             .{ .path = "packages/quickdevice/src/observe.zig", .decl = "C" },
         },
@@ -154,8 +154,8 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
             .{ .path = "src/other.zig", .src = "pub fn f() *const anyopaque { return @extern(*const anyopaque, .{ .name = \"qs_buffer_alloc\" }); }\n" },
             .{ .path = "src/other.zig", .src = "test \"t\" { _ = @extern(*const anyopaque, .{ .name = \"qd_observe\" }); }\n" },
             .{ .path = "src/other.zig", .src = "extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque;\n" },
-            .{ .path = "src/backend/metal.zig", .src = "extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque;\n" },
-            .{ .path = "src/backend/metal.zig", .src = "pub const c_raw = struct { pub extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };\n" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .src = "extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque;\n" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .src = "pub const c_raw = struct { pub extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };\n" },
             .{ .path = "packages/quickdevice/src/observe.zig", .src = "pub const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
             .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { pub extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
             .{ .path = "src/other.zig", .src = "pub fn f(comptime n: []const u8) *const anyopaque { return @extern(*const anyopaque, .{ .name = n }); }\n" },
@@ -188,7 +188,7 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
         defer rep.deinit(a);
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
-        try zc.rules.checkBytes(a, "src/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "packages/quickdevice/src/observe.zig", green_obs, &single, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "packages/quickdevice/src/objc_pool.zig", green_pool, &single, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "src/other.zig", green_unrelated, &single, NO_ALLOW, &st, &rep);
@@ -216,7 +216,7 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
         };
         for (red_cases) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "src/backend/metal.zig", src, &single, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/quicksilver-core/backend/metal.zig", src, &single, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-2"));
         }
@@ -232,7 +232,7 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
             \\
         ;
         try expectCleanParse(a, green_src);
-        var rep = try zc.checkSource(a, "src/backend/metal.zig", green_src, &single, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quicksilver-core/backend/metal.zig", green_src, &single, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
@@ -244,9 +244,9 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
         const single = [_]zc.Row{row};
 
         const red_cases = [_]struct { path: []const u8, src: []const u8 }{
-            .{ .path = "src/backend/metal.zig", .src = "const c_raw = struct {};\npub fn f() void { _ = c_raw.qs_buffer_alloc; }\n" },
-            .{ .path = "src/backend/metal.zig", .src = "const c_raw = struct {};\ntest \"t\" { _ = c_raw.qs_buffer_alloc; }\n" },
-            .{ .path = "src/backend/metal.zig", .src = "const c_raw_probes = struct {};\npub fn f() void { _ = c_raw_probes.qs_metal_probe; }\n" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .src = "const c_raw = struct {};\npub fn f() void { _ = c_raw.qs_buffer_alloc; }\n" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .src = "const c_raw = struct {};\ntest \"t\" { _ = c_raw.qs_buffer_alloc; }\n" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig", .src = "const c_raw_probes = struct {};\npub fn f() void { _ = c_raw_probes.qs_metal_probe; }\n" },
             .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct {};\npub fn f() void { _ = c_ffi.qd_observe; }\n" },
             .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct {};\ntest \"t\" { _ = c_ffi.qd_observe; }\n" },
         };
@@ -278,7 +278,7 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
         defer rep.deinit(a);
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
-        try zc.rules.checkBytes(a, "src/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "packages/quickdevice/src/observe.zig", green_obs, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);

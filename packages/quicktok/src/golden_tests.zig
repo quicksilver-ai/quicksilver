@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const quickformats = @import("quickformats");
 const qt = @import("quicktok");
 const opts = @import("quicktok_golden_opts");
 
@@ -148,6 +149,7 @@ test "quicktok golden: full Unicode sweep, D10 refusals, and real HF model repla
         }
     }
 
+    var byte_level: usize = 0;
     for (parsed.value.models) |m| {
         try std.testing.expect(isHex64(m.sha256));
         try std.testing.expect(m.encode_cases.len > 0);
@@ -158,6 +160,15 @@ test "quicktok golden: full Unicode sweep, D10 refusals, and real HF model repla
         const resolved_dir = try resolveModelDirAlloc(gpa, opts.golden_manifest_path, m.model_dir);
         defer gpa.free(resolved_dir);
         try verifyModelDir(io, gpa, m, resolved_dir);
+        {
+            const path = try std.fs.path.join(gpa, &.{ resolved_dir, "tokenizer.json" });
+            defer gpa.free(path);
+            const text = try fsopen.readAlloc(gpa, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 * 1024 * 1024 });
+            defer gpa.free(text);
+            var tok = try qt.Tokenizer.openModelDir(io, gpa, resolved_dir);
+            defer tok.deinit();
+            byte_level += @intFromBool(try sameTokenTexts(gpa, &tok, text));
+        }
 
         // Replay the matching `--vocab-only` GGUF-only directory natively across all targets (#1718).
         const gguf_rel = m.gguf_model_dir orelse return error.TestUnexpectedResult;
@@ -175,6 +186,56 @@ test "quicktok golden: full Unicode sweep, D10 refusals, and real HF model repla
     var tiktoken_tok = try qt.Tokenizer.openModelDir(io, gpa, tiktoken_dir);
     defer tiktoken_tok.deinit();
     try verifyTokenizer(gpa, &tiktoken_tok, tm);
+
+    const ranks_path = try std.fs.path.join(gpa, &.{ tiktoken_dir, "tiktoken.model" });
+    defer gpa.free(ranks_path);
+    const ranks = try fsopen.readAlloc(gpa, fsopen.CWD, ranks_path, .{ .source = .typed, .max_bytes = 64 * 1024 * 1024 });
+    defer gpa.free(ranks);
+    const config_path = try std.fs.path.join(gpa, &.{ tiktoken_dir, "tokenizer_config.json" });
+    defer gpa.free(config_path);
+    const config_text = try fsopen.readAlloc(gpa, fsopen.CWD, config_path, .{ .source = .typed, .max_bytes = 1024 * 1024 });
+    defer gpa.free(config_text);
+    const config = try std.json.parseFromSlice(std.json.Value, gpa, config_text, .{});
+    defer config.deinit();
+    var diag: quickformats.tiktoken.Diag = .{};
+    const text = try quickformats.tiktoken.tokenizerJsonAlloc(gpa, ranks, config.value.object, &diag);
+    defer gpa.free(text);
+    try std.testing.expect(try sameTokenTexts(gpa, &tiktoken_tok, text));
+    // Qwen3, Qwen3.5 and SmolLM2. TinyLlama is SentencePiece.
+    try std.testing.expect(byte_level >= 3);
+}
+
+/// Model engines read the texts of the tokens with quickformats, because they cannot have quicktok (#2414). Both must give
+/// the same bytes for every id. False: the tokenizer is not ByteLevel, and quickformats says so.
+fn sameTokenTexts(gpa: std.mem.Allocator, tok: *const qt.Tokenizer, text: []const u8) !bool {
+    const added = try tok.addedTokensAlloc(gpa);
+    defer gpa.free(added);
+    var rows: usize = tok.vocabSize(true) + 100;
+    for (added) |t| rows = @max(rows, t.id + 1);
+
+    const texts = quickformats.tokenizer_json.tokenTextsAlloc(gpa, text, rows) catch |err| {
+        try std.testing.expectEqual(error.UnsupportedTokenizer, err);
+        try std.testing.expect(tok.meta.decoder_kind != .byte_level);
+        return false;
+    };
+    defer texts.deinit(gpa);
+    var with_text: usize = 0;
+    for (texts.by_id, 0..) |got, id| {
+        errdefer std.debug.print("token {d}\n", .{id});
+        const want = try tok.decodeTokenRawBytesAlloc(gpa, @intCast(id));
+        defer if (want) |w| gpa.free(w);
+        const is_added = for (added) |t| {
+            if (t.id == id) break true;
+        } else false;
+        if (is_added or want == null) {
+            try std.testing.expectEqual(@as(?[]const u8, null), got);
+        } else {
+            try std.testing.expectEqualStrings(want.?, got.?);
+            with_text += 1;
+        }
+    }
+    try std.testing.expect(with_text > 10_000);
+    return true;
 }
 
 /// `m` is a `ModelManifest` or a `TiktokenManifest`.

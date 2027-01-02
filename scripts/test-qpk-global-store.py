@@ -798,13 +798,16 @@ def main() -> int:
                     re.sub(r"(prepared_sha256:\s*sha256-tree-v2:)[0-9a-f]{64}", rf"\g<1>{prep_r1}", lock_r2, count=1)
                 )
                 got, out = install_again(p_r2_tampered)
-                assert got == ["/r2.tar.gz"] and no_record in out, (got, out)
+                # Nothing confirms this lock (#2077), so its digests do not choose files, and the right one comes back.
+                assert got == ["/r2.tar.gz"] and "`prepared_sha256` of 'up' was not what qpk derives" in out, (got, out)
                 assert (p_r2_tampered / artifact).read_text() == "source-r2\n"
                 p_r2_honest = root / "raw-p3"
                 write_url_proj(p_r2_honest, "raw-app", "r2.tar.gz", sha_r2)
                 (p_r2_honest / "quickpack.lock").write_text(lock_r2)
                 got, _ = install_again(p_r2_honest)
                 assert got == [], got
+                # The install also records the build, so compare with the project whose lock nobody changed.
+                assert (p_r2_tampered / "quickpack.lock").read_text() == (p_r2_honest / "quickpack.lock").read_text()
                 assert (p_r2_honest / artifact).read_text() == "source-r2\n"
 
                 # Without a good record, a stored package is downloaded once more, and offline it is used as before.
@@ -1377,6 +1380,23 @@ def main() -> int:
             left = [p for p in proj_deep.joinpath(".qpk-history").iterdir() if p.name.startswith((".trash-", ".tmp-"))]
             assert not left, (case, left)
         print("PASS 22: a package with 64 levels of folders installs and goes away again")
+
+        # ── 23. A package with a file that its owner may not write is not stored, and the install says so ──
+        fixed_pkg = root / "pkg-read-only-file"
+        fixed_pkg.mkdir()
+        (fixed_pkg / "LICENSE").write_text(MIT_LICENSE)
+        (fixed_pkg / "fixed.txt").write_text("fixed\n")
+        (fixed_pkg / "fixed.txt").chmod(0o444)
+        fixed_home = root / "home-read-only-file"
+        proj_fixed = root / "proj-read-only-file"
+        write_project_manifest(proj_fixed, "read-only-file-app", fixed_pkg)
+        r_fixed = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_fixed, make_env(fixed_home))
+        note = ("qpk: note: 'demobuild' was not put into the shared store: it has a file or folder that its owner may not write, "
+                "so an install with --offline cannot take it from there\n")
+        assert r_fixed.stderr.count(note) == 1, r_fixed.stderr
+        fixed_bucket = fixed_home / "store" / "src"
+        assert not fixed_bucket.exists() or not any(fixed_bucket.iterdir()), list(fixed_bucket.iterdir())
+        print("PASS 23: a package that the shared store cannot keep is named")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0

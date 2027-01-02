@@ -185,7 +185,8 @@ jobs:
           export PATH="$zig_dir/zig-x86_64-linux-${ZIG_VER}:$PATH"
           zig version
           scripts/ci/run-test scripts/check-license.sh
-          if grep -rn "@cImport(" src/ packages/ build.zig; then
+          scripts/ci/run-test scripts/test-check-license.sh
+          if grep -rn "@cImport(" packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
@@ -500,7 +501,13 @@ jobs:
           zig build qs-fusion-gen qs-kg-validate
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
           rm -rf "${FUSION_OUT}"
-          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
+          group_args=()
+          for header in packages/quickgroup-*/kernels/*.qkh.hpp; do
+            folder="${header%/kernels/*}"
+            name="${folder#packages/quickgroup-}"
+            group_args+=(--group "${name//-/_}" "$folder" "$header")
+          done
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" "${group_args[@]}"
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
@@ -559,7 +566,7 @@ jobs:
         run: |
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
-            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --allowlist packages/quicksilver-core/gpu_tests_skip_allowlist.txt \
             --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
             --summary-out "$RUNNER_TEMP/gpu-test-hidden-nax-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test-hidden-nax.log"
@@ -664,10 +671,17 @@ jobs:
           skill_out=$(./zig-out/bin/qpk skill print)
           test -n "$skill_out"
           printf '%s\n' "$skill_out" | sed -n '1,5p'
-          ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quicksilver-core/
           ./zig-out/bin/qpk scan packages/quickformats
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
+
+      - name: A project in another repository builds each package
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
+        env:
+          QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
+        run: scripts/ci/run-test scripts/test-qpk-other-repository.py
 
       - name: Heavy macOS `.dylib` Quickpack suites (push or full-scope PR; full Linux suites run on every PR)
         timeout-minutes: 15
@@ -757,7 +771,8 @@ jobs:
         run: |
           test "$(zig version)" = 0.17.1
           scripts/ci/run-test scripts/check-license.sh
-          if grep -rn "@cImport(" src/ packages/ build.zig; then
+          scripts/ci/run-test scripts/test-check-license.sh
+          if grep -rn "@cImport(" packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
@@ -1019,7 +1034,7 @@ jobs:
     name: Quickpack release dry run (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_release == 'true' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-release-linux.tsv
@@ -1059,6 +1074,9 @@ jobs:
           zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
           scripts/ci/run-test scripts/test-qpk-own-archives.sh
+          # Ubuntu 24.04 refuses `unshare` without root, and the next test takes the network away from builds.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          scripts/ci/run-test scripts/test-qpk-other-repository.py
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:quickpack-release-linux --event "${{ github.event_name }}"

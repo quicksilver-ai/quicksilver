@@ -1167,10 +1167,12 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
 test "engine_host: rejects invalid ABI version and size" {
     var bad_ver = fake_engine_table;
     bad_ver.version = 99;
+    var verdict: qe.Verdict = .{};
     try std.testing.expectError(
         error.InvalidEngineAbi,
-        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, null),
+        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, &verdict),
     );
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "wrong size or version") != null);
 
     var bad_sz = fake_engine_table;
     bad_sz.size = 8;
@@ -1517,6 +1519,26 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"message\":\"the loaded model does not support presence_penalty; leave it out or set it to 0\",\"type\":\"invalid_request_error\",\"param\":\"presence_penalty\"") != null);
+    }
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"repetition_penalty\":1.2}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"repetition_penalty\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "set it to 1") != null);
+    }
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logit_bias\":{\"0\":5}}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"logit_bias\"") != null);
+    }
+    // A logit_bias whose biases are all 0 is neutral, so it needs no capability.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logit_bias\":{\"0\":0,\"1\":0.0}}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
     }
 
     // Capability refusal: logprobs unsupported -> 400
@@ -1525,6 +1547,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"logprobs\"") != null);
     }
 
     // Engine busy -> 429
@@ -2428,7 +2451,7 @@ test "stop: collectNonStreaming and drainStream stop and drain engine before Act
         const before_stop = fake.stops_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -2461,7 +2484,7 @@ test "stop: collectNonStreaming and drainStream stop and drain engine before Act
         const before_stop = fake.stops_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -2616,6 +2639,10 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         // Capability check against engine Caps
         try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repeat_penalty = 1.1 }) != null);
         try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repeat_penalty = 1.1 }) == null);
+        try std.testing.expectEqualStrings(
+            "the loaded model does not support frequency_penalty; leave it out or set it to 0",
+            qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .frequency_penalty = 0.5 }).?.message,
+        );
     }
 
     // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)
@@ -2845,7 +2872,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     // 1b. #896 negative checks:
     //   - Legacy `qs_engine_v1`-only plugin is refused by presence-only check (InvalidEngineAbi)
     //     WITHOUT running any plugin function.
-    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi + verdict cleared.
+    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi, the verdict names the versions.
     //   - `qs_engine_plugin_init_v2` with a writable-data vtable slot -> InvalidEngineAbi via acceptCode.
     const legacy_qs_src =
         \\#include <stdint.h>
@@ -2892,8 +2919,10 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.InvalidEngineAbi,
         qs.EngineHost.openDynamic(gpa, bad_abi_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    const bad_abi_why = try std.fmt.allocPrint(gpa, " and version {d}; qsrv needs ", .{qe.version + 99});
+    defer gpa.free(bad_abi_why);
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), bad_abi_why) != null);
 
     const data_slot_src = try std.fmt.allocPrint(gpa,
         \\#include <stdint.h>
@@ -2928,7 +2957,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         qs.EngineHost.openDynamic(gpa, data_slot_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
 
-    // Pre-dlopen (EngineLoadFailed) and missing symbol (EngineSymbolNotFound) clear verdict.
+    // Pre-dlopen (EngineLoadFailed) clears the verdict; a missing symbol (EngineSymbolNotFound) names it.
     try std.testing.expectError(
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
@@ -2954,8 +2983,8 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.EngineSymbolNotFound,
         qs.EngineHost.openDynamic(gpa, nosym_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    try std.testing.expectEqualStrings("the library does not export " ++ qe.init_symbol, verdict.whySlice());
 
     // 2. Successful copy-out v2 openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
     //    and openDynamic must refuse FIFOs / directories / @rpath / bare names via plugin_boundary.open.
@@ -4545,7 +4574,7 @@ test "#1413: FakeEngineState.setMode blocks until active worker job is idle" {
     defer host.close();
 
     const prompt = [_]u32{ 10, 20 };
-    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{}, 0, .{})) {
+    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 32, .{}, 0, .{})) {
         .ok => |g| g,
         .err => return error.TestUnexpectedResult,
     };
@@ -5688,9 +5717,29 @@ test "#896 B2: v2 plugin returning Verdict with invalid code=77 maps cleanly to 
     try std.testing.expect(std.mem.indexOf(u8, sv.whySlice(), "invalid Verdict") != null);
 
     // Must reach mapVerdictError without panicking on an invalid enum tag.
-    const mapped = qs.openai.mapVerdictError(sv);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const mapped = qs.openai.mapVerdictError(arena_state.allocator(), &sv);
     try std.testing.expectEqualStrings("engine_failed", mapped.code.?);
     try std.testing.expectEqual(std.http.Status.internal_server_error, mapped.status);
+}
+
+test "openai: an error message keeps its own copy of the reason text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const mapped = blk: {
+        var verdict = qe.Verdict.named(.busy, "queue full: 3 waiting");
+        const answer = qs.openai.mapVerdictError(arena_state.allocator(), &verdict);
+        verdict = qe.Verdict.named(.failed, "XXXXXXXXXXXXXXXXXXXXX");
+        break :blk answer;
+    };
+    try std.testing.expectEqualStrings("queue full: 3 waiting", mapped.message);
+    try std.testing.expectEqualStrings("engine_busy", mapped.code.?);
+
+    var failing = std.testing.FailingAllocator.init(arena_state.allocator(), .{ .fail_index = 0 });
+    const busy = qe.Verdict.named(.busy, "queue full");
+    const without_memory = qs.openai.mapVerdictError(failing.allocator(), &busy);
+    try std.testing.expectEqualStrings("engine queue is full; retry later", without_memory.message);
 }
 
 test "http (#1616): rejects deeply nested JSON in /v1/chat/completions with 400 without crashing" {
@@ -7048,7 +7097,7 @@ const CancelGateModel = struct {
     }
 
     fn startRequest(host: *qs.EngineHost) !qs.openai.ActiveGeneration {
-        return switch (qs.openai.ActiveGeneration.start(std.testing.io, std.testing.allocator, host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
+        return switch (qs.openai.ActiveGeneration.start(std.testing.io, std.testing.allocator, std.testing.allocator, host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
             .ok => |g| g,
             .err => error.TestUnexpectedResult,
         };
@@ -8039,7 +8088,7 @@ test "sse (#1826): SseStream reuses frame and scratch buffers with O(1) memory o
         var req = try srv.receiveHead();
 
         const prompt = [_]u32{ 1, 2 };
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &g_quiet_sink })) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &g_quiet_sink })) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -8134,7 +8183,7 @@ test "sse (#1826): SseStream.deinit fails closed with error event and end mark i
 
     const prompt = [_]u32{ 1, 2 };
     {
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &log_sink })) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &log_sink })) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -8188,7 +8237,7 @@ test "sse (#1796): a keep-alive comment that cannot be written cancels the engin
     };
 
     {
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &log_sink, .sse_keep_alive_ms = 2 })) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &log_sink, .sse_keep_alive_ms = 2 })) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -8911,6 +8960,29 @@ test "connection (#1969): a client over the connection limit that sends its whol
         defer gpa.free(raw);
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 503"));
         try std.testing.expect(std.mem.indexOf(u8, raw, "server_busy") != null);
+    }
+}
+
+test "connection (#2090): the 503 of a refused connection carries the code of its reason" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{});
+    defer server.stop();
+
+    for ([_]struct { reason: []const u8, code: []const u8 }{
+        .{ .reason = "server is shutting down", .code = "\"code\":\"server_shutting_down\"" },
+        .{ .reason = "too many concurrent connections", .code = "\"code\":\"server_busy\"" },
+    }) |c| {
+        const pair = try ConnPair.open();
+        const client: ConnClient = .{ .fd = pair.client_fd };
+        defer client.close();
+        // The server owns and closes its end; the client sends nothing, so the answer ends at once.
+        server.srv.refuse(pair.server_fd, c.reason);
+        _ = std.c.shutdown(client.fd, std.posix.SHUT.WR);
+        const raw = try client.readAll(5_000);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, c.code) != null);
     }
 }
 
@@ -10453,10 +10525,13 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
             .unregister_fn = ShuttingDownTracker.noop,
         };
         const prompt = [_]u32{ 1, 2 };
-        const res = qs.openai.ActiveGeneration.start(io, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
+        const res = qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
         switch (res) {
             .ok => return error.TestUnexpectedResult,
-            .err => |e| try std.testing.expectEqual(std.http.Status.service_unavailable, e.status),
+            .err => |e| {
+                try std.testing.expectEqual(std.http.Status.service_unavailable, e.status);
+                try std.testing.expectEqualStrings("server_shutting_down", e.code orelse "");
+            },
         }
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_shutting_down running=1 waiting=3\n") != null);
     }
@@ -10543,10 +10618,442 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
             try got_503.appendSlice(gpa, tmp[0..@intCast(rc)]);
         }
         try std.testing.expect(std.mem.startsWith(u8, got_503.items, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, got_503.items, "\"code\":\"server_shutting_down\"") != null);
         {
             sink.mu.lockUncancelable(io);
             defer sink.mu.unlock(io);
             try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_shutting_down running=2 waiting=1\n") != null);
+        }
+    }
+}
+
+var http_prompt_lp_model_registered: std.atomic.Value(bool) = .init(false);
+
+const HttpPromptLpMockModel = struct {
+    const vocab_size: usize = HttpDumpMockModel.vocab_size;
+    const chunk_size: u32 = 4;
+
+    slot_tokens: [128]u32 = @splat(0),
+    slot_len: u32 = 0,
+
+    fn probe(model_dir: qe.Str, _: qe.Str, out_v: *qe.Verdict) callconv(.c) bool {
+        if (std.mem.eql(u8, qe.items(u8, model_dir), "http-prompt-lp://model")) {
+            out_v.* = qe.Verdict.ok;
+            return true;
+        }
+        return false;
+    }
+
+    fn loadBytes(_: *const qe.Open, out_bytes: *u64) callconv(.c) qe.Verdict {
+        out_bytes.* = 1024;
+        return qe.Verdict.ok;
+    }
+
+    fn open(_: *const qe.Open, out_info: *qe.QsModelInfo, out_v: *qe.Verdict) callconv(.c) ?*anyopaque {
+        const m = std.heap.smp_allocator.create(HttpPromptLpMockModel) catch {
+            out_v.* = qe.Verdict.refuse(.failed, "oom");
+            return null;
+        };
+        m.* = .{};
+        out_info.* = .{
+            .vocab_size = vocab_size,
+            .context_window = 64,
+            .max_concurrent = 2,
+            .prefill_chunk_size = chunk_size,
+            .supports_prompt_logprobs = 1,
+        };
+        const eos = [_]u32{vocab_size - 1};
+        out_info.setEos(&eos);
+        out_v.* = qe.Verdict.ok;
+        return @ptrCast(m);
+    }
+
+    fn close(h: *anyopaque) callconv(.c) void {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        std.heap.smp_allocator.destroy(m);
+    }
+
+    fn allocSlot(h: *anyopaque, _: u64, _: qe.Span(u32), _: *const qe.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) qe.Verdict {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        m.slot_len = 0;
+        out_slot.* = 1;
+        out_cached.* = 0;
+        return qe.Verdict.ok;
+    }
+
+    fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+
+    fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) qe.Verdict {
+        return qe.Verdict.ok;
+    }
+
+    fn prefill(
+        h: *anyopaque,
+        _: u64,
+        tokens: qe.Span(u32),
+        start_pos: u32,
+        last: bool,
+        out_logits: ?[*]f32,
+        logits_cap: usize,
+        out_written: *usize,
+    ) callconv(.c) qe.Verdict {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        const toks = qe.items(u32, tokens);
+        for (toks, 0..) |t, i| {
+            m.slot_tokens[start_pos + i] = t;
+        }
+        m.slot_len = start_pos + @as(u32, @intCast(toks.len));
+        if (out_logits) |ptr| {
+            const want_all = toks.len * vocab_size;
+            if (logits_cap >= want_all) {
+                for (0..toks.len) |i| {
+                    const prefix_end = start_pos + i + 1;
+                    HttpDumpMockModel.fillRow(m.slot_tokens[0..prefix_end], ptr[i * vocab_size .. (i + 1) * vocab_size]);
+                }
+                out_written.* = want_all;
+                return qe.Verdict.ok;
+            }
+            if (last and logits_cap >= vocab_size) {
+                HttpDumpMockModel.fillRow(m.slot_tokens[0..m.slot_len], ptr[0..vocab_size]);
+                out_written.* = vocab_size;
+                return qe.Verdict.ok;
+            }
+        }
+        out_written.* = 0;
+        return qe.Verdict.ok;
+    }
+
+    fn decodeStep(
+        h: *anyopaque,
+        _: qe.Span(u64),
+        tokens: qe.Span(u32),
+        out_logits: [*]f32,
+        logits_cap: usize,
+        out_written: *usize,
+    ) callconv(.c) qe.Verdict {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        const toks = qe.items(u32, tokens);
+        if (logits_cap < toks.len * vocab_size) return qe.Verdict.refuse(.failed, "small");
+        m.slot_tokens[m.slot_len] = toks[0];
+        m.slot_len += 1;
+        HttpDumpMockModel.fillRow(m.slot_tokens[0..m.slot_len], out_logits[0..vocab_size]);
+        out_written.* = vocab_size;
+        return qe.Verdict.ok;
+    }
+
+    fn memoryStats(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+        out.* = .{};
+    }
+
+    fn vtable() qe.QsModelVtable {
+        return .{
+            .name = qe.QsModelVtable.encodeName("http-prompt-lp"),
+            .model_version = qe.QsModelVtable.encodeVersion("1.0.0"),
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .alloc_slot = allocSlot,
+            .free_slot = freeSlot,
+            .rewind_slot = rewindSlot,
+            .prefill = prefill,
+            .decode_step = decodeStep,
+            .memory_stats = memoryStats,
+        };
+    }
+};
+
+test "http: /v1/completions echo+logprobs returns real prompt token_logprobs and top_logprobs without --prompt-logits-dump" {
+    if (!http_prompt_lp_model_registered.swap(true, .acq_rel)) {
+        const vt = HttpPromptLpMockModel.vtable();
+        try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const SmallTok = struct {
+        fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const out = try a.alloc(u32, text.len);
+            for (text, out) |c, *id| id.* = c % 15;
+            return out;
+        }
+        fn bytes(_: ?*anyopaque, id: u32) ?[]const u8 {
+            const tbl = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "<eos>" };
+            return if (id < tbl.len) tbl[id] else "";
+        }
+    };
+    var tok = qs.Tokenizer.initMock(.{
+        .encode_fn = SmallTok.enc,
+        .token_bytes_fn = SmallTok.bytes,
+    });
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    const prompt_ids = [_]u32{ 2, 5, 1, 9, 4, 7 };
+
+    {
+        var verdict: qe.Verdict = .{};
+        var host = try qs.EngineHost.open(gpa, &qe.builtin_engine, .{
+            .model_dir = "http-prompt-lp://model",
+            .served_model_name = "prompt-lp-model",
+            .max_concurrent = 2,
+        }, 1700000000, &verdict);
+        defer host.close();
+        try std.testing.expect(host.info.caps.prompt_logprobs);
+        try std.testing.expectEqual(@as(u32, 2), host.info.max_concurrent);
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &quiet_sink,
+            .prompt_logits_dump_enabled = false,
+        });
+        defer srv.deinit();
+        const port = srv.bound_port;
+
+        const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            th.join();
+        }
+
+        // 1. Non-streaming echo+logprobs: index 0 is null; indices 1..5 match exact prompt logprobs & top-2.
+        {
+            var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions",
+                \\{"model":"prompt-lp-model","prompt":[2,5,1,9,4,7],"max_tokens":1,"temperature":0,"echo":true,"logprobs":2,"stream":false}
+            , null);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+            defer parsed.deinit();
+            const lps = parsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object;
+            const tok_lps = lps.get("token_logprobs").?.array.items;
+            const top_lps = lps.get("top_logprobs").?.array.items;
+            try std.testing.expectEqual(@as(usize, prompt_ids.len + 1), tok_lps.len);
+            try std.testing.expectEqual(@as(usize, prompt_ids.len + 1), top_lps.len);
+            try std.testing.expect(tok_lps[0] == .null);
+            try std.testing.expect(top_lps[0] == .null);
+
+            var row_buf: [HttpPromptLpMockModel.vocab_size]f32 = undefined;
+            var top_buf: [2]qe.Bias = undefined;
+            for (0..prompt_ids.len - 1) |pos| {
+                HttpDumpMockModel.fillRow(prompt_ids[0 .. pos + 1], &row_buf);
+                const want = qe.sampler.computeLogprob(&row_buf, prompt_ids[pos + 1], &top_buf);
+                const got_lp: f64 = switch (tok_lps[pos + 1]) {
+                    .float => |f| f,
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return error.TestUnexpectedResult,
+                };
+                try std.testing.expectApproxEqAbs(@as(f64, want.logprob), got_lp, 1e-4);
+
+                const top_obj = top_lps[pos + 1].object;
+                try std.testing.expectEqual(@as(usize, 2), top_obj.count());
+                for (0..2) |j| {
+                    const key = SmallTok.bytes(null, want.top[j].token).?;
+                    const tv = top_obj.get(key) orelse return error.TestUnexpectedResult;
+                    const got_top: f64 = switch (tv) {
+                        .float => |f| f,
+                        .integer => |iv| @floatFromInt(iv),
+                        else => return error.TestUnexpectedResult,
+                    };
+                    try std.testing.expectApproxEqAbs(@as(f64, want.top[j].bias), got_top, 1e-4);
+                }
+            }
+            // Generated token at index 6 is also populated (non-null).
+            try std.testing.expect(tok_lps[prompt_ids.len] != .null);
+            try std.testing.expect(top_lps[prompt_ids.len] == .object);
+        }
+
+        // 2. Streaming echo+logprobs: echoed prompt SSE chunk carries real prompt logprobs (not all-null).
+        {
+            var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions",
+                \\{"model":"prompt-lp-model","prompt":[2,5,1,9,4,7],"max_tokens":1,"temperature":0,"echo":true,"logprobs":2,"stream":true}
+            , null);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[null,-") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[null,{") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]") != null);
+        }
+    }
+
+    // 3. RequestBridge fails closed if an engine emits more prompt_logprobs than prompt_len - 1.
+    {
+        var plp_buf: [2]qs.stream_bridge.LogprobSnapshot = undefined;
+        var bridge = qs.stream_bridge.RequestBridge.initWithPromptLogprobs(io, null, &plp_buf);
+        const s = bridge.sink();
+        var ev: qe.Event = .{ .kind = .prefilled, .prompt_tokens = 3 };
+        const three = [_]qe.Logprob{
+            .{ .token = 1, .logprob = -0.1 },
+            .{ .token = 2, .logprob = -0.2 },
+            .{ .token = 3, .logprob = -0.3 },
+        };
+        ev.setLogprobs(&three);
+        try std.testing.expectEqual(qe.Action.stop, s.event(s.ctx, 99, &ev));
+        const fin: qe.Event = .{ .kind = .finished, .reason = .stop };
+        _ = s.event(s.ctx, 99, &fin);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expect(std.mem.indexOf(u8, term.verdict.whySlice(), "more prompt_logprobs than prompt tokens") != null);
+    }
+
+    // 4. Dump OFF + engine declares Caps.prompt_logprobs=true but emits 0 prompt logprobs -> HTTP 500.
+    // 5. Dump ON + engine declares Caps.prompt_logprobs=true and emits 0 prompt logprobs (legacy dump-only engine)
+    //    -> HTTP 200 with null prompt logprobs (backwards-compatible with kl-eval and dump-only engines).
+    {
+        var short_fake: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        };
+        g_fake_state = &short_fake;
+        defer g_fake_state = null;
+
+        var sv: qe.Verdict = .{};
+        var shost = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "/models/short-plp",
+            .served_model_name = "short-plp-model",
+        }, 1700000000, &sv);
+        defer shost.close();
+
+        // 4: dump OFF -> 500
+        {
+            var ssrv = try qs.HttpServer.bind(gpa, io, &shost, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .diag_sink = &quiet_sink,
+                .prompt_logits_dump_enabled = false,
+            });
+            defer ssrv.deinit();
+            const sth = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&ssrv});
+            defer {
+                ssrv.stop();
+                sth.join();
+            }
+            var r_short = try sendRawHttp(gpa, io, ssrv.bound_port, "POST", "/v1/completions",
+                \\{"model":"short-plp-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"logprobs":1,"stream":false}
+            , null);
+            defer r_short.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 500), r_short.status);
+            try std.testing.expect(std.mem.indexOf(u8, r_short.body, "incomplete prompt logprobs") != null);
+        }
+
+        // 5: dump ON + 0 events -> 200 with null prompt entries
+        {
+            var dsrv = try qs.HttpServer.bind(gpa, io, &shost, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .diag_sink = &quiet_sink,
+                .prompt_logits_dump_enabled = true,
+            });
+            defer dsrv.deinit();
+            const dth = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&dsrv});
+            defer {
+                dsrv.stop();
+                dth.join();
+            }
+            var r_dump = try sendRawHttp(gpa, io, dsrv.bound_port, "POST", "/v1/completions",
+                \\{"model":"short-plp-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"logprobs":1,"stream":false}
+            , null);
+            defer r_dump.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_dump.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_dump.body, .{});
+            defer parsed.deinit();
+            const tok_lps = parsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object.get("token_logprobs").?.array.items;
+            try std.testing.expectEqual(@as(usize, 4), tok_lps.len);
+            try std.testing.expect(tok_lps[0] == .null);
+            try std.testing.expect(tok_lps[1] == .null);
+            try std.testing.expect(tok_lps[2] == .null);
+            try std.testing.expect(tok_lps[3] != .null);
+        }
+    }
+
+    // 6. Partial prompt_logprobs delivery (1 of 2 expected) fails closed with HTTP 500
+    //    BOTH with --prompt-logits-dump OFF and with --prompt-logits-dump ON.
+    {
+        const PartialPlpEngine = struct {
+            var dummy: u8 = 0;
+            fn probe(_: qe.Str, _: qe.Str, out: *qe.Verdict) callconv(.c) bool {
+                out.* = qe.Verdict.ok;
+                return true;
+            }
+            fn loadBytes(_: *const qe.Open, out_bytes: *u64) callconv(.c) qe.Verdict {
+                out_bytes.* = 1024;
+                return qe.Verdict.ok;
+            }
+            fn open(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+                info.* = .{
+                    .vocab_size = 16,
+                    .caps = .{ .logprobs = true, .prompt_logprobs = true },
+                    .context_window = 64,
+                    .max_concurrent = 1,
+                };
+                info.setEos(&.{15});
+                out.* = qe.Verdict.ok;
+                return @ptrCast(&dummy);
+            }
+            fn close(_: *anyopaque) callconv(.c) void {}
+            fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+            fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+                out.* = .{};
+            }
+            fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+                out.* = .{};
+            }
+            fn submit(_: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+                var pf: qe.Event = .{ .kind = .prefilled, .prompt_tokens = @intCast(req.prompt.len) };
+                // Intentionally emit only 1 prompt logprob for a 3-token prompt (expected 2).
+                const one = [_]qe.Logprob{.{ .token = 5, .logprob = -0.25 }};
+                pf.setLogprobs(&one);
+                _ = sink.event(sink.ctx, id, &pf);
+                var tk: qe.Event = .{ .kind = .tokens };
+                tk.setTokens(&.{4});
+                const glp = [_]qe.Logprob{.{ .token = 4, .logprob = -0.1 }};
+                tk.setLogprobs(&glp);
+                _ = sink.event(sink.ctx, id, &tk);
+                const fin: qe.Event = .{ .kind = .finished, .reason = .length, .prompt_tokens = @intCast(req.prompt.len) };
+                _ = sink.event(sink.ctx, id, &fin);
+                return qe.Verdict.ok;
+            }
+            const table: qe.Engine = .{
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .submit = submit,
+                .cancel = cancel,
+                .status = status,
+                .memory = memory,
+            };
+        };
+
+        var pv: qe.Verdict = .{};
+        var phost = try qs.EngineHost.open(gpa, &PartialPlpEngine.table, .{
+            .model_dir = "/models/partial-plp",
+            .served_model_name = "partial-plp-model",
+        }, 1700000000, &pv);
+        defer phost.close();
+
+        for ([_]bool{ false, true }) |dump_on| {
+            var psrv = try qs.HttpServer.bind(gpa, io, &phost, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .diag_sink = &quiet_sink,
+                .prompt_logits_dump_enabled = dump_on,
+            });
+            defer psrv.deinit();
+            const pth = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&psrv});
+            defer {
+                psrv.stop();
+                pth.join();
+            }
+            var r_part = try sendRawHttp(gpa, io, psrv.bound_port, "POST", "/v1/completions",
+                \\{"model":"partial-plp-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"logprobs":1,"stream":false}
+            , null);
+            defer r_part.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 500), r_part.status);
+            try std.testing.expect(std.mem.indexOf(u8, r_part.body, "incomplete prompt logprobs") != null);
         }
     }
 }

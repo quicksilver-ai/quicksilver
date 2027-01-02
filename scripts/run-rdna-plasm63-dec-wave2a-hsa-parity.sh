@@ -12,14 +12,14 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-wave2a-hsa.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 SOURCES=(
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_k256.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_dec_q8hc_k8192.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q4_0_b4_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_hc_up_mix_b8.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q4_0_b8_fast.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1151/k_dec_hc_comb_norm.s"
-  "packages/groups/rdna_moe/kernels/gfx1151/k_dec_router_dedup.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_bf16.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q8_b4_k256.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_dec_q8hc_k8192.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q4_0_b4_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_hc_up_mix_b8.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q4_0_b8_fast.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_dec_hc_comb_norm.s"
+  "packages/quickgroup-rdna-moe/kernels/gfx1151/k_dec_router_dedup.s"
 )
 
 OBJS=()

@@ -1,0 +1,12 @@
+Quicksilver `mlx-stock-metal` Third-Party Notices
+
+This folder names the files of Apple MLX v0.33.0 that
+`scripts/update-mlx-kernels.py` downloads. It holds no code of MLX itself. The
+downloaded files are in `packages/mlx_stock_metal`.
+
+--------------------------------------------------------------------------------
+MLX (https://github.com/ml-explore/mlx), v0.33.0
+Copyright © 2023-2026 Apple Inc.
+Licensed under the MIT License. The full text is in
+`packages/mlx_stock_metal/NOTICE` and in `THIRD-PARTY-MLX.txt` at the top of
+the repository.

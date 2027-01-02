@@ -4,7 +4,7 @@ This package is licensed under the Apache License, Version 2.0, and embeds
 precompiled Apple Metal kernel libraries built from verbatim and adapted MLX
 v0.33.0 Metal kernels (MIT License; see repository `THIRD-PARTY-MLX.txt` and
 `packages/mlx_stock_metal/NOTICE`), as well as third-party Metal kernel
-adaptations documented in `packages/groups/*/NOTICE`.
+adaptations documented in `packages/quickgroup-*/NOTICE`.
 
 --------------------------------------------------------------------------------
 MLX (https://github.com/ml-explore/mlx), v0.33.0

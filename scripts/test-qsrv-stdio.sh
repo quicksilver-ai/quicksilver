@@ -745,3 +745,21 @@ if ! grep -Fq -- "--api-key and --api-key-file cannot be used together" "$t10_er
   exit 1
 fi
 echo "PASS test 10: --api-key-file enforces 401/200 when served, refuses 0644 without leaking key, and refuses --api-key conflict"
+
+# Test 11 (#2090): --variant in a folder without an engine package names the missing package, not the device.
+t11_rc=0
+(
+  cd "$tmp/empty"
+  env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
+    HOME="$tmp/empty" \
+    QUICKDEVICE_FILE="$tmp/device.yaml" \
+    QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" --variant hint8 --model "$tmp/nonexistent-model"
+) >"$tmp/t11.out" 2>"$tmp/t11.err" || t11_rc=$?
+if [ "$t11_rc" -ne 1 ] || ! grep -Fq "variant 'hint8' not found: no engine package was found" "$tmp/t11.err" ||
+  ! grep -Fq -- "or pass --engine" "$tmp/t11.err" || grep -Fq "for this device" "$tmp/t11.err"; then
+  echo "FAIL test 11: expected rc=1 and a message that names the missing engine package, got rc=$t11_rc:" >&2
+  cat "$tmp/t11.err" >&2
+  exit 1
+fi
+echo "PASS test 11: --variant without an engine package names the missing package and --engine"

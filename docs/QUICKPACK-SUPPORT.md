@@ -23,15 +23,15 @@ This page tells you which platforms the Quickpack release supports and how to ch
 
 ## Support matrix
 
-This page covers qpk 0.7.3 and Quickdevice 0.1.3, the versions of the release `qpk-v0.7.3`. The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
+This page covers qpk 0.7.5 and Quickdevice 0.1.4, the versions of the release `qpk-v0.7.5`. The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
 
-[Release run 53131229027](https://github.com/quicksilver-ai/quicksilver/actions/runs/53131229027) prepared the release [qpk-v0.7.3](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.3) at commit `1cc99aa25dde36101fcaae2ab32712d5b0e398c4`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
+[Release run 53190956512](https://github.com/quicksilver-ai/quicksilver/actions/runs/53190956512) prepared the release [qpk-v0.7.5](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.5) at commit `eab9489528b6d7aecb1763e1c7169eb27fd3c2e0`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
 
 | Target | Acceptance artifact ID | Release archive SHA-256 |
 | --- | --- | --- |
-| darwin-arm64 | 18400770219 | `d555cc947a41177718b3ea218baa855156ceb527a0a2399362e95c0b8b39a76c` |
-| linux-x86_64 | 18399658452 | `7cc9f7de626fafc20898485729da5c22d0eaf1e1c0df525342e590d5b1f8eefb` |
-| linux-arm64 | 18399971742 | `13a18abcc796f475755a646d32b48a209c98a74008c1769873f369fc7bf9bc00` |
+| darwin-arm64 | 18425815092 | `7ce89a4c712cc09792c30d4c11d9db43fbba4a7b715aa2416efe22d9fc2890fc` |
+| linux-x86_64 | 18424640319 | `5a3c672bf46e448f4291a28dd357bd03b4703164b2526ff8af8ef5ea20e337e6` |
+| linux-arm64 | 18424008056 | `8b5bcb303c17f282db75f86642012897337f3066d9e0bd1f4eed51ba7ec925a1` |
 
 The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), prepares the releases of two packages: `qpk`, with the tag `qpk-v<version>`, and `qsrv`, with the tag `qsrv-v<version>`. It has no signing key and publishes nothing. A maintainer signs and publishes the prepared files on their own computer. These rules apply:
 
@@ -145,6 +145,27 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - Files named `._*` in a tar archive, which a Mac writes for extra file data, are installed as files on every machine. qpk 0.6.0 and older left them out on a Mac. If `qpk install` then reports another digest for such a package, run `qpk update` once.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
+
+### Packages from a private server
+
+This section needs a qpk newer than 0.7.3.
+
+qpk refuses an address with a login, such as `https://user:password@host/` or `https://token@host/`, with `AddressHoldsLogin` ([address.zig](../packages/quickpack/src/address.zig)). This applies to `quickpack.yaml`, adapter files, the command line, `QPK_REGISTRY_URL` and `QPK_GITHUB_API_URL`. For SSH, a user name without a password is allowed, as in `git+ssh://git@host/repo.git`. Use one of these ways to log in:
+
+- **Git:** use SSH, or a credential helper of Git. qpk gives Git your Git settings, and Git never asks for a password.
+- **Direct download (`https://`):** write the login into `~/.config/qpk/logins`, or `$XDG_CONFIG_HOME/qpk/logins` if that variable is an absolute path ([logins.zig](../packages/quickpack/src/logins.zig)). Each line is a host, a user and a password:
+
+  ```text
+  # Lines that start with # do not count.
+  files.example.org me my-password
+  files.example.org:8443 me another-password
+  ```
+
+  Only you may read this file, so run `chmod 600 ~/.config/qpk/logins`. qpk sends a login only to exactly that host and port, and only over HTTPS. After a redirect, another host or port does not get it. A curl older than 7.83.0 without the fix for CVE-2022-27776 can send it to another port of the same host. The first line for a host counts.
+
+Do not write a token into the query of an address, such as `?token=...`. qpk cannot tell it from a normal query, and the address goes into `quickpack.lock`.
+
+If `quickpack.lock` has an address with a login, `qpk install --frozen` and `qpk verify` stop and name the package. Write the address in `quickpack.yaml` without the login, then run `qpk lock` and `qpk install`. Make a new password or token if others could see the old one.
 
 ## Reproduce acceptance
 

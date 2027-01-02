@@ -5,7 +5,7 @@
 // Invariant: a NaN or Inf entering a GPU kernel is either passed on in its output
 // or sets the kernel's overflow/non-finite flag; it never silently becomes a finite value.
 //
-// Single authoritative owner (included by `packages/groups/common/include/qs_kernel.h`
+// Single authoritative owner (included by `packages/quickgroup-common/include/qs_kernel.h`
 // and directly usable by standalone Metal 3.2/4.0, CUDA/HIP, and host C/C++14 code):
 //   - Bitwise NaN/Inf/finite predicates & canonical qNaN (`qs_isnan_f32_bits`,
 //     `qs_isnan_f32`, `qs_is_nan_f32`, `qs_isfinite`, `qs_is_nonfinite_f32`,

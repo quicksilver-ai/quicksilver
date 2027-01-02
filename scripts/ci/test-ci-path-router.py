@@ -64,7 +64,7 @@ class CiPathRouterTests(unittest.TestCase):
 
     def test_01_required_data_and_referenced_repo_files_always_run_builds(self) -> None:
         # Data files under docs/, code-referenced docs, root README.md (named in build.zig.zon),
-        # packages/**, and non-docs .md (e.g. src/**/x.md scanned by `qpk scan src/`) MUST run all builds.
+        # packages/**, and non-docs .md (e.g. packages/quicksilver-core/**/x.md scanned by `qpk scan packages/quicksilver-core/`) MUST run all builds.
         must_run = [
             "docs/" "MLX-COVERAGE.tsv",
             "docs/" "QUICKPACK-PIN-PATHS.tsv",
@@ -74,8 +74,9 @@ class CiPathRouterTests(unittest.TestCase):
             "README" ".md",
             "packages/quickdevice/" "README.md",
             "packages/quickpack/skills/quickpack/" "SKILL.md",
-            "src/notes.md",
-            "src/subdir/README.md",
+            "packages/quicksilver-core/notes.md",
+            "packages/quicksilver-core/subdir/README.md",
+            "unlisted/notes.md",
             "packages/quickgroup-ops-host/src/ops.zig",
             "assets/logo.png",
         ]
@@ -424,7 +425,7 @@ class CiPathRouterTests(unittest.TestCase):
                 self.assertEqual("run_linux_release" in on(p), want, p["linux_reason"])
                 self.assertNotIn("run_linux_release", on(self._decide([path], pr=pr("batch/7-open"))))
         # Into main it is the same while nobody has asked for the merge.
-        small = ["packages/groups/elem/kernels/qs_mlx_compiled_extra.metal"]
+        small = ["packages/quickgroup-elem/kernels/qs_mlx_compiled_extra.metal"]
         for base in ("batch/7-open", "main"):
             for paths, want in ((everything, on(quick)), (small, set())):
                 review = self._decide(paths, pr=pr(base, labels='["bug"]'))
@@ -561,7 +562,7 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertTrue(self._decide(["./docs/note.md"], repo=repo)["docs_only"])
             self.assertTrue(self._decide(["././docs/note.md"], repo=repo)["docs_only"])
             self.assertFalse(self._decide(["./packages/quickdevice/README.md"], repo=repo)["docs_only"])
-            self.assertFalse(self._decide(["./src/notes.md"], repo=repo)["docs_only"])
+            self.assertFalse(self._decide(["./packages/quicksilver-core/notes.md"], repo=repo)["docs_only"])
             # Live repo referenced doc with `./` prefix still runs builds.
             self.assertFalse(self._decide(["./docs/" + "ENVIRONMENT.md"])["docs_only"])
 
@@ -571,39 +572,41 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(qpk["parity_scope"], "scoped")
         self.assertEqual(qpk["parity_exports"], [])
         self.assertEqual(qpk["gpu_test_scope"], "scoped")
-        self.assertEqual(qpk["gpu_test_filters"], ["packages.groups.ops.test.gpu.device_nax.test."])
+        self.assertEqual(qpk["gpu_test_filters"], ["packages.quickgroup-ops.test.gpu.device_nax.test."])
 
         # SDPA kernel PR -> scoped to SDPA exports + SDPA GPU filters.
-        sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal", "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig"])
+        sdpa = self._decide(["packages/quickgroup-ops/kernels/qs_mlx_steel_attention_nax.metal", "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig"])
         self.assertEqual(sdpa["parity_scope"], "scoped")
         self.assertIn("mlx_fast_scaled_dot_product_attention", sdpa["parity_exports"])
         self.assertNotIn("mlx_matmul", sdpa["parity_exports"])
         self.assertEqual(sdpa["gpu_test_scope"], "scoped")
-        self.assertIn("packages.groups.ops.test.gpu.sdpa.test.", sdpa["gpu_test_filters"])
+        self.assertIn("packages.quickgroup-ops.test.gpu.sdpa.test.", sdpa["gpu_test_filters"])
 
         # The dispatchers of the two NAX groups belong to the fusion family, like the files of these groups.
         for path in ("packages/quickgroup-nax-bf16-host/src/dispatch.zig", "packages/quickgroup-nax-int8-host/src/dispatch.zig"):
             with self.subTest(path=path):
                 nax = self._decide([path])
                 self.assertEqual(nax["gpu_test_scope"], "scoped", nax)
-                self.assertEqual(nax["gpu_test_filters"], self._decide(["packages/groups/nax_bf16/src/root.zig"])["gpu_test_filters"])
+                self.assertEqual(nax["gpu_test_filters"], self._decide(["packages/quickgroup-nax-bf16/src/root.zig"])["gpu_test_filters"])
 
         # Softmax kernel PR -> scoped to norm family.
-        sm =self._decide(["packages/groups/ops/kernels/qs_mlx_softmax.metal"])
+        sm =self._decide(["packages/quickgroup-ops/kernels/qs_mlx_softmax.metal"])
         self.assertEqual(sm["parity_scope"], "scoped")
         self.assertIn("mlx_softmax_axis", sm["parity_exports"])
-        self.assertIn("packages.groups.ops.test.gpu.norm_reduce.test.", sm["gpu_test_filters"])
+        self.assertIn("packages.quickgroup-ops.test.gpu.norm_reduce.test.", sm["gpu_test_filters"])
 
     def test_12_unmapped_kernel_shared_headers_and_core_paths_fail_closed_full(self) -> None:
         # #1427 acceptance criterion: a changed kernel without a mapped row, shared headers,
-        # core runtime paths, and packages imported by core src/ (quickdevice, quickformats,
+        # core runtime paths, and packages imported by packages/quicksilver-core/ (quickdevice, quickformats,
         # fsopen, qsyaml, qslifecycle) MUST run the full set.
         must_full = [
-            "packages/groups/ops/kernels/qs_mlx_brand_new_unmapped.metal",
-            "packages/groups/elem/kernels/qs_unknown_op.qk.hpp",
+            "packages/quickgroup-ops/kernels/qs_mlx_brand_new_unmapped.metal",
+            "packages/quickgroup-elem/kernels/qs_unknown_op.qk.hpp",
             "packages/mlx_stock_metal/mlx/backend/metal/kernels/bf16.h",
             "packages/mlx_stock_metal/mlx/backend/metal/kernels/utils.h",
-            "packages/groups/common/include/qs_kernel.h",
+            "packages/quickgroup-common/include/qs_kernel.h",
+            "packages/quickgroup-common/metal_toolchain.sh",
+            "packages/quickgroup-common/metal_toolchain.tsv",
             "packages/quickdevice/src/capability.zig",
             "packages/quickformats/src/root.zig",
             "packages/fsopen/src/fsopen.zig",
@@ -614,13 +617,16 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/quickgroup-llm-host/src/llm.zig",
             "packages/quickgroup-ops-host/src/cuda_tuning.zig",
             "packages/quickgroup-ops-host/src/host.zig",
-            "src/encoder.zig",
-            "src/buffer.zig",
-            "src/device.zig",
-            "src/backend/backend.zig",
+            "packages/quicksilver-core/encoder.zig",
+            "packages/quicksilver-core/buffer.zig",
+            "packages/quicksilver-core/device.zig",
+            "packages/quicksilver-core/backend/backend.zig",
+            "packages/quicksilver-core/include/quicksilver_backend.h",
+            "packages/quickgroup-new/src/root.zig",
+            "packages/quickgroup-new/kernels/qs_unknown.h",
             "scripts/ci/ci-path-router.py",
             ".github/workflows/ci.yml",
-            "scripts/qs_aot.zig",
+            "packages/quickgroup-catalog/src/qs_aot.zig",
         ]
         for path in must_full:
             with self.subTest(path=path):
@@ -630,7 +636,7 @@ class CiPathRouterTests(unittest.TestCase):
 
         # Even a mapped kernel fails closed to full on push / merge_group.
         for event in ("push", "merge_group"):
-            plan = self._decide(["packages/groups/ops/kernels/qs_mlx_softmax.metal"], event=event)
+            plan = self._decide(["packages/quickgroup-ops/kernels/qs_mlx_softmax.metal"], event=event)
             self.assertEqual(plan["parity_scope"], "full")
             self.assertEqual(plan["gpu_test_scope"], "full")
 
@@ -718,7 +724,7 @@ class CiPathRouterTests(unittest.TestCase):
             d_ok = json.loads(res_ok.stdout)
             self.assertEqual(d_ok["parity_scope"], "scoped", d_ok)
             self.assertEqual(d_ok["parity_exports"], ["mlx_fast_scaled_dot_product_attention"])
-            self.assertIn("packages.groups.ops.test.gpu.sdpa.test.", d_ok["gpu_test_filters"])
+            self.assertIn("packages.quickgroup-ops.test.gpu.sdpa.test.", d_ok["gpu_test_filters"])
 
             # Edit inside shared dispatchInferenceAlloc -> MUST fail closed to full!
             (repo / "packages" / "quickgroup-ops-host" / "src" / "ops.zig").write_text(
@@ -781,6 +787,14 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(stale_k, [], f"stale KERNEL_PATH_EXACT entries: {stale_k}")
         stale_t = [p for p in mod.GPU_TEST_FILE_MAP if not (REPO_ROOT / p).is_file()]
         self.assertEqual(stale_t, [], f"stale GPU_TEST_FILE_MAP entries: {stale_t}")
+        # KERNEL_GROUPS names every packages/quickgroup-* folder that is a kernel group, and no other.
+        groups = {
+            p.parent.name.removeprefix("quickgroup-")
+            for p in (REPO_ROOT / "packages").glob("quickgroup-*/quickpack.yaml")
+            if not p.parent.name.endswith("-host") and p.parent.name != "quickgroup-catalog"
+        }
+        self.assertEqual(set(mod.KERNEL_GROUPS), groups)
+        self.assertLessEqual(set(mod.GROUP_SCAFFOLD_DEFAULTS), groups)
 
         # Every family's exports exist in exports.zig and appear in parity-cases.tsv.
         native = mod._load_native_exports(REPO_ROOT, None)
@@ -1041,7 +1055,7 @@ class CiPathRouterTests(unittest.TestCase):
 
     def test_19_linux_job_scoping_and_kernel_globs(self) -> None:
         # 1-file kernel PR: scoped parity + skips heavy non-relevant Linux subsystem jobs.
-        p_kern = self._decide(["packages/groups/elem/kernels/qs_mlx_compiled_extra.metal"])
+        p_kern = self._decide(["packages/quickgroup-elem/kernels/qs_mlx_compiled_extra.metal"])
         self.assertEqual(p_kern["parity_scope"], "scoped", p_kern)
         self.assertIn("mlx_compile", p_kern["parity_exports"], p_kern)
         self.assertFalse(p_kern["run_linux_quickpack"], p_kern)
@@ -1049,15 +1063,22 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(p_kern["run_linux_tsan"], p_kern)
         self.assertFalse(p_kern["run_linux_mg1"], p_kern)
 
+        # The Metal check has files in a package, but fetch-pinned.sh needs them: the same jobs as for pins.tsv.
+        for path in ("scripts/ci/pins.tsv", "packages/quickgroup-common/metal_toolchain.sh", "packages/quickgroup-common/metal_toolchain.tsv"):
+            with self.subTest(path=path):
+                p = self._decide([path])
+                for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+                    self.assertTrue(p[k], p)
+
         # Stock-ported qs_mlx_* glob routing vs unmapped/future kernel fail-closed.
-        p_sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_sdpa_d512_bf16.metal"])
+        p_sdpa = self._decide(["packages/quickgroup-ops/kernels/qs_mlx_sdpa_d512_bf16.metal"])
         self.assertEqual(p_sdpa["parity_scope"], "scoped", p_sdpa)
         self.assertIn("mlx_fast_scaled_dot_product_attention", p_sdpa["parity_exports"], p_sdpa)
         for unmapped_k in (
-            "packages/groups/ops/kernels/qs_mystery_unmapped.metal",
-            "packages/groups/ops/kernels/qs_mlx_copy.metal",
-            "packages/groups/ops/kernels/qs_mlx_random.metal",
-            "packages/groups/ops/kernels/qs_mlx_sort.metal",
+            "packages/quickgroup-ops/kernels/qs_mystery_unmapped.metal",
+            "packages/quickgroup-ops/kernels/qs_mlx_copy.metal",
+            "packages/quickgroup-ops/kernels/qs_mlx_random.metal",
+            "packages/quickgroup-ops/kernels/qs_mlx_sort.metal",
             "packages/quickmlx/src/stock_binary.zig",
             "packages/quickmlx/src/stock_unary.zig",
             "packages/quickmlx/src/stock_reduce.zig",
@@ -1067,7 +1088,7 @@ class CiPathRouterTests(unittest.TestCase):
                 self.assertEqual(p_unk_k["parity_scope"], "full", p_unk_k)
 
         # Runtime/residency PR -> runs tsan-linux, skips quickpack/fsopen/mg1.
-        p_rt = self._decide(["src/residency_hold_tests.zig", "packages/quickmlx/src/mlx.zig"])
+        p_rt = self._decide(["packages/quicksilver-core/residency_hold_tests.zig", "packages/quickmlx/src/mlx.zig"])
         self.assertTrue(p_rt["run_linux_tsan"], p_rt)
         self.assertFalse(p_rt["run_linux_quickpack"], p_rt)
         self.assertFalse(p_rt["run_linux_fsopen"], p_rt)
@@ -1081,6 +1102,12 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/qsenv/src/qsenv.zig",
             "packages/quickpack/src/lookup.zig",
             "packages/quickpack/src/program.zig",
+            # Files of the core, and code in packages/quickgroup-catalog, which is no kernel group.
+            "packages/quicksilver-core/encoder.zig",
+            "packages/quicksilver-core/cuda_driver_test.zig",
+            "packages/quicksilver-core/include/quicksilver_backend.h",
+            "packages/quickgroup-catalog/src/root.zig",
+            "packages/quickgroup-catalog/test/catalog_tests.zig",
         ):
             with self.subTest(tsan_pkg=tsan_pkg):
                 p_tp = self._decide([tsan_pkg])
@@ -1097,7 +1124,10 @@ class CiPathRouterTests(unittest.TestCase):
         for files, ev in (
             (["build.zig"], "pull_request"),
             (["unclassified/path.txt"], "pull_request"),
-            (["packages/groups/ops/kernels/qs_mlx_sdpa_d512_bf16.metal"], "push"),
+            (["packages/quicksilver-core/pool.zig"], "pull_request"),
+            (["packages/quickgroup-catalog/src/qs_aot.zig"], "pull_request"),
+            (["packages/quickgroup-new/src/root.zig"], "pull_request"),
+            (["packages/quickgroup-ops/kernels/qs_mlx_sdpa_d512_bf16.metal"], "push"),
         ):
             with self.subTest(files=files, ev=ev):
                 p = self._decide(files, event=ev)

@@ -6,11 +6,11 @@
 //!   1. Audits `src/c_abi.zig` and `packages/quickmlx/src/c_abi.zig` with `cabi_error.auditExports()`
 //!      (enforcing each file's symbol list and infallible list, `Err` Slot binding, and zero local
 //!      `threadlocal`).
-//!   2. Audits every `.zig` file in `src/ext/` with `cabi_error.auditNonExportModule()` so no
-//!      module under `src/ext/` can ship an unaudited `export` or `@export`.
+//!   2. Audits every `.zig` file in `packages/quicksilver-core/ext/` with `cabi_error.auditNonExportModule()` so no
+//!      module under `packages/quicksilver-core/ext/` can ship an unaudited `export` or `@export`.
 //!   3. Audits `include/quicksilver_ext.h` (all `qs_*` prototypes, covering `qs_ext_*`, `qs_mlx_*`,
 //!      and any future `qs_*` family, plus comptime C-vs-Zig return/arg signature parity),
-//!      `include/quicksilver_backend.h` (`qs_backend_*`), and `include/quicksilver.h`
+//!      `packages/quicksilver-core/include/quicksilver_backend.h` (`qs_backend_*`), and `include/quicksilver.h`
 //!      (`qs_abi_version`, `qs_version_string`) with `cabi_error.auditHeaderDeclarations()` 1-to-1
 //!      against the two files.
 //!   4. Runs `nm -gP` (macOS) / `nm -D -gP` (Linux) on the freshly built `libquicksilver.{dylib,so}`
@@ -284,7 +284,7 @@ pub fn main(init: std.process.Init) !void {
         .forbid_at_export = false,
     });
 
-    // 2. Audit every `.zig` file in `src/ext/` for rogue `export` / `@export`.
+    // 2. Audit every `.zig` file in `packages/quicksilver-core/ext/` for rogue `export` / `@export`.
     var dir = try std.Io.Dir.cwd().openDir(io, ext_src_dir, .{ .iterate = true });
     defer dir.close(io);
     var dir_it = dir.iterate();

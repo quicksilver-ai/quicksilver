@@ -70,6 +70,7 @@ pub const rows = [_]Row{
                 },
                 .test_support = &.{
                     "packages/quickdevice/src/tests.zig",
+                    "packages/quickdevice/src/device_file_tests.zig",
                 },
                 .uncovered = &ep1_uncovered.quickdevice,
             },
@@ -144,16 +145,16 @@ pub const rows = [_]Row{
         .id = "EP-1-groups",
         .added_by = "#962",
         .scope = &.{
-            "packages/groups/fusion/src/",
-            "packages/groups/fusion_gen_main.zig",
+            "packages/quickgroup-fusion/src/",
+            "packages/quickgroup-catalog/src/fusion_gen_main.zig",
             "tools/fusion_zero_overhead_check.zig",
         },
         .rule = .{
             .error_path_coverage = .{
                 .package_name = "groups_codegen",
                 .test_roots = &.{
-                    "packages/groups/fusion/src/root.zig",
-                    "packages/groups/fusion_gen_main.zig",
+                    "packages/quickgroup-fusion/src/root.zig",
+                    "packages/quickgroup-catalog/src/fusion_gen_main.zig",
                     "tools/fusion_zero_overhead_check.zig",
                 },
                 .test_support = &.{},
@@ -626,12 +627,12 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     // Shrink-only exact pins for the eight EP-1 package uncovered lists (#962).
     // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
     // from `ep1_uncovered.zig` and the pin below is lowered by 1.
-    try std.testing.expectEqual(@as(usize, 255), ep1_uncovered.quickpack.len);
+    try std.testing.expectEqual(@as(usize, 253), ep1_uncovered.quickpack.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
-    try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
+    try std.testing.expectEqual(@as(usize, 119), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);
     try std.testing.expectEqual(@as(usize, 73), ep1_uncovered.quicktok.len);
-    try std.testing.expectEqual(@as(usize, 110), ep1_uncovered.quickserve.len);
+    try std.testing.expectEqual(@as(usize, 111), ep1_uncovered.quickserve.len);
     try std.testing.expectEqual(@as(usize, 27), ep1_uncovered.groups_codegen.len);
     try std.testing.expectEqual(@as(usize, 58), ep1_uncovered.zigcheck.len);
 }

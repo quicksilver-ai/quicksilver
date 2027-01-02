@@ -409,6 +409,21 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     defer a.free(via_out);
     try std.testing.expectEqualStrings("output-ok", via_out);
 
+    // 4c. `replaceVerifiedFile` changes nothing if the reader refuses the text or it is over the limit (#2362).
+    const Reader = struct {
+        want: []const u8,
+        pub fn verify(self: @This(), _: std.mem.Allocator, text: []const u8) !void {
+            if (!std.mem.eql(u8, self.want, text)) return error.OtherMeaning;
+        }
+    };
+    const limit: fsopen.Policy = .{ .source = .project, .max_bytes = 8 };
+    try fsopen.replaceVerifiedFile(a, proj.fd, "sub/v.txt", "12345678", limit, Reader{ .want = "12345678" });
+    try std.testing.expectError(error.OtherMeaning, fsopen.replaceVerifiedFile(a, proj.fd, "sub/v.txt", "new", limit, Reader{ .want = "old" }));
+    try std.testing.expectError(fsopen.Error.TooLarge, fsopen.replaceVerifiedFile(a, proj.fd, "sub/v.txt", "123456789", limit, Reader{ .want = "123456789" }));
+    const verified = try fsopen.readAlloc(a, proj.fd, "sub/v.txt", limit);
+    defer a.free(verified);
+    try std.testing.expectEqualStrings("12345678", verified);
+
     // 5. removeStaleTemps cleans `.<name>.fsopen-*` without touching other files.
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack.yaml.fsopen-123456", .data = "stale" });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.other.fsopen-123456", .data = "keep" });
@@ -1514,6 +1529,9 @@ test "createNewFile: one of several creators wins, and an existing name stays as
             self.winner.store(id, .release);
         }
     };
+    // The umask belongs to the whole process. The threads must not leave another one behind, and it counts
+    // for their files as for every other new file.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "before", .data = "" });
     for (0..100) |i| {
         var name_buf: [16]u8 = undefined;
         var round: Round = .{ .dir_fd = root_dir.fd, .name = try std.fmt.bufPrint(&name_buf, "new-{d}", .{i}) };
@@ -1526,6 +1544,13 @@ test "createNewFile: one of several creators wins, and an existing name stays as
         defer a.free(text);
         try std.testing.expectEqualSlices(u8, &.{@as(u8, @intCast(round.winner.load(.acquire)))}, text);
     }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "after", .data = "" });
+    const look: fsopen.Policy = .{ .source = .project, .max_bytes = 0 };
+    const before = (try fsopen.statAnyOptional(a, root_dir.fd, "before", look)).?;
+    const after = (try fsopen.statAnyOptional(a, root_dir.fd, "after", look)).?;
+    try std.testing.expectEqual(before.mode, after.mode);
+    const made = (try fsopen.statAnyOptional(a, root_dir.fd, "new-0", look)).?;
+    try std.testing.expectEqual(before.mode, made.mode);
 
     // A link is an existing name too, also if it points nowhere.
     try fsopen.createSymlinkAtZ(root_dir.fd, "nowhere", "link");

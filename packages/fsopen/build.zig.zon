@@ -1,6 +1,6 @@
 .{
     .name = .fsopen,
-    .version = "0.1.0",
+    .version = "0.1.2",
     .fingerprint = 0x54298b432bd64498,
     .minimum_zig_version = "0.17.1",
     .paths = .{

@@ -93,6 +93,15 @@ fn head(a: Allocator) !?[]const u8 {
     return if (try isPublished(a, id)) id else null;
 }
 
+/// Whether the slot `id` is from qpk before 0.7.0. Its digest has the v1 form, so `rollback` cannot restore it.
+fn isLegacySlot(a: Allocator, id: []const u8) !bool {
+    const digest = try fsopen.readOptional(a, fsopen.CWD, try child(a, try child(a, root, id), "digest"), .{
+        .source = .project,
+        .max_bytes = manifest.lock_max_bytes,
+    }) orelse return false;
+    return manifest.isV1TreeDigest(std.mem.trim(u8, digest, " \t\r\n"));
+}
+
 /// "Installed" means that the store has a lock of its own.
 fn isInstalled(a: Allocator) !bool {
     var opened = try store_mod.Store.open(a, ".", .live);
@@ -119,11 +128,11 @@ pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8
     const before: ?[]const u8 = if (try fetcher.completeGenerationDigest(a, live)) |digest| blk: {
         try activation.writeFileDurable(a, io, try child(a, slot, "digest"), try manifest.formatTreeDigestV2(a, &digest));
         break :blk try activation.finishedName(a, slot);
-    } else head(a) catch |err| switch (err) {
+    } else if (head(a) catch |err| switch (err) {
         // A new install repairs a store whose pointer is broken.
         error.InvalidHistory, error.PathEscape => null,
         else => return err,
-    };
+    }) |id| (if (try isLegacySlot(a, id)) null else id) else null;
 
     const path = try child(a, stage, pointer_name);
     if (before) |id| {
@@ -439,7 +448,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     return report;
 }
 
-test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
+test "error-path: isPublished, head, isLegacySlot, isInstalled, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -503,6 +512,11 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
         try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-WEIGHT" });
         try displaced(gpa, io, "stage", Project.unfinished);
         try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, "qpk-WEIGHT");
+        // A slot of qpk 0.6.0 has a v1 digest, and no rollback restores it: the new store does not point to it.
+        try cwd.writeFile(io, .{ .sub_path = root ++ "/qpk-WEIGHT/digest", .data = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n" });
+        try displaced(gpa, io, "stage", Project.unfinished);
+        try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, null);
+        try cwd.deleteFile(io, root ++ "/qpk-WEIGHT/digest");
         try cwd.deleteTree(io, live);
     }
 
@@ -515,6 +529,7 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
                 try std.testing.expect(try isInstalled(arena.allocator()));
                 try std.testing.expect(!try isPublished(arena.allocator(), "qpk-SLOT01"));
                 try std.testing.expectEqualStrings("qpk-WEIGHT", (try head(arena.allocator())).?);
+                try std.testing.expect(!try isLegacySlot(arena.allocator(), "qpk-WEIGHT"));
                 const slot = try next(arena.allocator());
                 try std.testing.expectEqualStrings(root ++ "/qpk-WEIGHT", slot.?);
             }

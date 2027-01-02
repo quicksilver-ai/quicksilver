@@ -13,7 +13,7 @@ namespace mlx::core::bridge {
 enum class ErrorType { invalid_argument, out_of_range, runtime_error, overflow_error };
 
 // The name X of a text "<op>: X" or "<op>: X (<arrays>)", where X is one of Quicksilver's error
-// names (src/types.zig Error), written in CamelCase; empty for any other text.
+// names (packages/quicksilver-core/types.zig Error), written in CamelCase; empty for any other text.
 inline std::string error_name(const std::string& msg) {
   auto end = std::min(msg.find(" ("), msg.size());
   auto colon = msg.rfind(": ", end);

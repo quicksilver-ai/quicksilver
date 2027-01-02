@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 package:
   name: qs_nonfinite
-  version: 0.1.0
+  version: 0.1.1
   kind: lib
   license: Apache-2.0
   header: qs_nonfinite.h

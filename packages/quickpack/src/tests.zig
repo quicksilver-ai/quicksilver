@@ -49,6 +49,8 @@ const registry_mod = @import("registry.zig");
 
 comptime {
     _ = @import("command_error.zig");
+    _ = @import("address.zig");
+    _ = @import("logins.zig");
     _ = store_mod;
     _ = receipt_tests;
     _ = global_store_tests;
@@ -694,7 +696,7 @@ test "quickpack.scanner: paranoid detection of pipe-to-shell, pickle, secrets, a
         \\if (cb == NULL || shared_event == NULL) return -1;
         \\pub fn mlx_eval(v: mlx_vector_array) c_int { return 0; }
     ;
-    try scanner.scanTextBuffer(&clean_rep, "src/c/qs_metal.m", benign);
+    try scanner.scanTextBuffer(&clean_rep, "packages/quicksilver-core/c/qs_metal.m", benign);
     try std.testing.expectEqual(@as(usize, 0), clean_rep.findings.items.len);
 }
 
@@ -5461,7 +5463,7 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "packages/quickbatch/quickpack.yaml",
         "packages/quickquant/quickpack.yaml",
         "packages/quickstream/quickpack.yaml",
-        "packages/groups/common/quickpack.yaml",
+        "packages/quickgroup-common/quickpack.yaml",
         "packages/backends/quickcuda/quickpack.yaml",
         "packages/backends/quickhip/quickpack.yaml",
         "packages/backends/quickrdna4/quickpack.yaml",
@@ -6179,7 +6181,36 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
     }
 }
 
-test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputError" {
+test "a manifest with a login in an address is refused, whatever key holds it" {
+    const a = std.testing.allocator;
+    const head = "package:\n  name: demo\nlibs:\n  dep:";
+    for ([_]struct { text: []const u8, line: usize }{
+        .{ .text = head ++ " https://key@host/a.tar.gz\n", .line = 4 },
+        .{ .text = head ++ " git+ssh://git:key@host/a.git@v1\n", .line = 4 },
+        .{ .text = head ++ "\n    source: git+https://me:key@host/a.git@v1\n", .line = 5 },
+        .{ .text = head ++ "\n    source: HTTPS://key@host/a\n", .line = 5 },
+        .{ .text = head ++ "\n    source: git\n    url: https://user@github.com/o/r.git\n", .line = 6 },
+        .{ .text = head ++ "\n    repo: https://key@github.com/o/r\n", .line = 5 },
+        .{ .text = head ++ "\n    path: https://key@host/a\n", .line = 5 },
+        .{ .text = head ++ "\n    url: https://key@host/a\n    unknown: 1\n", .line = 5 },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.text});
+        var where: qsyaml.Diagnostic = .{};
+        try std.testing.expectError(error.AddressHoldsLogin, manifest.Manifest.parseFromYamlAt(a, case.text, &where));
+        try std.testing.expectEqual(case.line, where.line);
+    }
+    for ([_][]const u8{
+        "extra_deps:\n  dep: https://key@host/a.tar.gz\n",
+        "extra_deps:\n  dep:\n    source: git\n    url: https://key@host/a.git\n    rev: v1\n",
+    }) |text| {
+        errdefer std.debug.print("case: {s}\n", .{text});
+        try std.testing.expectError(error.AddressHoldsLogin, adapter.AdapterOverlay.parseFromYaml(a, text));
+    }
+    var legal = try manifest.Manifest.parseFromYaml(a, head ++ "\n    source: git\n    url: ssh://git@host/a.git\n    rev: v1\n");
+    legal.deinit();
+}
+
+test "quickpack.release: 35-case matrix and 17 oracle extras via releaseInputError" {
     const alloc = std.testing.allocator;
     const Case = struct { id: []const u8, expect_accept: bool, text: []const u8 };
     const cases = [_]Case{
@@ -6189,7 +6220,6 @@ test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputErr
         .{ .id = "U04", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: git@github.com:quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git/\n    rev: \"main\"\n" },
         .{ .id = "U06", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/Quicksilver-AI/QuickSilver\n    rev: \"main\"\n" },
-        .{ .id = "U07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://user@github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U08", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U09", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U10", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://www.github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
@@ -11391,6 +11421,39 @@ test "#466 P20: LockEntry.displayVersionAlloc routes through installedManifest a
     try std.testing.expect(sym_v == null);
 }
 
+test "#2090: LockEntry.displayVersionAlloc reads the tag prefix of the release that a package from a subfolder pins" {
+    const alloc = std.testing.allocator;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "quickserve"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try alloc.dupe(u8, "git+https://github.com/quicksilver-ai/quicksilver.git"),
+        .subdir = try alloc.dupe(u8, "packages/quickserve"),
+        .commit = try alloc.dupe(u8, "48efb88bc6c2abcdef0123456789abcdef012345"),
+        .tag = try alloc.dupe(u8, "qsrv-v0.1.4"),
+        .archive_sha256 = try alloc.dupe(u8, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    };
+    defer entry.deinit(alloc);
+    try entry.edges.append(alloc, .{
+        .from = try alloc.dupe(u8, "root:global"),
+        .want = try alloc.dupe(u8, "^0.1.4"),
+        .tag = try alloc.dupe(u8, "qsrv-v0.1.4"),
+    });
+
+    const pinned = try entry.displayVersionAlloc(alloc, null);
+    defer if (pinned) |v| alloc.free(v);
+    try std.testing.expectEqualStrings("0.1.4", pinned orelse "null");
+
+    // Without a release pin the lock does not say which prefix names the package.
+    alloc.free(entry.archive_sha256.?);
+    entry.archive_sha256 = null;
+    const unpinned = try entry.displayVersionAlloc(alloc, null);
+    if (unpinned) |v| alloc.free(v);
+    try std.testing.expect(unpinned == null);
+}
+
 test "#466 F-P21: backend library names share one rule; unloadable refused, helpers still wired" {
     const backend_catalog = @import("backend_catalog");
     const alloc = std.testing.allocator;
@@ -11398,7 +11461,7 @@ test "#466 F-P21: backend library names share one rule; unloadable refused, help
     const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
     const host_os = if (@import("builtin").os.tag == .macos) "macos" else "linux";
 
-    // Single shared rule check (owned by `backend_catalog`, delegated by `src/backend/registry.zig`).
+    // Single shared rule check (owned by `backend_catalog`, delegated by `packages/quicksilver-core/backend/registry.zig`).
     try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.dylib", ".dylib"));
     try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.so", ".so"));
     try std.testing.expect(!backend_catalog.isBackendLibFilename("libquickrdna.dylib", ".dylib"));
@@ -13898,9 +13961,9 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
     defer m.deinit();
     const dep = &m.deps.items[0];
 
-    // 1. Mid-pack interruption: `model.safetensors` succeeds, `config.json` fails with 404.
-    //    Second run skips `model.safetensors` (0 HTTP requests for it!) and completes pack,
-    //    downloading extra `tokenizer.json` beside weights and ignoring `unpinned_extra.bin`.
+    // 1. `config.json` fails with 404 before `model.safetensors` is asked for, because weights come last.
+    //    Second run completes the pack, downloading extra `tokenizer.json` beside weights and
+    //    ignoring `unpinned_extra.bin`.
     {
         const store_a = try std.fmt.allocPrint(alloc, "{s}/store_a", .{root2});
         defer alloc.free(store_a);
@@ -13920,7 +13983,13 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
             }),
         );
 
-        // Now allow `config.json` and clear request log; resume must NOT re-download `model.safetensors`.
+        const u_log = try std.fmt.allocPrint(alloc, "{s}/__log__", .{base_url});
+        defer alloc.free(u_log);
+        const failed_log = try httpGet(alloc, io, u_log);
+        defer alloc.free(failed_log);
+        try std.testing.expect(std.mem.indexOf(u8, failed_log, "model.safetensors") == null);
+
+        // Now allow `config.json` and clear request log.
         const u_ok = try std.fmt.allocPrint(alloc, "{s}/__set__/ok_cfg", .{base_url});
         defer alloc.free(u_ok);
         alloc.free(try httpGet(alloc, io, u_ok));
@@ -13935,12 +14004,9 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
         });
         defer le.deinit(alloc);
 
-        const u_log = try std.fmt.allocPrint(alloc, "{s}/__log__", .{base_url});
-        defer alloc.free(u_log);
         const log_json = try httpGet(alloc, io, u_log);
         defer alloc.free(log_json);
-        // `model.safetensors` was already SHA-256 verified in `.partial/` -> zero HTTP requests!
-        try std.testing.expect(std.mem.indexOf(u8, log_json, "model.safetensors") == null);
+        try std.testing.expect(std.mem.indexOf(u8, log_json, "model.safetensors") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "config.json") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "tokenizer.json") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "unpinned_extra.bin") == null);
@@ -15594,7 +15660,7 @@ test "#1523 item 7: pinned foo.part + foo coexist without collision and case-ali
     try std.testing.expectEqualStrings(part_bytes, got_part);
 }
 
-test "hf file list: every page is read, and a file name with URL characters fetches that file" {
+test "hf files: every page is read, names with URL characters work, and a refused package costs no second download" {
     // A stand-in for the Hugging Face API that returns its file list in pages of two entries.
     const HfPages = struct {
         root: []const u8,
@@ -15612,6 +15678,9 @@ test "hf file list: every page is read, and a file name with URL characters fetc
             \\    "foreign": {"a.json": b"a", "b.json": b"b"},
             \\    "endless": {"a.json": b"a"},
             \\    "joined": {"Data.json": b"1", "data.json": b"2", "Sub/a.json": b"3", "sub/b.json": b"4"},
+            \\    "program": {"a.safetensors": b"{}", "z.bin": b"\x7fELF" + bytes(60)},
+            \\    "spoofed": {"a.safetensors": b"no header", "z.bin": b"data"},
+            \\    "pickled": {"a.json": b"{}", "z.pt": b"pickle"},
             \\    # "a" and "aA.json" are what an unescaped name asks for.
             \\    "odd": {**{n: b"right bytes of " + n.encode() for n in ODD}, "a": b"WRONG", "aA.json": b"WRONG"},
             \\}
@@ -15636,6 +15705,7 @@ test "hf file list: every page is read, and a file name with URL characters fetc
             \\            if repo == "foreign": link = f"http://127.0.0.1:1{u.path}?cursor=2"
             \\            if repo == "endless": link = f"{me}{u.path}?recursive=true&cursor=0"
             \\            return self.answer(200, json.dumps(items).encode(), link)
+            \\        with open(sys.argv[1] + ".log", "a") as log: log.write(u.path + "\n")
             \\        body = REPOS[parts[2]].get(unquote(u.path.split(f"/resolve/{REV}/", 1)[-1]))
             \\        self.answer(404, b"") if body is None else self.answer(200, body)
             \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -15747,6 +15817,27 @@ test "hf file list: every page is read, and a file name with URL characters fetc
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+
+    // Each refused package is installed twice (#2377). A native program stops the install before the
+    // weights, a pickle file before every download, and nothing is loaded a second time.
+    const elf = "\x7fELF" ++ @as([60]u8, @splat(0));
+    const Refused = struct { repo: []const u8, weights: ?[]const u8, other: []const u8, other_body: []const u8, weight_requests: usize, other_requests: usize };
+    for ([_]Refused{
+        .{ .repo = "program", .weights = "{}", .other = "z.bin", .other_body = elf, .weight_requests = 0, .other_requests = 1 },
+        .{ .repo = "spoofed", .weights = "no header", .other = "z.bin", .other_body = "data", .weight_requests = 1, .other_requests = 1 },
+        .{ .repo = "pickled", .weights = null, .other = "z.pt", .other_body = "pickle", .weight_requests = 0, .other_requests = 0 },
+    }) |r| {
+        const weight_pin = if (r.weights) |body| try HfPages.pinLine(a, "a.safetensors", body) else "";
+        const pins = try std.mem.concat(a, u8, &.{ weight_pin, try HfPages.pinLine(a, r.other, r.other_body) });
+        for (0..2) |_| {
+            try std.testing.expectError(fetcher.FetchError.SecurityScanFailed, hf.install(a, io, r.repo, "pin", pins));
+        }
+        const log = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/port.txt.log", .{hf.root}), a, .limited(64 * 1024));
+        errdefer std.debug.print("{s}:\n{s}\n", .{ r.repo, log });
+        const base = try std.fmt.allocPrint(a, "/org/{s}/resolve/{s}/", .{ r.repo, HfPages.REV });
+        try std.testing.expectEqual(r.weight_requests, std.mem.count(u8, log, try std.mem.concat(a, u8, &.{ base, "a.safetensors" })));
+        try std.testing.expectEqual(r.other_requests, std.mem.count(u8, log, try std.mem.concat(a, u8, &.{ base, r.other })));
+    }
 }
 
 test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte overshoot and chunked overshoot" {

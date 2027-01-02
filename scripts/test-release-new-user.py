@@ -266,9 +266,13 @@ class Candidates:
             else:
                 receipts = [json.loads(p.read_text()) for p in sorted(dist.glob("*.meta.json"))]
             files = [p for p in dist.iterdir() if not p.name.endswith(".meta.json")]
-            folder = self.add(name, files, f"{package}-{self.versions[name]}-source.tar.gz", receipts, f"packages/{package}")
+            source = f"{package}-{self.versions[name]}-source.tar.gz"
             if name == "qpk":
-                self.qpk_release = folder
+                self.qpk_release = self.add(name, files, source, receipts, f"packages/{package}")
+            else:
+                # The run makes no source archive of qsrv: `qpk publish` packs it.
+                h.pack_package_source(str(self.source(QS)), package, str(self.work / f"{package}-source"), str(self.work / source))
+                self.add(name, [*files, self.work / source], source, receipts)
 
     def qwen4(self):
         source = self.work / f"qwen4-{self.versions['qwen4']}-source.tar.gz"
@@ -373,7 +377,7 @@ def new_user(c):
         u.sh(f"qpk install {name}", f"'{qpk}' install {name}", want=[] if name == "omlx" else [f"qpk: {package}: ready-built for "])
         found = declared_range(u.home, package)
         record(f"new: {name} has a range that takes {c.version(name)}", found is not None and allows(found, c.version(name)), str(found))
-    u.sh("qpk list -g names the packages", f"'{qpk}' list -g", want=["] quickserve (", f"locked={c.version('qwen4')}@", f"locked={c.version('omlx')}@"])
+    u.sh("qpk list -g names the packages", f"'{qpk}' list -g", want=["] quickserve (", f"locked={c.version('qsrv')}@", f"locked={c.version('qwen4')}@", f"locked={c.version('omlx')}@"])
     u.sh("qpk verify -g", f"'{qpk}' verify -g")
     u.sh("qsrv --version", "command -v qsrv qslv && qsrv --version", want=[f"{u.home}/.local/bin/qsrv", f"qsrv {c.version('qsrv')}"])
     u.sh("qsrv finds qwen4 from an empty folder", "qsrv recipe show", want=["using your packages in ", "qwen4"])
@@ -410,7 +414,7 @@ def updating_user(c):
 
     # The qpk of the release, and GitHub as it is today.
     u.sh("the install script over today's qpk", f"sh '{c.installer}' --release-dir '{c.qpk_release}' && qpk --version", want=[f"qpk {c.version('qpk')}"], forbid=["[test-key]"])
-    u.sh("the new qpk accepts what today's qpk installed", "qpk list -g && qpk verify -g && qpk install -g", want=["] quickserve (", f"locked={today['qwen4']}@", f"locked={today['omlx']}@"])
+    u.sh("the new qpk accepts what today's qpk installed", "qpk list -g && qpk verify -g && qpk install -g", want=["] quickserve (", f"locked={today['qsrv']}@", f"locked={today['qwen4']}@", f"locked={today['omlx']}@"])
     u.sh("the new qpk takes today's lock with --frozen", "qpk install --frozen && qpk verify", project)
 
     u.env = c.after(u.env)

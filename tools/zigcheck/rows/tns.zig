@@ -6,7 +6,7 @@ const Row = root.Row;
 
 pub const rows = [_]Row{
     .{
-        // Tensor location single owner (#1155): only `src/types.zig` may name `TensorLoc`
+        // Tensor location single owner (#1155): only `packages/quicksilver-core/types.zig` may name `TensorLoc`
         // or access `tensor_loc` outside test blocks. Every caller goes through `Tensor`
         // read accessors and checked owner mutators (`advanceBytes`, `advanceForReplay`,
         // `rebindBuffer`, `withInline`, `withHost`, `clearBacking`, `withPatch`, `clearPatch`,
@@ -15,7 +15,7 @@ pub const rows = [_]Row{
         .added_by = "tensor-loc-owner-1155",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/types.zig" },
+            .{ .path = "packages/quicksilver-core/types.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -340,7 +340,7 @@ test "MLX-MATH-1 and MLX-MATH-2 forbid transcendental builtins and std.math call
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }
 
-test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test blocks" {
+test "TNS-LOC-1 confines TensorLoc and tensor_loc to packages/quicksilver-core/types.zig outside test blocks" {
 
     const std = @import("std");
     const zc = @import("../root.zig");
@@ -358,9 +358,9 @@ test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test 
 
     // Negative fixtures: non-owner files touching TensorLoc or tensor_loc must be rejected.
     const reds = [_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "src/replay.zig", .src = "pub fn bad(t: anytype) void { t.tensor_loc = .none; }\n" },
+        .{ .path = "packages/quicksilver-core/replay.zig", .src = "pub fn bad(t: anytype) void { t.tensor_loc = .none; }\n" },
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "pub fn bad(loc: TensorLoc) void { _ = loc; }\n" },
-        .{ .path = "packages/groups/qwen4/src/controls.zig", .src = "pub fn bad(t: anytype) bool { return t.tensor_loc == .none; }\n" },
+        .{ .path = "packages/quickgroup-qwen4/src/controls.zig", .src = "pub fn bad(t: anytype) bool { return t.tensor_loc == .none; }\n" },
     };
     for (reds) |c| {
         try expectCleanParse(a, c.src);
@@ -369,7 +369,7 @@ test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test 
         try std.testing.expect(hasFindingId(&rep, "TNS-LOC-1"));
     }
 
-    // Positive fixtures: src/types.zig and test blocks in other files are allowed.
+    // Positive fixtures: packages/quicksilver-core/types.zig and test blocks in other files are allowed.
     const green_owner =
         \\pub const TensorLoc = union(enum) { none };
         \\pub fn ok(t: anytype) TensorLoc { return t.tensor_loc; }
@@ -382,8 +382,8 @@ test "TNS-LOC-1 confines TensorLoc and tensor_loc to src/types.zig outside test 
     defer rep.deinit(a);
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
     defer st.deinit(a);
-    try zc.rules.checkBytes(a, "src/types.zig", green_owner, &single, NO_ALLOW, &st, &rep);
-    try zc.rules.checkBytes(a, "src/replay.zig", green_test, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/quicksilver-core/types.zig", green_owner, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/quicksilver-core/replay.zig", green_test, &single, NO_ALLOW, &st, &rep);
     try st.finalize(a, &single, NO_ALLOW, &rep);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }
@@ -415,8 +415,8 @@ test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, rawBoxFromArr, and raw()/r
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = b.rawConst(); }\n" },
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = @field(b, \"raw\")(); }\n" },
         .{ .path = "packages/quickmlx/src/mlx.zig", .src = "pub fn mlx_bad(b: anytype) void { _ = @field(b, \"rawConst\")(); }\n" },
-        .{ .path = "src/replay.zig", .src = "pub fn bad(b: anytype) void { _ = b._tensor_raw; }\n" },
-        .{ .path = "src/replay.zig", .src = "pub fn bad(b: anytype) void { _ = b.raw(); }\n" },
+        .{ .path = "packages/quicksilver-core/replay.zig", .src = "pub fn bad(b: anytype) void { _ = b._tensor_raw; }\n" },
+        .{ .path = "packages/quicksilver-core/replay.zig", .src = "pub fn bad(b: anytype) void { _ = b.raw(); }\n" },
     };
     for (reds) |c| {
         try expectCleanParse(a, c.src);
@@ -452,7 +452,7 @@ test "MLX-BOX-1 confines _tensor_raw, viewBaseTensor, rawBoxFromArr, and raw()/r
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
     defer st.deinit(a);
     try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", green_owner, &single, NO_ALLOW, &st, &rep);
-    try zc.rules.checkBytes(a, "src/replay.zig", green_test, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/quicksilver-core/replay.zig", green_test, &single, NO_ALLOW, &st, &rep);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }
 

@@ -67,11 +67,12 @@ broken_commit() {
   commit_all "$*"
 }
 backend_dir=packages/backends/quickcuda
-no_build_file=$(broken_commit build.zig.zon "$backend_dir" src)
-no_zon_file=$(broken_commit build.zig "$backend_dir" src)
-no_backend=$(broken_commit build.zig build.zig.zon packages/backends/quickmetal src)
-unsafe_path=$(broken_commit ../x build.zig build.zig.zon "$backend_dir" src)
-bad_row=$(broken_commit build.zig build.zig.zon "$backend_dir" $'src\ncuda_files packages/groups')
+core_dir=packages/quicksilver-core
+no_build_file=$(broken_commit build.zig.zon "$backend_dir" "$core_dir")
+no_zon_file=$(broken_commit build.zig "$backend_dir" "$core_dir")
+no_backend=$(broken_commit build.zig build.zig.zon packages/backends/quickmetal "$core_dir")
+unsafe_path=$(broken_commit ../x build.zig build.zig.zon "$backend_dir" "$core_dir")
+bad_row=$(broken_commit build.zig build.zig.zon "$backend_dir" "$core_dir"$'\ncuda_files packages/quickgroup-common')
 
 export HOME=$work/home QUICKPACK_HOME=$work/qpk QPK_NO_MODIFY_PATH=1 QPK_GITHUB_API_URL=off
 mkdir -p "$HOME" "$QUICKPACK_HOME"
@@ -205,14 +206,14 @@ backends:
     source: github
     repo: fixture/copy
     rev: "$moved"
-    files: [build.zig, src]
+    files: [build.zig, scripts]
     entrypoints:
       cuda:
         library: "zig-out/lib/libquickcuda{ext}"
         symbol: qs_backend_plugin_init_v3
 YAML
   install_cuda
-  test -d .quickpack/backends/quickcuda/src
+  test -d .quickpack/backends/quickcuda/scripts
   test ! -e .quickpack/backends/quickcuda/packages
 }
 

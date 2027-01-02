@@ -1126,6 +1126,33 @@ fn byteLevelJson(gpa: Allocator, words: []const []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+test "quicktok (#2414): quickformats gives the same text for each token" {
+    const gpa = std.testing.allocator;
+    const plain = try byteLevelJson(gpa, &.{ "hi\xF0", " \"\\", "\u{FFFD}" });
+    defer gpa.free(plain);
+    // Characters that stand for no byte: one of the vocabulary's own, and one behind the table (U+0144).
+    const json = try std.mem.replaceOwned(u8, gpa, plain, "\"vocab\":{\"<s>\":1", "\"vocab\":{\"<s>\":1,\"a\u{4E2D}\u{0144}\u{0143}\":2,\"\u{00AD}\":3");
+    defer gpa.free(json);
+    var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
+    defer tok.deinit();
+    const texts = try quickformats.tokenizer_json.tokenTextsAlloc(gpa, json, 400);
+    defer texts.deinit(gpa);
+    var with_text: usize = 0;
+    for (texts.by_id, 0..) |got, id| {
+        errdefer std.debug.print("token {d}\n", .{id});
+        const want = try tok.decodeTokenRawBytesAlloc(gpa, @intCast(id));
+        defer if (want) |w| gpa.free(w);
+        // Id 1 is the added token.
+        if (id == 1 or want == null) {
+            try std.testing.expectEqual(@as(?[]const u8, null), got);
+        } else {
+            try std.testing.expectEqualStrings(want.?, got.?);
+            with_text += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2 + 256 + 3), with_text);
+}
+
 /// The character that stands for byte `b` in a ByteLevel vocabulary (GPT-2 `bytes_to_unicode`).
 fn byteLevelChar(b: u8) u21 {
     var next: u21 = 256;

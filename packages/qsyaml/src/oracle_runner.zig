@@ -395,7 +395,7 @@ const SHIPPED_FILES = [_][]const u8{
     "packages/backends/quickhip/quickpack.yaml",
     "packages/backends/quickmetal/quickpack.yaml",
     "packages/backends/quickrdna4/quickpack.yaml",
-    "packages/groups/common/quickpack.yaml",
+    "packages/quickgroup-common/quickpack.yaml",
     "packages/quickbatch/quickpack.yaml",
     "packages/quickdevice/quickpack.yaml",
     "packages/quickdevice/src/fixtures/apple-m5-ultra-512.yaml",

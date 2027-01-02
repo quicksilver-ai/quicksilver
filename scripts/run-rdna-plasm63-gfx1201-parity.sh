@@ -18,26 +18,26 @@ trap 'rm -rf "$TMP"' EXIT
 
 SOURCES=(
   # 9 new ROCm/plasm 63fd4bb gfx1201 kernels (4 rdna_matmul + 1 rdna_moe + 4 rdna_recurrent)
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q4_0_b4_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b4_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b4_k8192.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_lmhead_q4_0_b4_r128.s"
-  "packages/groups/rdna_moe/kernels/gfx1201/k_router_dedup_b8.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1201/k_delta128_b4_fast.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1201/k_hc_comb_norm.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1201/k_hc_norm.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1201/pf_misc_mtp_pack.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q4_0_b4_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q8_b4_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q8_b4_k8192.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_lmhead_q4_0_b4_r128.s"
+  "packages/quickgroup-rdna-moe/kernels/gfx1201/k_router_dedup_b8.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_delta128_b4_fast.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_hc_comb_norm.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_hc_norm.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1201/pf_misc_mtp_pack.s"
   # 8-row baselines + uniform B=1..8 BF16 GEMV compared for #204 bit-exact row invariance
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q4_0_b8_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b8_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b8_k8192.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_lmhead_q4_0_b1_r128.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_lmhead_q4_0_b8_r128.s"
-  "packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_bf16_b8_fast.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1201/k_delta128_b8_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q4_0_b8_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q8_b8_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q8_b8_k8192.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_lmhead_q4_0_b1_r128.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_lmhead_q4_0_b8_r128.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_bf16_b8_fast.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_delta128_b8_fast.s"
   # Drafter top-16 LM-head + stage-2 reduction kernels (exact lowest-index tie-break)
-  "packages/groups/rdna_drafter/kernels/gfx1201/k_df_lmhead_q4_0_b7_topk16_r128.s"
-  "packages/groups/rdna_drafter/kernels/gfx1201/k_df_topk16_s2_r128.s"
+  "packages/quickgroup-rdna-drafter/kernels/gfx1201/k_df_lmhead_q4_0_b7_topk16_r128.s"
+  "packages/quickgroup-rdna-drafter/kernels/gfx1201/k_df_topk16_s2_r128.s"
 )
 
 OBJS=()
