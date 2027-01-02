@@ -95,8 +95,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/main.zig", .decl = "resolvePublishTaggerIdent" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "resolvePublishWorktree" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "resolveScanTarget" },
-    .{ .path = "packages/quickpack/src/main.zig", .decl = "runPublishGit" },
-    .{ .path = "packages/quickpack/src/main.zig", .decl = "runPublishGitWithStdin" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "runPublishRefTransaction" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "scanLockedEntries" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "selectTargetLockSection" },
@@ -251,10 +249,7 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/toml.zig", .decl = "Parser.parseTableHeader" },
     .{ .path = "packages/quickpack/src/toml.zig", .decl = "Parser.parseValue" },
     .{ .path = "packages/quickpack/src/toml.zig", .decl = "parse" },
-    .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildChildEnv" },
-    .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildCurlAuthConfig" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "openBatch" },
-    .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "runVoid" },
 };
 
