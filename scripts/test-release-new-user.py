@@ -218,10 +218,17 @@ class Candidates:
         self.repos[slug] = str(bare)
 
     def read_github(self, slug):
-        code, body = h.ask_github(f"https://api.github.com/repos/{slug}/releases?per_page=100")
-        listed = json.loads(body) if code == 200 else []
-        if not 0 < len(listed) < 100:
-            raise SystemExit(f"GitHub's list of releases of {slug}: status {code}, {len(listed)} releases; this test reads one page")
+        listed, page, rows = [], 0, h.RELEASES_PER_PAGE
+        while rows == h.RELEASES_PER_PAGE:
+            page += 1
+            code, body = h.ask_github(f"https://api.github.com/repos/{slug}/releases?per_page={h.RELEASES_PER_PAGE}&page={page}")
+            if code != 200:
+                raise SystemExit(f"GitHub's list of releases of {slug}, page {page}: status {code}")
+            got = json.loads(body)
+            rows = len(got)
+            listed += got
+        if not listed:
+            raise SystemExit(f"GitHub lists no releases of {slug}")
         for name, (repo, _, prefix) in PACKAGES.items():
             if repo != slug:
                 continue

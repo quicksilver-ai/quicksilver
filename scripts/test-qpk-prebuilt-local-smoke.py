@@ -179,6 +179,10 @@ def make_signed_bare_repo(
     return bare, commit_sha
 
 
+# The page size that qpk and install-qpk.sh ask for. A full page makes them ask for the next one.
+RELEASES_PER_PAGE = 100
+
+
 def ask_github(url: str) -> tuple[int, bytes]:
     """Status and body of GitHub's own answer. No answer counts as 502. Uses the same token as qpk, if one is set."""
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -265,7 +269,8 @@ def start_local_release_server(
                         "target_commitish": rel["commit"],
                         "assets": assets,
                     })
-                self._send_json(200, out + (listed or []))
+                page = int(urllib.parse.parse_qs(parsed.query).get("page", ["1"])[0])
+                self._send_json(200, (out + (listed or []))[(page - 1) * RELEASES_PER_PAGE : page * RELEASES_PER_PAGE])
                 return
 
             mt = re.match(r"^/repos/([^/]+/[^/]+)/git/tags/([0-9a-f]{40})$", path)
