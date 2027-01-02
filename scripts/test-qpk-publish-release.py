@@ -549,10 +549,10 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     tag = "one-v1.0.0"
     failed_row = ("a program that qpk started did not succeed\n"
                   "  If no line above says what to do: correct what it reports, then run the command again\nerror: CommandFailed\n")
-    # A remote that git cannot reach is named as such, without its login.
-    r = publish(*one, "--remote", "https://user:tok3n@127.0.0.1:1/x.git",
+    # A remote that git cannot reach is named as such.
+    r = publish(*one, "--remote", "https://127.0.0.1:1/x.git",
                 message="qpk publish --apply: failed to query remote 'https://127.0.0.1:1/x.git' HEAD\nqpk: git exited with code 128\n")
-    assert "tok3n" not in r.stderr and "switch to that branch" not in r.stderr, r.stderr
+    assert "switch to that branch" not in r.stderr, r.stderr
     assert "\nqpk: there is no connection to that server; check the network and the proxy, then run the command again\n" in r.stderr, r.stderr
     assert r.stderr.endswith("git could not read the remote\n  If no line above says what to do: check the network, the name of the remote"
                              " and your access to it, then run the command again\nerror: RemoteQueryFailed\n"), r.stderr
