@@ -605,16 +605,17 @@ def main() -> int:
             assert r.returncode != 0, f"expected v4 refusal for {strict_args}: {out}"
             assert "v4 lockfile" in out and "migrate to v5" in out, f"missing v4 hint for {strict_args}: {out}"
 
-        # Read-only inspect commands (`list`, `tree`, `licenses`, `notices`) allow v4 (even with built dep!).
+        # Read-only inspect commands (`list`, `tree`, `licenses`) allow v4 (even with built dep!).
         run_qpk(qpk, ["list", "--endpoint", "cpu"], proj_v4, env)
         run_qpk(qpk, ["tree"], proj_v4, env)
         r_lic = run_qpk(qpk, ["licenses", "--endpoint", "cpu"], proj_v4, env)
         lic_out = r_lic.stdout + r_lic.stderr
         assert "MISMATCH" not in lic_out, f"v4 licenses should verify cleanly without store mismatch:\n{lic_out}"
         assert "demobuild" in lic_out, f"v4 licenses missing demobuild:\n{lic_out}"
-        r_not = run_qpk(qpk, ["notices", "--endpoint", "cpu"], proj_v4, env)
+        # A v4 lock has no `resolution`, and notices are published, so they wait for the migration.
+        r_not = run_qpk(qpk, ["notices", "--endpoint", "cpu"], proj_v4, env, check=False)
         not_out = r_not.stdout + r_not.stderr
-        assert "demobuild" in not_out, f"v4 notices missing demobuild:\n{not_out}"
+        assert r_not.returncode != 0 and "qpk cannot confirm the entries" in not_out, f"v4 notices:\n{not_out}"
 
         # Mutating command (`lock`) rewrites v4 -> v5 and prints one-line migration notice.
         r_mig = run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
@@ -627,6 +628,8 @@ def main() -> int:
         r_new = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
         assert "will not go back to the version that is replaced now: an older qpk wrote its lock" in r_new.stderr, r_new.stderr
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_v4, env)
+        r_not = run_qpk(qpk, ["notices", "--endpoint", "cpu"], proj_v4, env)
+        assert "demobuild" in r_not.stdout, f"notices after the migration:\n{r_not.stdout}{r_not.stderr}"
         # The v4 installation was the only older one.
         r_back = run_qpk(qpk, ["rollback"], proj_v4, env, check=False)
         assert r_back.returncode != 0 and "NoPreviousInstallation" in r_back.stderr, r_back.stderr
