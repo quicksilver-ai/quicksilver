@@ -138,11 +138,12 @@ class Package:
         self.repository: "tuple[str, str] | None" = None
         # How a project asks for it. qpk gives a package with `standalone: false` only as source.
         self.entry = f"    repo: {SLUG}\n    subdir: {folder}\n    version: \"^{self.version}\"\n"
-        # Whether an install builds it.
-        self.is_built = re.search(r"^entrypoints:\n(?:(?: .*)?\n)*?    build: ", text, re.M) is not None
+        # How an install builds it. Empty: it does not.
+        build = re.search(r"^entrypoints:\n(?:(?: .*)?\n)*?    build: *(.+)$", text, re.M)
+        self.build = build[1].strip(" \"'") if build else ""
         if fields.get("standalone") == "false":
             self.entry += "    source_only: true\n"
-            self.is_built = False
+            self.build = ""
 
 
 def zon(name: str, dependencies: str) -> str:
@@ -188,10 +189,11 @@ def packages_at_the_top(h, work: Path, qsyaml: Package) -> list[Package]:
     h.run_cmd(["git", *ident, "commit", "-qm", "one"], cwd=folder)
     commit = h.run_cmd(["git", "rev-parse", "HEAD"], cwd=folder).stdout.strip()
     found = []
-    for how, line in (("as source", "source_only: true"), ("built by qpk", 'build: "zig build && rm -rf zig-out .zig-cache"')):
+    for how, build in (("as source", ""), ("built by qpk", "zig build && rm -rf zig-out .zig-cache")):
         p = Package(manifest, "")
         p.label, p.repository = f"a package at the top of its repository, {how}", ("acme/top", str(folder))
-        p.entry, p.is_built = f"    repo: acme/top\n    rev: {commit}\n    {line}\n", "build:" in line
+        line = f'build: "{build}"' if build else "source_only: true"
+        p.entry, p.build = f"    repo: acme/top\n    rev: {commit}\n    {line}\n", build
         found.append(p)
     return found
 
@@ -357,16 +359,16 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
         env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1=f"url.file://{folder}.insteadOf", GIT_CONFIG_VALUE_1=f"https://github.com/{slug}.git")
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
     steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
-    if p.is_built:
-        # Only a plain install after `qpk lock` builds. From then on the lock says so, and the second build needs no
-        # network. Without --rebuild, qpk would take the finished build of the first one.
-        steps.append([qpk, "install", "--offline", "--rebuild", *endpoint])
+    if p.build:
+        # qpk needs the network for its install, so its command runs once more in a copy of the installed packages.
+        steps.append(["sh", "-c", f"cp -R .quickpack ../again && chmod -R u+w ../again && cd ../again/{SECTIONS[p.kind]}/{p.name} && rm -rf zig-out && {p.build}"])
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
-        alone = cmd[0] == "zig" or "--offline" in cmd
+        alone = cmd[0] in ("sh", "zig")
         r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
         text = (r.stdout + r.stderr).strip()
         if r.returncode == 0:
-            if p.is_built and cmd[1:2] == ["install"] and "--frozen" not in cmd and f"qpk: building '{p.name}'" not in text:
+            # `qpk lock` writes a lock without builds, and --frozen does what the lock says. So only a plain install builds.
+            if p.build and cmd[1:2] == ["install"] and "--frozen" not in cmd and f"qpk: building '{p.name}'" not in text:
                 return False, f"FAIL: {p.label}: qpk {' '.join(cmd[1:])} did not build it"
             continue
         known = BROKEN.get(p.name)
