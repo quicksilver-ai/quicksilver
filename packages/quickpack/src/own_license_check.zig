@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var problems: usize = 0;
     for (args[2..]) |rel| {
+        errdefer |err| std.debug.print("qpk-own-license-check: cannot check {s}: {s}\n", .{ rel, @errorName(err) });
         problems += if (std.mem.eql(u8, rel, ".")) try checkTop(a, args[1]) else try checkPackage(a, args[1], rel);
     }
     if (problems > 0) {

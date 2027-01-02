@@ -2551,7 +2551,7 @@ pub fn checkOwnPackage(
     dir: *const store.Dir,
     package_name: []const u8,
     policy_opt: ?*const LicensePolicy,
-) (DeclaredError || error{LicenseAccountingMismatch})!OwnReport {
+) (DeclaredError || error{ LicenseAccountingMismatch, InvalidAdapter })!OwnReport {
     var out: OwnReport = .{ .allocator = a };
     errdefer out.deinit();
 
@@ -2566,13 +2566,7 @@ pub fn checkOwnPackage(
     defer if (zon) |*z| z.deinit(a);
     if (try readOwnFile(a, dir, "build.zig.zon", MANIFEST_MAX_BYTES)) |text| {
         defer a.free(text);
-        zon = adapter.parseZigZon(a, text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidAdapter => blk: {
-                try out.add("build.zig.zon is not valid", .{});
-                break :blk null;
-            },
-        };
+        zon = try adapter.parseZigZon(a, text);
     }
 
     var declared: OwnSet = 0;
@@ -2747,7 +2741,7 @@ test "#2459: isOwnDeclaration takes only Apache-2.0, alone or joined with our ot
         try std.testing.expect(!isOwnDeclaration(bad));
 }
 
-test "error-path: checkOwnPackage, add, readOwnFile, addProvenance" {
+test "error-path: checkOwnPackage, readOwnFile, addProvenance" {
     const qsgate = @import("qsgate");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2767,9 +2761,22 @@ test "error-path: checkOwnPackage, add, readOwnFile, addProvenance" {
             var got = try checkOwnPackage(a, d, "demo", null);
             defer got.deinit();
             try std.testing.expectEqual(@as(usize, 4), got.problems.items.len);
+
+            const text = (try readOwnFile(a, d, PROVENANCE_FILE, MANIFEST_MAX_BYTES)).?;
+            defer a.free(text);
+            var out: OwnReport = .{ .allocator = a };
+            defer out.deinit();
+            var has: [OWN_LICENSES.len]?[]const u8 = @splat(null);
+            try addProvenance(&out, text, &has);
+            try std.testing.expectEqual(@as(usize, 1), out.problems.items.len);
         }
     }.body, .{&dir});
     try std.testing.expect(runs >= 2);
+
+    // A build.zig.zon that does not parse is an error: without it nobody knows what a fetch by Zig keeps.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = " });
+    try std.testing.expectError(error.InvalidAdapter, checkOwnPackage(std.testing.allocator, &dir, "demo", null));
+    try tmp.dir.deleteFile(io, "build.zig.zon");
 
     // A folder in the place of the file is an error, not "no file".
     try tmp.dir.deleteFile(io, PROVENANCE_FILE);

@@ -690,6 +690,20 @@ pub const rows = [_]Row{
                 .remover = "none: standalone non-shipped release helper binary",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/own_license_check.zig", .decl = "main" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "non-shipped tool of scripts/check-license.sh reads the folders that the script names",
+                .remover = "none: standalone non-shipped check binary",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/own_license_check.zig", .decl = "main" },
+                .name = "toSlice",
+                .count = 1,
+                .reason = "non-shipped tool of scripts/check-license.sh reads the folders that the script names",
+                .remover = "none: standalone non-shipped check binary",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "buildTestArchive" },
                 .name = "argv",
                 .count = 1,
