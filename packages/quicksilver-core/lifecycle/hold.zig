@@ -1372,3 +1372,33 @@ pub const HoldList = struct {
         }
     }
 };
+
+/// GPU holds that outlive their command buffer, for work that is launched again without one. They count like the
+/// holds of a committed foreign command buffer, so a wait for reuse of such a resource lasts until `release`.
+pub const PinnedHolds = struct {
+    ctx: *HoldContext,
+    list: HoldList,
+
+    /// Holds everything that `src` holds. After an error every count is back where it was.
+    pub fn init(ctx: *HoldContext, src: *const HoldList) Error!PinnedHolds {
+        var list: HoldList = .{};
+        errdefer list.releaseAllOpen();
+        for (src.inline_items[0..src.len]) |h| try list.appendOpen(h);
+        for (src.overflow.items) |h| try list.appendOpen(h);
+        list.promoteAllOpenToGpu();
+        ctx.retain();
+        return .{ .ctx = ctx, .list = list };
+    }
+
+    /// Only if the GPU is proven done.
+    pub fn release(self: *PinnedHolds) void {
+        self.list.releaseAllGpu(self.ctx);
+        self.ctx.unref();
+    }
+
+    /// Without that proof the resources stay held for ever, and the context is lost, so that nobody waits for them.
+    pub fn abandon(self: *PinnedHolds) void {
+        self.list.markAllFaulted(self.ctx);
+        self.ctx.unref();
+    }
+};

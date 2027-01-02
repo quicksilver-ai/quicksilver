@@ -12,6 +12,9 @@ const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const api = @import("cuda_api.zig");
 const Completer = @import("completer.zig").Completer;
+const hold_mod = @import("../lifecycle/hold.zig");
+const Hold = hold_mod.Hold;
+const HoldContext = hold_mod.HoldContext;
 const check = api.check;
 const Error = types.Error;
 const H = *anyopaque;
@@ -667,10 +670,13 @@ pub const GpuEvent = struct {
 
 /// A captured graph that its owner launches many times without a command buffer. A launch ends in an event of the
 /// owner and never wakes the completion thread, so nothing but that event reports its end or a GPU error.
-/// Keeps its kernels, buffers and stream alive until `deinit`.
+/// Every launch uses the same addresses. So everything that the command buffer holds stays reserved from `init` until
+/// `deinit` proves that the GPU is done: no pool hands it out again, and a wait for its reuse lasts that long.
+/// As with a commit, a buffer that was bound without a hold is the duty of the caller.
 pub const PinnedGraph = struct {
     stream: *Stream,
     graph: *CapturedGraph,
+    holds: hold_mod.PinnedHolds,
     launched: bool = false,
 
     /// Takes the graph that `ReplayGraph.replay` encoded into `enc`, as its only work. Call it before `enc.end()`.
@@ -684,9 +690,10 @@ pub const PinnedGraph = struct {
             .graph => |g| g,
             .launch => return error.InvalidShape,
         };
+        const holds = try enc.pinHolds();
         retain(c.stream);
         retain(graph);
-        return .{ .stream = c.stream, .graph = graph };
+        return .{ .stream = c.stream, .graph = graph, .holds = holds };
     }
 
     /// After an error `done` may still show an earlier launch, so do not wait for it.
@@ -702,9 +709,15 @@ pub const PinnedGraph = struct {
         try sub.record(done.raw, error.CommandBufferCommitFailed);
     }
 
-    /// Waits for the stream after a launch. Without proof that the GPU is done, the graph is never freed.
+    /// Waits for the stream after a launch. Without proof that the GPU is done, the graph is never freed and its
+    /// buffers stay reserved.
     pub fn deinit(self: *PinnedGraph) void {
-        if (!self.launched or self.streamIsDone()) release(self.graph);
+        if (!self.launched or self.streamIsDone()) {
+            release(self.graph);
+            self.holds.release();
+        } else {
+            self.holds.abandon();
+        }
         release(self.stream);
     }
 
@@ -3873,13 +3886,117 @@ const StreamCall = enum {
 
 /// Captures a graph of one launch of `kernel` and pins it. The command buffer is never committed.
 fn pinOneLaunch(s: H, kernel: H) !PinnedGraph {
-    const c = try cmdBegin(s, false);
-    defer cmdRelease(c);
-    const enc: encoder.Encoder = .{ .vt = &vtable, .raw = try beginCompute(c) };
+    var cb = try encoder.CommandBuffer.begin(fakeStream(&vtable, s), false);
+    defer cb.release();
+    return pinOneLaunchIn(&cb, kernel, &.{});
+}
+
+/// The same in a command buffer of the caller, which holds `holds`.
+fn pinOneLaunchIn(cb: *encoder.CommandBuffer, kernel: H, holds: []const *Hold) !PinnedGraph {
+    var enc = try cb.beginCompute();
+    defer enc.end();
+    for (holds) |h| try enc.addHold(h);
+    try replayOneLaunch(enc.raw.?, kernel);
+    return .init(&enc);
+}
+
+fn replayOneLaunch(c: H, kernel: H) !void {
     const cmd = [_]hal.ReplayCmd{.{ .pso = kernel, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 }};
     const no_binds: [1]hal.ReplayBind = undefined;
     try replayBatch(c, &cmd, 1, &no_binds, 0, null, 0, null, 0, 0);
-    return .init(&enc);
+}
+
+test "cuda: the pool never hands out a buffer of a pinned graph before the GPU is proven done" {
+    const MemPool = @import("../pool.zig").MemPool;
+    const MemoryLedger = @import("../device_facts.zig").MemoryLedger;
+    for ([_]bool{ true, false }) |proven| {
+        const d = try FakeDriver.device();
+        const s = try streamCreate(d);
+        const stream = fakeStream(&vtable, s);
+        const cubin = fakeCubin(8);
+        const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+        var ledger = MemoryLedger.init(std.math.maxInt(u64));
+        defer ledger.deinit();
+        const hc = try HoldContext.createForQueue(s, null, null, null, &ledger);
+        var dev = fakeDevice(&vtable, d);
+        dev.info.backend = .cuda;
+        var pool = try MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        var done = try GpuEvent.init(dev);
+
+        const first = try pool.acquire(4096);
+        const slab = first.buf.ownerHold().?;
+        var pinned = pin: {
+            var cb = try encoder.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            defer cb.release();
+            break :pin try pinOneLaunchIn(&cb, k.raw, &.{slab});
+        };
+        pool.release(first);
+        try pinned.launch(&done);
+        const during = try pool.acquire(4096);
+        try std.testing.expect(during.buf.ownerHold().? != slab);
+
+        if (!proven) FakeDriver.stream_sync_status = 700;
+        const graph = pinned.graph;
+        const epoch = hc.dropEpoch();
+        pinned.deinit();
+        try std.testing.expect(hc.dropEpoch() > epoch); // Threads that wait for reuse wake up.
+        const after = try pool.acquire(4096);
+        try std.testing.expectEqual(proven, after.buf.ownerHold().? == slab);
+        if (!proven) try std.testing.expectError(error.CommandBufferExecutionFailed, slab.waitForReuse());
+
+        pool.release(during);
+        pool.release(after);
+        pool.deinit();
+        if (!proven) {
+            try std.testing.expect(slab.releaseGpu());
+            release(graph);
+        }
+        hc.destroy();
+        done.deinit();
+        kernelRelease(k.raw);
+        streamRelease(s);
+        deviceRelease(d);
+        try FakeDriver.expectAllFreed();
+    }
+}
+
+test "cuda: a graph is not pinned if one of its buffers cannot take another hold, and no hold is left behind" {
+    const Keep = struct {
+        fn drop(_: *Hold) void {}
+    };
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    var free: Hold = .initFallback(Keep.drop);
+    var full: Hold = .initFallback(Keep.drop);
+    // The command buffer takes the last one.
+    for (0..Hold.MAX_FOREIGN - 1) |_| full.acquireOpen();
+    {
+        var cb = try encoder.CommandBuffer.begin(fakeStream(&vtable, s), false);
+        defer cb.release();
+        try std.testing.expectError(error.Busy, pinOneLaunchIn(&cb, k.raw, &.{ &free, &full }));
+        try std.testing.expectEqual(@as(u32, 2), free.refCount());
+        try std.testing.expectEqual(@as(u32, 1), free.openCount());
+        try std.testing.expectEqual(@as(u32, 0), free.gpuCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, full.openCount());
+        try std.testing.expectEqual(@as(u32, 0), full.gpuCount());
+    }
+    for (0..Hold.MAX_FOREIGN - 1) |_| full.releaseOpen();
+    {
+        var cb = try encoder.CommandBuffer.begin(fakeStream(&vtable, s), false);
+        defer cb.release();
+        var pinned = try pinOneLaunchIn(&cb, k.raw, &.{ &free, &full });
+        try std.testing.expectEqual(@as(u32, 1), full.gpuCount());
+        pinned.deinit();
+    }
+    try std.testing.expect(free.isSoleIdle());
+    try std.testing.expect(full.isSoleIdle());
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
 }
 
 test "cuda: a pinned graph launches into the owner's event without a command, and outlives kernel, stream and cache" {
@@ -3993,6 +4110,22 @@ test "cuda: only an encoder with one graph can be pinned, and only an event of t
 
     const cubin = fakeCubin(8);
     const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
+    // Without the holds of a command buffer that is still open, nothing would reserve the buffers.
+    {
+        var cb = try encoder.CommandBuffer.begin(fakeStream(&vtable, s), false);
+        defer cb.release();
+        var open = try cb.beginCompute();
+        const raw = open.raw.?;
+        try replayOneLaunch(raw, k.raw);
+        const loose: encoder.Encoder = .{ .vt = &vtable, .raw = raw };
+        try std.testing.expectError(error.UnsupportedOperation, PinnedGraph.init(&loose));
+        open.end();
+        try cb.commitAsync();
+        const late: encoder.Encoder = .{ .vt = &vtable, .raw = raw, .handle = cb.handle };
+        try std.testing.expectError(error.UnsupportedOperation, PinnedGraph.init(&late));
+        _ = try cb.wait();
+    }
+    FakeDriver.graph_launches = 0;
     var pinned = try pinOneLaunch(s, k.raw);
     var other = d.*;
     const wrong: GpuEvent = .{ .dev = &other, .raw = &FakeDriver.token };
