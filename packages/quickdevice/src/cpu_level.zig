@@ -16,13 +16,15 @@ pub const Registers = struct {
     xcr0: u32 = 0,
 
     fn has(self: Registers, need: Registers) bool {
-        inline for (std.meta.fields(Registers)) |field| {
-            const mask = @field(need, field.name);
-            if (@field(self, field.name) & mask != mask) return false;
+        inline for (register_names) |name| {
+            const mask = @field(need, name);
+            if (@field(self, name) & mask != mask) return false;
         }
         return true;
     }
 };
+
+const register_names = @typeInfo(Registers).@"struct".field_names;
 
 const OSXSAVE: u32 = 1 << 27;
 
@@ -94,15 +96,13 @@ fn cpuid(leaf: u32) Leaf {
 }
 
 fn readXcr0() u32 {
-    var eax: u32 = undefined;
-    var edx: u32 = undefined;
-    // XGETBV as bytes: the assembler refuses its name for plain x86-64.
-    asm volatile (".byte 0x0f, 0x01, 0xd0"
-        : [eax] "={eax}" (eax),
-          [edx] "={edx}" (edx),
-        : [register] "{ecx}" (@as(u32, 0)),
-    );
-    return eax;
+    // As in std/zig/system/x86.zig, which has no public function for it.
+    return asm volatile (
+        \\ xor %%ecx, %%ecx
+        \\ xgetbv
+        : [_] "={eax}" (-> u32),
+        :
+        : .{ .edx = true, .ecx = true });
 }
 
 test "cpu_level: a processor has a level only with every feature of it and of the levels below" {
@@ -110,14 +110,14 @@ test "cpu_level: a processor has a level only with every feature of it and of th
     var below: X86Level = .x86_64;
     try std.testing.expectEqual(below, levelOf(registers));
     for (steps) |step| {
-        inline for (std.meta.fields(Registers)) |field| @field(registers, field.name) |= @field(step.adds, field.name);
+        inline for (register_names) |name| @field(registers, name) |= @field(step.adds, name);
         try std.testing.expectEqual(step.level, levelOf(registers));
-        inline for (std.meta.fields(Registers)) |field| {
+        inline for (register_names) |name| {
             for (0..32) |bit| {
                 const mask = @as(u32, 1) << @intCast(bit);
-                if (@field(step.adds, field.name) & mask == 0) continue;
+                if (@field(step.adds, name) & mask == 0) continue;
                 var less = registers;
-                @field(less, field.name) &= ~mask;
+                @field(less, name) &= ~mask;
                 try std.testing.expectEqual(below, levelOf(less));
             }
         }
@@ -140,6 +140,6 @@ test "cpu_level: real processors" {
 
 test "cpu_level: this computer has at least the level that this test is built for" {
     if (comptime builtin.cpu.arch != .x86_64) return std.testing.expectEqual(null, host());
-    const built_for: X86Level = if (comptime std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) .x86_64_v3 else .x86_64;
-    try std.testing.expect(@intFromEnum(host().?) >= @intFromEnum(built_for));
+    const built_for: X86Level = if (comptime builtin.cpu.has(.x86, .avx2)) .x86_64_v3 else .x86_64;
+    try std.testing.expect(@backingInt(host().?) >= @backingInt(built_for));
 }

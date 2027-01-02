@@ -239,7 +239,7 @@ pub const MetadataAsset = struct {
         }
         if (self.min_cpu) |min_cpu| {
             const level = host.x86_level orelse return .other_machine;
-            if (@intFromEnum(level) < @intFromEnum(min_cpu)) return .processor_too_old;
+            if (@backingInt(level) < @backingInt(min_cpu)) return .processor_too_old;
         }
         return .fits;
     }
@@ -557,7 +557,7 @@ pub const ReleaseMetadata = struct {
         var needed_cpu: ?X86Level = null;
         for (self.assets.items) |*as| switch (as.fit(host)) {
             .macos_too_old => needed_os = minVersionStr(needed_os, as.min_os),
-            .processor_too_old => if (needed_cpu == null or @intFromEnum(as.min_cpu.?) < @intFromEnum(needed_cpu.?)) {
+            .processor_too_old => if (needed_cpu == null or @backingInt(as.min_cpu.?) < @backingInt(needed_cpu.?)) {
                 needed_cpu = as.min_cpu;
             },
             .fits, .other_machine => {},
