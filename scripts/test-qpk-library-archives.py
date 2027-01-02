@@ -12,8 +12,14 @@ With the public qpk of --old-qpk, which does not know archives of libraries. It 
 quicksilver-ai, so there all our packages come from another publisher, whom the user trusts:
   (c) it takes the source, builds it, and the same Zig project compiles;
   (d) without the key `library` in release.json it stops. This shows that (c) tests the right thing.
+With both, one lock and two versions of qpk:
+  (f) the new qpk locks the ready-built library, and the old one installs from this lock, plain and with --frozen;
+  (g) the old qpk locks the source, and the new one installs from this lock. It stays with the source.
+Without archives:
+  (e) the public qpk of --old-qpk installs each package of --source from its source, and a Zig project compiles it.
 
-  test-qpk-library-archives.py --packages DIR --archives DIR --zig ZIG [--qpk-source DIR] [--old-qpk X.Y.Z]
+  test-qpk-library-archives.py --packages DIR --archives DIR --zig ZIG [--qpk-source DIR] [--old-qpk X.Y.Z] [--tests abcdfg]
+  test-qpk-library-archives.py --packages DIR --zig ZIG --old-qpk X.Y.Z --source NAME...
 """
 
 import argparse
@@ -55,13 +61,32 @@ def add_archives(h, folder, archives, key, drop=()):
     h.sign_release_dir(str(folder), key, release)
 
 
-def main():
+def parse():
     parser = argparse.ArgumentParser()
-    for name in ("--packages", "--archives", "--zig"):
+    for name in ("--packages", "--zig"):
         parser.add_argument(name, required=True, type=os.path.abspath)
+    parser.add_argument("--archives", type=os.path.abspath)
     parser.add_argument("--qpk-source", type=os.path.abspath)
     parser.add_argument("--old-qpk")
+    parser.add_argument("--tests", default="abcdfg")
+    parser.add_argument("--source", nargs="+", default=[])
     args = parser.parse_args()
+    if args.source and not args.old_qpk or not args.source and not args.archives:
+        parser.error("give --archives, or --source with --old-qpk")
+    tests = set("e" if args.source else args.tests)
+    missing = tests & set(("" if args.qpk_source else "abfg") + ("" if args.old_qpk else "cdfg"))
+    # The default is every test that these arguments allow.
+    if missing and args.tests != parser.get_default("tests"):
+        parser.error(f"the tests {''.join(sorted(missing))} need --qpk-source or --old-qpk")
+    args.tests = tests - missing
+    if not args.tests:
+        parser.error("give --qpk-source or --old-qpk")
+    return args
+
+
+def main():
+    args = parse()
+    tests = args.tests
     os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     # Its ROOT is the checkout with the packages.
@@ -81,7 +106,7 @@ def main():
             source = work / f"{name}-source.git"
             h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(other.ROOT), str(source)])
             bare, releases = other.make_releases(h, work / name, source, list(packages.values()))
-            tags = {packages[library].tag for library in LIBRARIES}
+            tags = {packages[library].tag for library in LIBRARIES} if args.archives else ()
             for release in releases:
                 if release["tag"] in tags:
                     add_archives(h, Path(release["dir"]), Path(args.archives), key, drop)
@@ -104,13 +129,11 @@ def main():
             other.write_project(found.project, p)
             return found
 
-        def compiles(who, want, refuse=()):
+        def installs(who, command, want, refuse=()):
             """Installs with every approval, and builds the Zig project without a network."""
-            if not who.check("qpk lock --endpoint cpu"):
-                return
             who.run("qpk approve --endpoint cpu")
-            rc, text = who.run("qpk install --endpoint cpu")
-            record(f"{who.name}: qpk install", rc == 0, f"exit {rc}")
+            rc, text = who.run(command)
+            record(f"{who.name}: {command}", rc == 0, f"exit {rc}")
             for line in want:
                 record(f"{who.name}: qpk says '{line}'", line in text)
             for line in refuse:
@@ -118,23 +141,34 @@ def main():
             if rc == 0 and who.check(f"{offline} zig build"):
                 who.check("zig-out/bin/app")
 
-        if args.qpk_source:
+        def compiles(who, want, refuse=()):
+            if who.check("qpk lock --endpoint cpu"):
+                installs(who, "qpk install --endpoint cpu", want, refuse)
+
+        def from_source(name):
+            return [f"qpk: {name}: no ready-built package for this machine: using the source archive", f"qpk: building '{name}'"]
+
+        new = {"path": str(work / "qpk/bin")}
+        if tests & set("abfg"):
             h.run_cmd([args.zig, "build", "qpk", "-Dprecompile-metal=false", f"-Dtest-release-key={h.public_key(key)}",
                        "--prefix", str(work / "qpk")], cwd=args.qpk_source)
-            new = {"path": str(work / "qpk/bin")}
+        if tests & set("ab"):
             place = publish("official", OFFICIAL)
             for name in LIBRARIES:
-                a = user(f"a-{name}", name, place, **new)
-                if a.check("qpk lock") and a.install("qpk install", name):
-                    a.check("qpk verify")
-                    a.use(name)
-                b = user(f"b-{name}", name, place, zig=args.zig, **new)
-                also = ["qpk: quickdevice: ready-built for "] if name in ("quickbatch", "quickdraft") else []
-                compiles(b, [f"qpk: {name}: ready-built for ", *also])
-            b = user("b-quickgroup-common", "quickgroup-common", place, zig=args.zig, **new)
-            compiles(b, ["qpk: quickdevice: ready-built for "])
+                if "a" in tests:
+                    a = user(f"a-{name}", name, place, **new)
+                    if a.check("qpk lock") and a.install("qpk install", name):
+                        a.check("qpk verify")
+                        a.use(name)
+                if "b" in tests:
+                    b = user(f"b-{name}", name, place, zig=args.zig, **new)
+                    also = ["qpk: quickdevice: ready-built for "] if name in ("quickbatch", "quickdraft") else []
+                    compiles(b, [f"qpk: {name}: ready-built for ", *also])
+            if "b" in tests:
+                b = user("b-quickgroup-common", "quickgroup-common", place, zig=args.zig, **new)
+                compiles(b, ["qpk: quickdevice: ready-built for "])
 
-        if args.old_qpk:
+        if tests & set("cdefg"):
             # qpk puts a dependency beside a package for its build only if both are from one repository.
             fork = work / "fork"
             h.run_cmd(["git", "clone", "-q", "--no-tags", args.packages, str(fork)])
@@ -144,18 +178,46 @@ def main():
                        "commit", "-qam", "Another publisher"], cwd=fork)
             other.ROOT = fork
             trust = f"qpk trust add acme '{h.public_key(key)}'"
-            old = {"version": args.old_qpk, "zig": args.zig}
+            old = {"version": args.old_qpk}
             place = publish("other", OTHER)
-            for name in LIBRARIES:
-                c = user(f"c-{name}", name, place, **old)
-                if c.ready and c.check(trust):
-                    compiles(c, [f"qpk: {name}: no ready-built package for this machine: using the source archive", f"qpk: building '{name}'"],
-                             [f"qpk: {name}: ready-built for "])
-            d = user("d-quickengine", "quickengine", publish("without-key", OTHER, drop=("library",)), **old)
-            if d.ready and d.check(trust):
+
+            def acme(name, package, where=place, **how):
+                """A user who trusts the other publisher, or None."""
+                found = user(name, package, where, zig=args.zig, **how)
+                return found if found.ready and found.check(trust) else None
+
+            for name in LIBRARIES if "c" in tests else ():
+                if c := acme(f"c-{name}", name, **old):
+                    compiles(c, from_source(name), [f"qpk: {name}: ready-built for "])
+            if "d" in tests and (d := acme("d-quickengine", "quickengine", publish("without-key", OTHER, drop=("library",)), **old)):
                 rc, text = d.run("qpk lock --endpoint cpu")
                 refused = re.search(r"prebuilt binaries count \(1\) does not match manifest allowlist \(0\)", text)
                 record("d-quickengine: without the key, the old qpk stops", rc != 0 and bool(refused), f"exit {rc}")
+            for name in args.source:
+                if e := acme(f"e-{name}", name, **old):
+                    library = re.search(r"(?m)^    library: ", packages[name].text)
+                    compiles(e, [f"qpk: building '{name}'"] if library else [])
+                    if library and any(e.project.glob(f".quickpack/*/{name}/zig-out")):
+                        e.use(name)
+
+            # quickbatch has a dependency with an archive of its own.
+            for test, first, second in (("f", new, old), ("g", old, new)):
+                for name in ("quickengine", "quickbatch") if test in tests else ():
+                    writer = acme(f"{test}-{name}-writer", name, **first)
+                    if not writer:
+                        continue
+                    ready_built = [f"qpk: {name}: ready-built for "]
+                    compiles(writer, ready_built if test == "f" else from_source(name))
+                    writer.run("cat quickpack.lock")
+                    for how in ("", "--frozen"):
+                        reader = acme(f"{test}-{name}-reader{how}", name, **second)
+                        if not reader:
+                            continue
+                        for file in ("quickpack.yaml", "quickpack.lock"):
+                            shutil.copyfile(writer.project / file, reader.project / file)
+                        installs(reader, f"qpk install --endpoint cpu {how}".strip(), [f"qpk: building '{name}'"], ready_built)
+                        same = (reader.project / "quickpack.lock").read_bytes() == (writer.project / "quickpack.lock").read_bytes()
+                        print(f"          NOTE {reader.name}: quickpack.lock is {'the same' if same else 'changed'}", flush=True)
     finally:
         for server in servers:
             server.shutdown()
