@@ -6415,12 +6415,7 @@ pub fn installDepWithOptions(
             options.run_builds and options.explicit_allow_builds;
         // An install runs the `scripts.build` only of a package with `bin:`. The user asked for builds, so say it.
         const own_build = if (effective_pkg_manifest) |pm| (if (pm.build_script) |*bs| bs.resolveForOs(options.target_triple.os) else null) else null;
-        const has_program = if (effective_pkg_manifest) |pm| own_build != null and pm.bin.count() > 0 and pm.entrypoints.count() == 0 else false;
-        if (has_program and !options.user_scope and !options.declared_by_package and !dep.source_only) {
-            std.debug.print("qpk: note: '{s}' has a program that a project does not build; its command is installed with {f}\n", .{
-                dep.name, command_text.text(.user, &.{.{ .id = .install, .args = &.{dep.name} }}),
-            });
-        } else if (asked) if (own_build) |bcmd| {
+        if (asked) if (own_build) |bcmd| {
             std.debug.print(
                 "qpk: note: '{s}' has no build that an install can run, so nothing was built; to build it, run `{f}` in its installed folder\n",
                 .{ slot_name, bcmd },
@@ -12785,6 +12780,17 @@ pub fn installTransactional(
         try @import("resolution.zig").requireLibraries(allocator, io, stage, &view, m, triple);
     }
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
+    // A project gets no commands. Say it once, when the lock gets the package.
+    if (!user_scope) for (working_lock.entries.items) |*e| {
+        if (e.rootEdge() == null) continue;
+        if (prior_sec_opt) |was| if (was.findEntry(e.name)) |before| if (before.rootEdge() != null) continue;
+        if (if (m.findDepConst(e.name)) |dep| dep.source_only else true) continue;
+        var pkg = (try dep_manifest.installedManifestAt(allocator, try store.packagePath(a, stage, e.kind, e.name), e)) orelse continue;
+        defer pkg.deinit();
+        if (pkg.bin.count() > 0) std.debug.print("qpk: note: '{s}' is here without its command; its command is installed with {f}\n", .{
+            e.name, command_text.text(.user, &.{.{ .id = .install, .args = &.{e.name} }}),
+        });
+    };
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
     // carried over from an older store (attribution files live at the project root, never inside `.quickpack/`).

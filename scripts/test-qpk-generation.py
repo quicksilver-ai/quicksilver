@@ -1190,10 +1190,11 @@ def program_only_where_its_command_is_linked(p: Project) -> None:
     repo.release("packages/tool", "packages/user")
     marker, command = "marker", p.root / "home/.local/bin/tool"
 
-    def files_only(note: bool) -> None:
+    note = "its command is installed with `qpk install -g tool`"
+
+    def files_only() -> None:
         r = p.run("install")
-        assert r.returncode == 0, r.stderr[-400:]
-        assert ("its command is installed with `qpk install -g tool`" in r.stderr) == note, r.stderr[-600:]
+        assert r.returncode == 0 and note not in r.stderr, r.stderr[-600:]
         assert p.file("tool", "data").exists() and not p.file("tool", marker).exists(), "the program was built"
         p.ok("verify")
         p.ok("install", "--frozen")
@@ -1211,22 +1212,49 @@ def program_only_where_its_command_is_linked(p: Project) -> None:
         assert p.file("tool", marker).exists() and command.is_symlink(), "--frozen lost the program"
 
     repo.depend("packages/user")
-    files_only(note=False)
-    repo.depend("packages/tool")
-    files_only(note=True)
+    files_only()
+    r = p.run("add", "github:acme/mono//packages/tool@^0.1.0")
+    assert r.returncode == 0 and r.stderr.count(note) == 1, r.stderr[-600:]
+    files_only()
 
     work_on_the_users_packages(p)
     repo.depend("packages/user")
-    files_only(note=False)
+    files_only()
     repo.depend("packages/tool")
     r = p.run("install")
     assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
     p.install_built("tool")
     program()
     p.ok("remove", "tool")
-    files_only(note=False)
+    files_only()
     p.ok("add", "github:acme/mono//packages/tool@^0.1.0")
     program()
+
+
+def old_project_lock_that_builds_a_program(p: Project) -> None:
+    """qpk 0.7.4 and 0.7.5 built a program in a project too. The command that the message names repairs such a lock."""
+    work_on_the_users_packages(p)
+    manifest = p.depend("dep") / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    p.install_built("dep")
+    # The lock of the user's packages has the form that those versions wrote for a project.
+    user, by_lock, by_install = p.dir, p.root / "by-lock", p.root / "by-install"
+    for project in (by_lock, by_install):
+        shutil.copytree(user, project, symlinks=True)
+        (project / ".qpk-bin-links.tsv").unlink()
+
+    p.dir = by_lock
+    assert "built: true" in (p.dir / "quickpack.lock").read_text(), "the old lock builds nothing, so this case tests nothing"
+    for args in (("verify",), ("install", "--frozen")):
+        r = p.run(*args)
+        assert r.returncode != 0 and "(built=true, expected built=false); run `qpk lock`" in r.stderr, r.stderr[-400:]
+    p.ok("lock")
+    for p.dir in (by_lock, by_install):
+        p.ok("install")
+        assert p.file("dep", "data").exists() and not p.file("dep", "marker").exists(), "the program is still there"
+        assert "built: true" not in (p.dir / "quickpack.lock").read_text(), "the lock still builds the program"
+        p.ok("verify")
+        p.ok("install", "--frozen")
 
 
 def program_from_source(p: Project) -> None:
@@ -2062,6 +2090,7 @@ CASES = (
     only_version_gets_the_plain_name,
     failed_build_leaves_nothing,
     program_only_where_its_command_is_linked,
+    old_project_lock_that_builds_a_program,
     program_from_source,
     compiled_program_from_source,
     source_only_is_not_built,
