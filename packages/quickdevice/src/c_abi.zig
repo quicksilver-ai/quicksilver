@@ -15,6 +15,7 @@ const qsenv = @import("qsenv");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
+const visible_devices = @import("visible_devices.zig");
 const matcher = @import("matcher.zig");
 const devmatch = @import("devmatch.zig");
 const recipes_mod = @import("recipes.zig");
@@ -144,22 +145,33 @@ fn loadQuickdeviceEnv() AbiError!qsenv.Config {
 }
 
 /// Probes the host device profile. When `PROBE_NO_OVERLAY` is set, `HOME` and
-/// `QUICKDEVICE_FILE` are not used so the once-per-image env load is intentionally skipped.
+/// `QUICKDEVICE_FILE` are not used; vendor GPU visibility variables still apply when loaded.
 fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
-    const overlays: ?probe.OverlaySources = if ((flags & PROBE_NO_OVERLAY) == 0) blk: {
-        const env_cfg = try loadQuickdeviceEnv();
-        break :blk .{ .home = env_cfg.get(.home), .env_file = env_cfg.get(.quickdevice_file) };
-    } else null;
+    const env_cfg = try loadQuickdeviceEnv();
+    const overlays: ?probe.OverlaySources = if ((flags & PROBE_NO_OVERLAY) == 0)
+        .{ .home = env_cfg.get(.home), .env_file = env_cfg.get(.quickdevice_file) }
+    else
+        null;
     var failed: probe.FailedOverlay = .{};
     defer failed.deinit(alloc);
+    var vis_diag: visible_devices.VisibleDeviceDiagnostic = .{};
     const opts: probe.ProbeOptions = .{
         .failed_overlay = &failed,
         .query_metal = (flags & PROBE_NO_METAL) == 0,
         .overlays = overlays,
+        .visible_devices = .{
+            .rocr = env_cfg.get(.rocr_visible_devices),
+            .hip = env_cfg.get(.hip_visible_devices),
+            .cuda = env_cfg.get(.cuda_visible_devices),
+            .cuda_device_order = env_cfg.get(.cuda_device_order),
+        },
+        .visible_diag = &vis_diag,
     };
     const p = probe.probeHost(alloc, opts) catch |err| {
-        if (failed.err != null) {
+        if (vis_diag.hasMessage()) {
+            Err.setFmt("qs_device_probe: {s}", .{vis_diag.message()});
+        } else if (failed.err != null) {
             Err.setFmt("qs_device_probe: {f}", .{&failed});
         } else {
             Err.setFmt("qs_device_probe: {s}", .{@errorName(err)});

@@ -15,6 +15,7 @@ const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
 const devmatch = @import("devmatch.zig");
+const visible_devices = @import("visible_devices.zig");
 
 const Allocator = std.mem.Allocator;
 const DeviceProfile = prof.DeviceProfile;
@@ -89,7 +90,7 @@ pub const DeviceResolution = struct {
     }
 };
 
-pub const ResolveError = devmatch.BackendResolveError || yaml.OverlayError || fsopen.Error || std.Io.File.OpenError || error{ UnknownDeviceId, ProjectOverlayNotCompleteProfile };
+pub const ResolveError = devmatch.BackendResolveError || yaml.OverlayError || fsopen.Error || std.Io.File.OpenError || visible_devices.VisibleDeviceError || error{ UnknownDeviceId, ProjectOverlayNotCompleteProfile };
 
 fn cloneDevices(allocator: Allocator, src: []const probe.ProbedGpu) ![]probe.ProbedGpu {
     if (src.len == 0) return &.{};
@@ -246,16 +247,31 @@ pub fn resolveDevice(
     var owned_host: ?probe.HostProbe = null;
     defer if (owned_host) |*h| h.deinit(allocator);
 
-    const host: *const probe.HostProbe = if (opts.synthetic_host) |sh|
-        sh
-    else blk: {
+    var vis_diag: visible_devices.VisibleDeviceDiagnostic = .{};
+    const host: *const probe.HostProbe = if (opts.synthetic_host) |sh| blk_syn: {
+        if (!opts.probe_options.visible_devices.hasAny()) break :blk_syn sh;
+        owned_host = visible_devices.cloneAndApply(allocator, sh, opts.probe_options.visible_devices, &vis_diag) catch |err| {
+            if (opts.probe_options.visible_diag) |vd_out| vd_out.* = vis_diag;
+            if (choice_out) |co| {
+                if (vis_diag.hasMessage()) co.message = try allocator.dupe(u8, vis_diag.message());
+            }
+            return err;
+        };
+        break :blk_syn &owned_host.?;
+    } else blk: {
         var failed_ov: probe.FailedOverlay = .{};
         defer failed_ov.deinit(allocator);
         var probe_opts = opts.probe_options;
         probe_opts.failed_overlay = &failed_ov;
+        probe_opts.visible_diag = &vis_diag;
         owned_host = probe.probeHostDevices(allocator, probe_opts) catch |err| {
+            if (opts.probe_options.visible_diag) |vd_out| vd_out.* = vis_diag;
             if (choice_out) |co| {
-                if (failed_ov.err != null) co.message = try std.fmt.allocPrint(allocator, "{f}", .{&failed_ov});
+                if (vis_diag.hasMessage()) {
+                    co.message = try allocator.dupe(u8, vis_diag.message());
+                } else if (failed_ov.err != null) {
+                    co.message = try std.fmt.allocPrint(allocator, "{f}", .{&failed_ov});
+                }
             }
             return err;
         };

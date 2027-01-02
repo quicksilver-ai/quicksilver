@@ -3409,15 +3409,26 @@ fn formatCardLabel(w: *std.Io.Writer, chip: []const u8, id: []const u8) !void {
     }
 }
 
+fn multiGpuSelectionHint(vendor: qd.Vendor) []const u8 {
+    return switch (vendor) {
+        .amd => "set " ++ qd.devmatch.rocr_env_name ++ "=0 (or " ++ qd.devmatch.hip_env_name ++ "=0) to pick one AMD GPU, or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        .nvidia => "set " ++ qd.devmatch.cuda_env_name ++ "=0 (with " ++ qd.devmatch.cuda_device_order_env_name ++ "=PCI_BUS_ID if the cards differ) to pick one NVIDIA GPU, or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        .apple => "expose one Apple GPU or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        else => "expose one GPU or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+    };
+}
+
 /// Fails closed when the chosen GPU backend has two or more GPUs of the same maker on this host
-/// (#2200): `qsrv` cannot yet pass a chosen card to the engine, so opening the engine could use
-/// a different card than the one whose recipe and memory budget were selected.
+/// (#2200, #2439): `qsrv` cannot pass a chosen card to the engine without a vendor visibility
+/// variable, so opening the engine could use a different card than the one whose recipe and
+/// memory budget were selected.
 ///
 /// Single owner for AMD, NVIDIA, and Apple alike:
 /// - `cpu` backend is unaffected (never opens a GPU).
-/// - Hosts with one GPU per maker (e.g. 1 NVIDIA + 1 AMD) are unaffected.
-/// - Hosts with 2+ GPUs of the chosen backend's maker return `error.MultipleGpusOfSameVendor`,
-///   naming every card of that maker in `diag_out`.
+/// - Hosts with one visible GPU per maker (including after `ROCR_VISIBLE_DEVICES`,
+///   `HIP_VISIBLE_DEVICES`, or `CUDA_VISIBLE_DEVICES` filtering) are unaffected.
+/// - Hosts with 2+ visible GPUs of the chosen backend's maker return `error.MultipleGpusOfSameVendor`,
+///   naming every card of that maker and the vendor visibility variable in `diag_out`.
 pub fn enforceSingleGpuForVendor(
     allocator: Allocator,
     resolution: *const qd.DeviceResolution,
@@ -3462,18 +3473,19 @@ pub fn enforceSingleGpuForVendor(
         written += 1;
     }
 
+    const hint = multiGpuSelectionHint(chosen_vendor);
     if (chosen_vendor != .unknown) {
         const vname = chosen_vendor.asString();
         setDiag(
             diag_out,
-            "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-            .{ count, vname, resolution.backend, aw.written(), vname, vname },
+            "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — {s}",
+            .{ count, vname, resolution.backend, aw.written(), vname, hint },
         );
     } else {
         setDiag(
             diag_out,
-            "found {d} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple GPUs of one maker — expose one GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-            .{ count, resolution.backend, aw.written() },
+            "found {d} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple GPUs of one maker — {s}",
+            .{ count, resolution.backend, aw.written(), hint },
         );
     }
     return error.MultipleGpusOfSameVendor;
@@ -3513,10 +3525,11 @@ fn checkPromptOnlyAmbiguousVendor(
         formatCardLabel(&aw.writer, dc.chip, dc.device_id) catch return error.OutOfMemory;
     }
     const vname = vendor.asString();
+    const hint = multiGpuSelectionHint(vendor);
     setDiag(
         diag_out,
-        "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-        .{ choices.len, vname, first_backend, aw.written(), vname, vname },
+        "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — {s}",
+        .{ choices.len, vname, first_backend, aw.written(), vname, hint },
     );
     return error.MultipleGpusOfSameVendor;
 }

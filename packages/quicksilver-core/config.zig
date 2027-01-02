@@ -113,6 +113,9 @@ pub const Memo = struct {
     }
 };
 
+threadlocal var tl_runtime_err_buf: [256]u8 = @splat(0);
+threadlocal var tl_runtime_err_len: usize = 0;
+
 var g_memo: Memo = .{};
 
 /// Private host-only process environment loader.
@@ -190,37 +193,99 @@ pub fn rocrVisibleDevices() types.Error!?[]const u8 {
     return memo.inner.cfg.get(.rocr_visible_devices);
 }
 
+pub fn hipVisibleDevices() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.hip_visible_devices);
+}
+
+pub fn cudaVisibleDevices() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.cuda_visible_devices);
+}
+
+pub fn cudaDeviceOrder() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.cuda_device_order);
+}
+
+/// Pre-object getter for vendor GPU visibility variables (#2439), loading the memo on first use.
+pub fn visibleDevices() types.Error!quickdevice.VisibleDevices {
+    const memo = try loadProcessEnv();
+    return .{
+        .rocr = memo.inner.cfg.get(.rocr_visible_devices),
+        .hip = memo.inner.cfg.get(.hip_visible_devices),
+        .cuda = memo.inner.cfg.get(.cuda_visible_devices),
+        .cuda_device_order = memo.inner.cfg.get(.cuda_device_order),
+    };
+}
+
 /// Pre-object getter for the device files of the user (`HOME`, `QUICKDEVICE_FILE`), loading the memo on first use.
 pub fn overlaySources() types.Error!quickdevice.OverlaySources {
     const memo = try loadProcessEnv();
     return .{ .home = memo.inner.cfg.get(.home), .env_file = memo.inner.cfg.get(.quickdevice_file) };
 }
 
+/// Records a per-thread runtime environment validation error (for example an empty or
+/// out-of-range GPU visibility variable during device open) so `lastEnvError()` and
+/// `qs.lastError()` name the offending variable without mutating process-wide `g_memo`.
+pub fn setRuntimeEnvError(comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.bufPrint(&tl_runtime_err_buf, fmt, args) catch tl_runtime_err_buf[0..];
+    tl_runtime_err_len = s.len;
+}
+
+pub fn clearRuntimeEnvError() void {
+    tl_runtime_err_len = 0;
+}
+
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,
-/// or `""` when the process environment is valid.
+/// or the current thread's runtime environment diagnostic, or `""` when valid.
 pub fn lastEnvError() []const u8 {
     _ = loadProcessEnv() catch {};
-    return g_memo.lastError();
+    const memo_err = g_memo.lastError();
+    if (memo_err.len > 0) return memo_err;
+    return tl_runtime_err_buf[0..tl_runtime_err_len];
 }
 
 /// Test-only seam: installs an explicit `qsenv.Config` into the process memo without touching OS env.
 pub fn setForTest(cfg: qsenv.Config) types.Error!void {
     if (comptime !@import("builtin").is_test) @compileError("config.setForTest is test-only");
+    tl_runtime_err_len = 0;
     try g_memo.setForTest(cfg);
 }
 
 /// Test-only seam: sets RDNA backend/visible-device overrides into the process memo without
 /// naming `qsenv` outside `config.zig`.
 pub fn setRdnaForTest(rdna_backend: ?[]const u8, rocr_visible_devices: ?[]const u8) types.Error!void {
-    if (comptime !@import("builtin").is_test) @compileError("config.setRdnaForTest is test-only");
+    return setRdnaWithHipForTest(rdna_backend, rocr_visible_devices, null);
+}
+
+pub fn setRdnaWithHipForTest(
+    rdna_backend: ?[]const u8,
+    rocr_visible_devices: ?[]const u8,
+    hip_visible_devices: ?[]const u8,
+) types.Error!void {
+    return setVisibleDevicesForTest(rdna_backend, rocr_visible_devices, hip_visible_devices, null);
+}
+
+pub fn setVisibleDevicesForTest(
+    rdna_backend: ?[]const u8,
+    rocr_visible_devices: ?[]const u8,
+    hip_visible_devices: ?[]const u8,
+    cuda_visible_devices: ?[]const u8,
+) types.Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("config.setVisibleDevicesForTest is test-only");
+    tl_runtime_err_len = 0;
     var cfg = qsenv.Config.defaults;
     cfg.rdna_backend = rdna_backend;
     cfg.rocr_visible_devices = rocr_visible_devices;
+    cfg.hip_visible_devices = hip_visible_devices;
+    cfg.cuda_visible_devices = cuda_visible_devices;
     try g_memo.setForTest(cfg);
 }
 
 /// Test-only seam: resets the process memo back to `.uninit`.
 pub fn resetForTest() void {
     if (comptime !@import("builtin").is_test) @compileError("config.resetForTest is test-only");
+    tl_runtime_err_len = 0;
     g_memo.resetForTest();
 }

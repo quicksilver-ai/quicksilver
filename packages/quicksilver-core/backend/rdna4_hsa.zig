@@ -281,7 +281,7 @@ pub fn initWithRuntime(
     out_info: *hal.DeviceInfo,
 ) Error!H {
     hsa.clearError();
-    _ = try decodeAndValidateRdnaConfig(cfg);
+    const decoded = try decodeAndValidateRdnaConfig(cfg);
     if (rt.hsa_init() != .success) {
         return hsa.fail(Error.BackendUnavailable, "hsa_init failed", .{});
     }
@@ -289,6 +289,10 @@ pub fn initWithRuntime(
 
     const AgentSearch = struct {
         rt: *const hsa.HsaRuntime,
+        target_gpu_ord: ?u8 = null,
+        gpu_seen: usize = 0,
+        target_matched: bool = false,
+        target_unsupported_isa: bool = false,
         gpu: hsa.Agent = .{},
         cpu: hsa.Agent = .{},
         isa_buf: [64]u8 = @splat(0),
@@ -303,10 +307,23 @@ pub fn initWithRuntime(
                 self.cpu = a;
             } else if (dtype == .gpu) {
                 self.saw_any_gpu = true;
+                const cur_ord = self.gpu_seen;
+                self.gpu_seen += 1;
                 var name_buf: [64]u8 = @splat(0);
                 if (self.rt.hsa_agent_get_info(a, .name, &name_buf) != .success) return .success;
                 const isa = std.mem.sliceTo(&name_buf, 0);
-                if (self.gpu.handle == 0 and isSupportedRdnaHsaIsa(isa)) {
+                if (self.target_gpu_ord) |want| {
+                    if (cur_ord == want) {
+                        self.target_matched = true;
+                        if (isSupportedRdnaHsaIsa(isa)) {
+                            self.gpu = a;
+                            self.isa_buf = name_buf;
+                            self.isa_len = isa.len;
+                        } else {
+                            self.target_unsupported_isa = true;
+                        }
+                    }
+                } else if (self.gpu.handle == 0 and isSupportedRdnaHsaIsa(isa)) {
                     self.gpu = a;
                     self.isa_buf = name_buf;
                     self.isa_len = isa.len;
@@ -316,13 +333,29 @@ pub fn initWithRuntime(
         }
     };
 
-    var asearch: AgentSearch = .{ .rt = &rt };
+    var asearch: AgentSearch = .{ .rt = &rt, .target_gpu_ord = decoded.aql_ordinal };
     const iter_st = rt.hsa_iterate_agents(AgentSearch.cb, &asearch);
     if (iter_st != .success and iter_st != .info_break) {
         return hsa.fail(Error.BackendUnavailable, "hsa_iterate_agents failed", .{});
     }
     if (!asearch.saw_any_gpu) {
         return hsa.fail(Error.BackendUnavailable, "no HSA GPU agent discovered", .{});
+    }
+    if (decoded.aql_ordinal) |want| {
+        if (!asearch.target_matched) {
+            return hsa.fail(
+                Error.BackendUnavailable,
+                "HIP_VISIBLE_DEVICES selected GPU ordinal {d}, but only {d} HSA GPU agent(s) are visible",
+                .{ want, asearch.gpu_seen },
+            );
+        }
+        if (asearch.target_unsupported_isa) {
+            return hsa.fail(
+                Error.UnsupportedOperation,
+                "selected HSA GPU agent (ordinal {d}) is not a supported RDNA 3.5 (gfx1151) or RDNA 4 (gfx12*) GPU",
+                .{want},
+            );
+        }
     }
     if (asearch.gpu.handle == 0) {
         return hsa.fail(Error.UnsupportedOperation, "no supported RDNA 3.5 (gfx1151) or RDNA 4 (gfx12*) HSA GPU agent found", .{});
@@ -2388,6 +2421,9 @@ const MockHsaState = struct {
     captured_ka_count: usize = 0,
     captured_ka: [8][64]u8 = @splat(@splat(0)),
     captured_ka_len: [8]usize = @splat(0),
+    second_gpu_isa: ?[]const u8 = null,
+    second_gpu_bdfid: u32 = 0x0200,
+    second_gpu_domain: u32 = 0,
 
     var current: *MockHsaState = undefined;
 
@@ -2444,10 +2480,15 @@ const MockHsaState = struct {
     }
 
     const GPU_AGENT: u64 = 0x101;
+    const GPU_AGENT_1: u64 = 0x103;
     const CPU_AGENT: u64 = 0x102;
     const KERNARG_REGION: u64 = 0x201;
     const GPU_COARSE_POOL: u64 = 0x301;
     const CPU_FINE_POOL: u64 = 0x302;
+
+    fn isGpuHandle(h: u64) bool {
+        return h == GPU_AGENT or h == GPU_AGENT_1;
+    }
 
     fn mInit() callconv(.c) hsa.Status {
         current.init_calls += 1;
@@ -2459,18 +2500,27 @@ const MockHsaState = struct {
     }
     fn mIterateAgents(cb: hsa.IterateAgentsCb, data: ?*anyopaque) callconv(.c) hsa.Status {
         if (cb(.{ .handle = CPU_AGENT }, data) == .info_break) return .info_break;
-        return cb(.{ .handle = GPU_AGENT }, data);
+        if (cb(.{ .handle = GPU_AGENT }, data) == .info_break) return .info_break;
+        if (current.second_gpu_isa != null) {
+            return cb(.{ .handle = GPU_AGENT_1 }, data);
+        }
+        return .success;
     }
     fn mAgentGetInfo(a: hsa.Agent, attr: hsa.AgentInfo, out: *anyopaque) callconv(.c) hsa.Status {
         switch (attr) {
             .device => {
                 const p: *hsa.DeviceType = @ptrCast(@alignCast(out));
-                p.* = if (a.handle == GPU_AGENT) .gpu else .cpu;
+                p.* = if (isGpuHandle(a.handle)) .gpu else .cpu;
                 return .success;
             },
             .name => {
                 const dst: [*]u8 = @ptrCast(out);
-                const s = if (a.handle == GPU_AGENT) current.gpu_isa else "x86_64";
+                const s = if (a.handle == GPU_AGENT)
+                    current.gpu_isa
+                else if (a.handle == GPU_AGENT_1)
+                    (current.second_gpu_isa orelse "gfx1201")
+                else
+                    "x86_64";
                 @memset(dst[0..64], 0);
                 @memcpy(dst[0..s.len], s);
                 return .success;
@@ -2503,19 +2553,19 @@ const MockHsaState = struct {
             },
             .amd_bdfid => {
                 const p: *u32 = @ptrCast(@alignCast(out));
-                p.* = current.bdfid;
+                p.* = if (a.handle == GPU_AGENT_1) current.second_gpu_bdfid else current.bdfid;
                 return .success;
             },
             .amd_domain => {
                 const p: *u32 = @ptrCast(@alignCast(out));
-                p.* = current.domain;
+                p.* = if (a.handle == GPU_AGENT_1) current.second_gpu_domain else current.domain;
                 return .success;
             },
             else => return .error_invalid_argument,
         }
     }
     fn mIterateRegions(a: hsa.Agent, cb: hsa.IterateRegionsCb, data: ?*anyopaque) callconv(.c) hsa.Status {
-        if (a.handle != GPU_AGENT) return .success;
+        if (!isGpuHandle(a.handle)) return .success;
         return cb(.{ .handle = KERNARG_REGION }, data);
     }
     fn mRegionGetInfo(r: hsa.Region, attr: hsa.RegionInfo, out: *anyopaque) callconv(.c) hsa.Status {
@@ -2543,7 +2593,7 @@ const MockHsaState = struct {
         return .success;
     }
     fn mIteratePools(a: hsa.Agent, cb: hsa.IteratePoolsCb, data: ?*anyopaque) callconv(.c) hsa.Status {
-        const pool: hsa.AmdMemoryPool = .{ .handle = if (a.handle == GPU_AGENT) GPU_COARSE_POOL else CPU_FINE_POOL };
+        const pool: hsa.AmdMemoryPool = .{ .handle = if (isGpuHandle(a.handle)) GPU_COARSE_POOL else CPU_FINE_POOL };
         return cb(pool, data);
     }
     fn mPoolGetInfo(pool: hsa.AmdMemoryPool, attr: hsa.AmdMemoryPoolInfo, out: *anyopaque) callconv(.c) hsa.Status {
@@ -5610,4 +5660,32 @@ test "rdna4_hsa command life L12: more commits than the in-flight limit return w
             try std.testing.expect(core.hold.isIdle());
         }
     }.body);
+}
+
+test "rdna4_hsa (#2439): AQL agent selection honors HIP_VISIBLE_DEVICES aql_ordinal and fails closed out-of-range or unsupported" {
+    var st: MockHsaState = .{
+        .gpu_isa = "gfx1036", // ordinal 0: unsupported integrated GPU
+        .bdfid = 0x0c00,
+        .second_gpu_isa = "gfx1201", // ordinal 1: discrete RDNA 4 GPU
+        .second_gpu_bdfid = 0x0300,
+    };
+    st.reset();
+
+    // Selecting aql_ordinal=1 opens GPU 1 (0000:03:00.0, gfx1201).
+    var info: hal.DeviceInfo = .{};
+    const flags_ord1 = try hal.encodeRdnaBackendConfigFlagsResolved("aql", 1, false, 1);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = flags_ord1 }, &info);
+    defer deviceRelease(dev);
+    try std.testing.expectEqualStrings("0000:03:00.0", info.pciBusId());
+    try std.testing.expectEqualStrings("gfx1201", info.archName());
+
+    // Selecting aql_ordinal=0 (unsupported gfx1036) fails closed instead of skipping to GPU 1.
+    var info0: hal.DeviceInfo = .{};
+    const flags_ord0 = try hal.encodeRdnaBackendConfigFlagsResolved("aql", 0, false, 0);
+    try std.testing.expectError(Error.UnsupportedOperation, initWithRuntime(MockHsaState.runtime(), null, .{ .flags = flags_ord0 }, &info0));
+
+    // Selecting out-of-range aql_ordinal=2 fails closed with BackendUnavailable.
+    var info2: hal.DeviceInfo = .{};
+    const flags_ord2 = try hal.encodeRdnaBackendConfigFlagsResolved("aql", 2, false, 2);
+    try std.testing.expectError(Error.BackendUnavailable, initWithRuntime(MockHsaState.runtime(), null, .{ .flags = flags_ord2 }, &info2));
 }

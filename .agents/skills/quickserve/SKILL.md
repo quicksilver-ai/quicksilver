@@ -97,7 +97,7 @@ qsrv kl-eval --engine ./libcandidate.so --model ./weights \
 | `EngineSymbolNotFound` / `InvalidEngineAbi` | Shared library does not export `qs_engine_plugin_init_v2` or was built for a retired ABI — rebuild or inspect with `qpk inspect <lib>` |
 | `port 8080 is already in use` | Stop the existing server or pass `--port <n>` |
 | `unknown engine option "..."` | Run `qsrv recipe help` to see accepted option names and types |
-| `found N … GPUs for backend '…' (…); qsrv cannot yet choose between multiple … GPUs` | `qsrv` does not pick among several GPUs of one maker. Remove or turn off the others, or choose another backend (`QUICKSILVER_ENDPOINT=cpu`); `CUDA_VISIBLE_DEVICES` and similar variables do not help |
+| `found N … GPUs for backend '…' (…); qsrv cannot yet choose between multiple … GPUs` | Set `ROCR_VISIBLE_DEVICES=0` (or `HIP_VISIBLE_DEVICES=0`) on AMD, or `CUDA_VISIBLE_DEVICES=0` on NVIDIA (add `CUDA_DEVICE_ORDER=PCI_BUS_ID` if the NVIDIA cards differ), or choose another backend (`QUICKSILVER_ENDPOINT=cpu`) |
 | `400` on chat request | Missing `model`, invalid parameter, prompt exceeds context length, or unsupported `tool_choice` |
 | `401` | Missing or mismatched `Authorization: Bearer <key>` when an API key is set (`--api-key-file` or `--api-key`) |
 | `403` | No API key is set, and the request's `Origin` or `Host` is not allowed — set a key or pass `--allow-origin <origin\|host>` |

@@ -20,6 +20,7 @@ const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const devmatch = @import("devmatch.zig");
 const backend_catalog = @import("backend_catalog");
+const visible_devices = @import("visible_devices.zig");
 
 const Allocator = std.mem.Allocator;
 const DeviceProfile = prof.DeviceProfile;
@@ -47,6 +48,11 @@ pub const ProbeOptions = struct {
     explicit_overlay_path: ?[]const u8 = null,
     /// Optional out-parameter recording the failing overlay origin and path on probe error.
     failed_overlay: ?*FailedOverlay = null,
+    /// Vendor GPU visibility variables (`ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
+    /// `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER`, #2439). Default is all unset.
+    visible_devices: visible_devices.VisibleDevices = .{},
+    /// Optional out-parameter recording why a vendor visibility variable was refused.
+    visible_diag: ?*visible_devices.VisibleDeviceDiagnostic = null,
 };
 
 // ── Built-In Hardware Catalog ────────────────────────────────────────────────
@@ -1374,6 +1380,7 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                 } else |_| {}
 
                 var matched_kfd: ?KfdNodeProps = null;
+                var matched_kfd_node: ?u32 = null;
                 if (vid == 0x1002) {
                     var matched: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
                     defer matched.deinit(allocator);
@@ -1385,7 +1392,10 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                         rdir.close();
                         try matched.append(allocator, cand);
                     }
-                    if (pickKfdNode(matched.items)) |best| matched_kfd = best.props;
+                    if (pickKfdNode(matched.items)) |best| {
+                        matched_kfd = best.props;
+                        matched_kfd_node = best.node_index;
+                    }
                 }
 
                 try cards.append(allocator, .{
@@ -1395,6 +1405,7 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                     .pci_device = did,
                     .vram_bytes = vram_bytes,
                     .kfd = matched_kfd,
+                    .kfd_node_index = matched_kfd_node,
                 });
             }
         } else |_| {}
@@ -1698,6 +1709,9 @@ pub const ProbedGpu = struct {
     endpoints: []const []const u8 = &.{},
     /// Why the card has no model name (`matchCard`), and which entries it can be. Empty if it has one.
     catalog_note: []const u8 = "",
+    /// Linux KFD topology node index (`/sys/class/kfd/kfd/topology/nodes/<N>`) for AMD GPUs,
+    /// used to match ROCr HSA / direct PM4 `ROCR_VISIBLE_DEVICES` ordinal ordering (#2439).
+    kfd_node_index: ?u32 = null,
 
     pub fn deinit(self: *ProbedGpu, allocator: Allocator) void {
         prof.freeStr(allocator, self.id);
@@ -1714,6 +1728,7 @@ pub const ProbedGpu = struct {
         out.catalog_note = try prof.dupStr(allocator, self.catalog_note);
         out.profile = try self.profile.clone(allocator);
         out.endpoints = try prof.cloneStrList(allocator, self.endpoints);
+        out.kfd_node_index = self.kfd_node_index;
         return out;
     }
 
@@ -1907,6 +1922,7 @@ pub const LinuxDrmCard = struct {
     pci_device: u16 = 0,
     vram_bytes: u64 = 0,
     kfd: ?KfdNodeProps = null,
+    kfd_node_index: ?u32 = null,
 };
 
 /// Strictly matches Linux DRM card entries `^card[0-9]+$` (refusing connectors such as
@@ -2138,6 +2154,7 @@ pub fn buildLinuxHostProbeWithMem(
             .profile = p,
             .endpoints = eps,
             .catalog_note = catalog_note,
+            .kfd_node_index = card.kfd_node_index,
         });
     }
 
@@ -2432,6 +2449,8 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
         },
     };
     errdefer result.deinit(allocator);
+
+    try visible_devices.applyToHostProbe(allocator, &result, options.visible_devices, options.visible_diag);
 
     var overlay_notes: std.ArrayListUnmanaged(u8) = .empty;
     defer overlay_notes.deinit(allocator);

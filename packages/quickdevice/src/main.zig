@@ -61,7 +61,19 @@ fn emitProfile(allocator: std.mem.Allocator, io: std.Io, p: *const qd.DeviceProf
     try writeStdout(io, out);
 }
 
-fn printProbeErrorAndExit(allocator: std.mem.Allocator, subcmd: []const u8, err: anyerror, failed: ?*const qd.probe.FailedOverlay) noreturn {
+fn printProbeErrorAndExit(
+    allocator: std.mem.Allocator,
+    subcmd: []const u8,
+    err: anyerror,
+    failed: ?*const qd.probe.FailedOverlay,
+    vis_diag: ?*const qd.VisibleDeviceDiagnostic,
+) noreturn {
+    if (vis_diag) |vd| {
+        if (vd.hasMessage()) {
+            std.debug.print("quickdevice {s}: {s}\n", .{ subcmd, vd.message() });
+            std.process.exit(1);
+        }
+    }
     if (err == error.UntrustedOverlayElevation) {
         std.debug.print("quickdevice {s}: UntrustedOverlayElevation\n", .{subcmd});
         if (qd.probe.projectOverlayRepairHint(allocator)) |hint| {
@@ -107,13 +119,25 @@ fn overlaySources(env_cfg: qsenv.Config) qd.OverlaySources {
     return .{ .home = env_cfg.get(.home), .env_file = env_cfg.get(.quickdevice_file) };
 }
 
+fn visibleDevices(env_cfg: qsenv.Config) qd.VisibleDevices {
+    return .{
+        .rocr = env_cfg.get(.rocr_visible_devices),
+        .hip = env_cfg.get(.hip_visible_devices),
+        .cuda = env_cfg.get(.cuda_visible_devices),
+        .cuda_device_order = env_cfg.get(.cuda_device_order),
+    };
+}
+
 fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var fmt: Format = .yaml;
     var failed: qd.probe.FailedOverlay = .{};
     defer failed.deinit(allocator);
+    var vis_diag: qd.VisibleDeviceDiagnostic = .{};
     var opts: qd.ProbeOptions = .{
         .overlays = overlaySources(env_cfg),
         .failed_overlay = &failed,
+        .visible_devices = visibleDevices(env_cfg),
+        .visible_diag = &vis_diag,
     };
 
     for (args) |arg| {
@@ -131,7 +155,7 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         }
     }
 
-    var prof = qd.probeHost(allocator, opts) catch |err| printProbeErrorAndExit(allocator, "probe", err, &failed);
+    var prof = qd.probeHost(allocator, opts) catch |err| printProbeErrorAndExit(allocator, "probe", err, &failed, &vis_diag);
     defer prof.deinit(allocator);
     try emitProfile(allocator, io, &prof, fmt);
 }
@@ -195,7 +219,13 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
         std.process.exit(1);
     }
 
-    var host = try qd.probeHostDevices(allocator, .{ .query_metal = query_metal, .overlays = null });
+    var vis_diag: qd.VisibleDeviceDiagnostic = .{};
+    var host = qd.probeHostDevices(allocator, .{
+        .query_metal = query_metal,
+        .overlays = null,
+        .visible_devices = visibleDevices(env_cfg),
+        .visible_diag = &vis_diag,
+    }) catch |err| printProbeErrorAndExit(allocator, "init", err, null, &vis_diag);
     defer host.deinit(allocator);
     var diag: qd.ProfileDiagnostic = .{};
     qd.device_file.init(allocator, out_path, &host, &diag) catch |err| printWriteErrorAndExit("init", out_path, err, &diag);
@@ -238,6 +268,7 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
 
     var failed: qd.probe.FailedOverlay = .{};
     defer failed.deinit(allocator);
+    var vis_diag: qd.VisibleDeviceDiagnostic = .{};
     var prof = if (file_path) |fp|
         try loadProfileFromFile(allocator, io, fp)
     else
@@ -245,7 +276,9 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
             .query_metal = query_metal,
             .overlays = overlaySources(env_cfg),
             .failed_overlay = &failed,
-        }) catch |err| printProbeErrorAndExit(allocator, "show", err, &failed);
+            .visible_devices = visibleDevices(env_cfg),
+            .visible_diag = &vis_diag,
+        }) catch |err| printProbeErrorAndExit(allocator, "show", err, &failed, &vis_diag);
     defer prof.deinit(allocator);
 
     try emitProfile(allocator, io, &prof, fmt);
@@ -378,6 +411,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         .probe_options = .{
             .query_metal = query_metal,
             .overlays = overlaySources(env_cfg),
+            .visible_devices = visibleDevices(env_cfg),
         },
     }, &choice) catch |err| switch (err) {
         error.NoUsableBackend => blk_nu: {
@@ -402,7 +436,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
             }
             std.process.exit(1);
         },
-        error.UntrustedOverlayElevation, error.ProjectOverlayNotCompleteProfile, error.OverlayPageSizeMismatch, error.OverlayCapacityElevation => printProbeErrorAndExit(allocator, "check", err, null),
+        error.UntrustedOverlayElevation, error.ProjectOverlayNotCompleteProfile, error.OverlayPageSizeMismatch, error.OverlayCapacityElevation => printProbeErrorAndExit(allocator, "check", err, null, null),
         else => {
             if (choice.message.len == 0) return err;
             std.debug.print("quickdevice check: {s}\n", .{choice.message});
@@ -415,13 +449,16 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
     const prof: *const qd.DeviceProfile = if (resolved_opt) |*r|
         &r.profile
     else blk_fp: {
+        var vis_diag: qd.VisibleDeviceDiagnostic = .{};
         fallback_prof = if (declared_opt) |*dp|
             try dp.clone(allocator)
         else
             qd.probeHost(allocator, .{
                 .query_metal = query_metal,
                 .overlays = overlaySources(env_cfg),
-            }) catch |err| printProbeErrorAndExit(allocator, "check", err, null);
+                .visible_devices = visibleDevices(env_cfg),
+                .visible_diag = &vis_diag,
+            }) catch |err| printProbeErrorAndExit(allocator, "check", err, null, &vis_diag);
         break :blk_fp &fallback_prof.?;
     };
     const active_endpoint: ?[]const u8 = if (resolved_opt) |r| blk_ae: {
@@ -616,7 +653,13 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     // The user's file describes this computer. Any other file is a complete profile, maybe of another one.
     const for_this_computer = if (user_path) |up| qd.device_file.isUserFile(allocator, file_path, up) catch |err| printWriteErrorAndExit("declare", file_path, err, &diag) else false;
     if (for_this_computer) {
-        var host = try qd.probeHostDevices(allocator, .{ .query_metal = query_metal, .overlays = null });
+        var vis_diag: qd.VisibleDeviceDiagnostic = .{};
+        var host = qd.probeHostDevices(allocator, .{
+            .query_metal = query_metal,
+            .overlays = null,
+            .visible_devices = visibleDevices(env_cfg),
+            .visible_diag = &vis_diag,
+        }) catch |err| printProbeErrorAndExit(allocator, "declare", err, null, &vis_diag);
         defer host.deinit(allocator);
         qd.device_file.declare(allocator, file_path, declare_flags, &host, &diag, &bad_flag) catch |err| {
             exitOnBadFlag(err, file_path, bad_flag);
