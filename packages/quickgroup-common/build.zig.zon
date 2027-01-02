@@ -1,6 +1,6 @@
 .{
     .name = .quickgroup_common,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0xefb769ef38b926f9,
     .minimum_zig_version = "0.17.1",
     .paths = .{

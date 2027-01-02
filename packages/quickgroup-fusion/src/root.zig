@@ -1968,3 +1968,71 @@ test "fusion mlx_graphs: q4-swiglu pair cores fail closed on unconsumed slots" {
         }
     }
 }
+
+test "fusion #2431: additive HeadNormRopeMlxCore contract isolates log2_theta from legacy HeadNormRopeCore" {
+    const a = std.testing.allocator;
+
+    const legacy_root = graphs.graph_drf05_qkv_norm_rope.single;
+    const mlx_root = graphs.graph_drf05_qkv_norm_rope_mlx.single;
+
+    // Both graphs validate cleanly on Metal.
+    try std.testing.expect(tree.validateGraph(graphs.graph_drf05_qkv_norm_rope, .qwen4, .metal) == .ok);
+    try std.testing.expect(tree.validateGraph(graphs.graph_drf05_qkv_norm_rope_mlx, .qwen4, .metal) == .ok);
+
+    // Distinct HostParams fields prevent callers from passing ln(theta) into log2_theta or vice versa.
+    const LegacyParams = params.HostParamsType(legacy_root);
+    const MlxParams = params.HostParamsType(mlx_root);
+    try std.testing.expect(@hasField(LegacyParams, "log_theta"));
+    try std.testing.expect(!@hasField(LegacyParams, "log2_theta"));
+    try std.testing.expect(@hasField(MlxParams, "log2_theta"));
+    try std.testing.expect(!@hasField(MlxParams, "log_theta"));
+
+    // Generated headers and device bodies bind distinct core symbols and parameter names.
+    const legacy_abi = comptime params.deriveRootAbiLayout(legacy_root, .metal);
+    const legacy_hdr = try codegen.emitRootHeader(a, legacy_root, legacy_abi, .mlx_safe, .metal);
+    defer a.free(legacy_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_hdr, "qs__op_log_theta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_hdr, "qs__op_log2_theta") == null);
+    const legacy_body = try codegen.emitDeviceKernelBody(a, legacy_root, legacy_abi, .mlx_safe, .metal);
+    defer a.free(legacy_body);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_body, "qs_cores::HeadNormRopeCore::run") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_body, "qs_cores::HeadNormRopeMlxCore::run") == null);
+
+    const mlx_abi = comptime params.deriveRootAbiLayout(mlx_root, .metal);
+    const mlx_hdr = try codegen.emitRootHeader(a, mlx_root, mlx_abi, .mlx_safe, .metal);
+    defer a.free(mlx_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_hdr, "qs__op_log2_theta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_hdr, "qs__op_log_theta") == null);
+    const mlx_body = try codegen.emitDeviceKernelBody(a, mlx_root, mlx_abi, .mlx_safe, .metal);
+    defer a.free(mlx_body);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_body, "qs_cores::HeadNormRopeMlxCore::run") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_body, "qs_cores::HeadNormRopeCore::run") == null);
+
+    // Contract guard accepts MLX contract and fails closed on legacy / mismatched contracts.
+    try graphs.requireHeadNormRopeMlxContract(mlx_root.contract());
+    try std.testing.expectError(
+        error.LegacyHeadNormRopeContract,
+        graphs.requireHeadNormRopeMlxContract(legacy_root.contract()),
+    );
+
+    var bad_symbol = graphs.HEAD_NORM_ROPE_MLX_CONTRACT;
+    bad_symbol.cpp_symbol = "HeadNormRopeCore";
+    try std.testing.expectError(
+        error.LegacyHeadNormRopeContract,
+        graphs.requireHeadNormRopeMlxContract(bad_symbol),
+    );
+
+    var bad_operands = graphs.HEAD_NORM_ROPE_MLX_CONTRACT;
+    bad_operands.operands = legacy_root.contract().operands;
+    try std.testing.expectError(
+        error.LegacyHeadNormRopeContract,
+        graphs.requireHeadNormRopeMlxContract(bad_operands),
+    );
+
+    var missing_log2 = graphs.HEAD_NORM_ROPE_MLX_CONTRACT;
+    missing_log2.operands = &.{};
+    try std.testing.expectError(
+        error.LegacyHeadNormRopeContract,
+        graphs.requireHeadNormRopeMlxContract(missing_log2),
+    );
+}
