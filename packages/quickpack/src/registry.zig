@@ -121,18 +121,15 @@ pub const Response = struct {
 pub fn request(a: Allocator, io: std.Io, base_url: []const u8, path: []const u8, post: ?[]const u8, tool_env: tools.EnvLookup) Error!Response {
     const url = try std.mem.concat(a, u8, &.{ base_url, path });
     defer a.free(url);
-    var res = tools.run(a, io, .registry_api, .{ .url = url, .stdin_data = post, .env_lookup = tool_env }) catch |err| switch (err) {
+    var res = tools.runRequired(a, io, .registry_api, .{ .url = url, .stdin_data = post, .env_lookup = tool_env }, "qpk: no answer from the registry ({s})", .{url}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Exited => return error.RegistryUnreachable,
         else => {
             std.debug.print("qpk: no answer from the registry ({s}): {s}\n", .{ url, @errorName(err) });
             return error.RegistryUnreachable;
         },
     };
     defer res.deinit(a);
-    if (res.status != .exited or res.status.exited != 0) {
-        std.debug.print("qpk: no answer from the registry ({s}): {s}\n", .{ url, std.mem.trim(u8, res.stderr, " \t\r\n") });
-        return error.RegistryUnreachable;
-    }
     const answer = release_fetch.parseHttpResponse(res.stdout) catch |err| {
         std.debug.print("qpk: the answer of the registry ({s}) is not HTTP: {s}\n", .{ url, @errorName(err) });
         return error.MalformedResponse;

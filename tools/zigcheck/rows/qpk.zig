@@ -910,6 +910,138 @@ pub const rows = [_]Row{
         },
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProject" }} } },
     },
+    // #2472: these rows give a non-zero exit to the caller, and tools.zig prints nothing. A run that must succeed
+    // goes through `tools.runRequired` or `tools.runProbe`, which print what failed and what the program said.
+    // Each other call is a probe whose exit code is an answer, listed with that answer.
+    .{
+        .id = "QPK-TOOL-1",
+        .added_by = "tool-failure-2472",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{.{ .path = "packages/quickpack/src/tools.zig" }},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/config.zig", .decl = "localConfigPathOptionalAlloc" },
+                .name = "run",
+                .reason = "outside a git repository there is no local configuration",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "hasLocalGitConfig" },
+                .name = "run",
+                .reason = "git config --get exits 1 when the key is not set, and the tag then names quickpack-release",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "runPublishRefTransaction" },
+                .name = "run",
+                .reason = "prints git's words with the package whose tag git names",
+                .remover = "none: the owner of the ref transaction",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "rollbackCreatedTags" },
+                .name = "run",
+                .reason = "takes tags back after a failure that is already printed",
+                .remover = "none: a cleanup",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/publish_release.zig", .decl = "releasedCommitsAlloc" },
+                .name = "run",
+                .reason = "a fetch that may fail: the comparison after it names the commit that is not here",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/publish_release.zig", .decl = "resolveRemoteRepoSlugAlloc" },
+                .name = "run",
+                .count = 2,
+                .reason = "a remote without an address on GitHub has no owner/repo",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/publish_release.zig", .decl = "deleteRemoteTag" },
+                .name = "run",
+                .reason = "a tag that cannot be deleted is a warning: the failure before it is the one that ends the command",
+                .remover = "none: a cleanup",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/publish_release.zig", .decl = "verifyLocalSignedAnnotatedTagAlloc" },
+                .name = "run",
+                .reason = "a tag that git cannot show as a tag object is refused as not annotated",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/publish_release.zig", .decl = "publishPackageRelease" },
+                .name = "run",
+                .reason = "gh says 'release not found' when there is none; any other failure prints gh's words",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "LastCommit.read" },
+                .name = "run",
+                .reason = "a file that the last commit does not hold is not committed",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runShellCommand" },
+                .name = "run",
+                .reason = "the exit code of the script is the exit code of qpk",
+                .remover = "none: qpk run and qpk build",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runBuildCommand" },
+                .name = "run",
+                .reason = "the exit code of the command is the exit code of qpk",
+                .remover = "none: qpk run and qpk build",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/trust.zig", .decl = "tryParseAndFingerprintSshPubKeyAlloc" },
+                .name = "run",
+                .reason = "ssh-keygen refuses text that is not a public key, and the caller names the key",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/trust.zig", .decl = "deriveSshPublicKeyFromSigningKeyAlloc" },
+                .name = "run",
+                .reason = "a key that ssh-keygen cannot read is taken from the .pub file next to it",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/trust.zig", .decl = "verifyWithSingleOwnerAllowedSigners" },
+                .name = "run",
+                .reason = "the exit code is the answer of the signature check",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/trust.zig", .decl = "checkNovalidateFingerprintAlloc" },
+                .name = "run",
+                .reason = "a signature that ssh-keygen cannot read has no key, and the caller refuses it",
+                .remover = "none: a probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/zig_preflight.zig", .decl = "xcodeDirAlloc" },
+                .name = "run",
+                .reason = "xcode-select fails when no Xcode is chosen",
+                .remover = "none: a probe",
+            },
+        },
+        .include_tests = false,
+        .rule = .{ .no_call_with_arg = .{
+            .callees = &.{.{ .name = "run", .arg_index = 2 }},
+            .arg_names = &.{
+                "github_api",
+                "registry_api",
+                "git_publish",
+                "git_publish_remote",
+                "gh_release",
+                "tar_create",
+                "openssl_sign",
+                "ssh_keygen_sign",
+                "ssh_keygen_verify",
+                "xcode_select",
+                "runner_script",
+                "runner_argv",
+            },
+        } },
+    },
     // #2362: a file that qpk or quickdevice reads again passes its own reader before it replaces the old
     // one (`fsopen.replaceVerifiedFile`). Each other writer has a row that says why it needs no such check.
     .{
@@ -1686,6 +1818,35 @@ test "QPK-MANIFEST-4: only qpk init writes whole project files" {
         .{ "packages/quickpack/src/main.zig", other, 1 },
         .{ "packages/quickpack/src/patch_command.zig", init, 1 },
         .{ "packages/quickpack/src/main.zig", init, 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[1]);
+        var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[2], th.countFindings(&r, row.id));
+    }
+}
+
+test "QPK-TOOL-1 (#2472): a run that gives its exit code to the caller is a listed probe or goes through the owner" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-TOOL-1") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    const outside = "packages/quickserve/src/main.zig";
+    const quickpack = "packages/quickpack/src/main.zig";
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ quickpack, "fn f(a: anytype) !void { var r = try tools.run(a, io, .git_publish, .{}); r.deinit(a); }\n", 1 },
+        .{ quickpack, "fn f(a: anytype) !void { if (!tools.exitedZero(try tools.run(a, io, .gh_release, .{}))) return error.CommandFailed; }\n", 1 },
+        .{ quickpack, "fn f(a: anytype) !void { _ = try tools.run(a, io, .runner_argv, .{}); }\n", 1 },
+        .{ quickpack, "fn f(a: anytype) !void { var r = try tools.runRequired(a, io, .git_publish, .{}, \"x\", .{}); r.deinit(a); }\n", 0 },
+        .{ quickpack, "fn f(a: anytype) !void { _ = try tools.runProbe(a, io, .git_publish_remote, .{}, \"x\", .{}); }\n", 0 },
+        .{ quickpack, "fn f(a: anytype) !void { var r = try tools.run(a, io, .copy_fs, .{}); r.deinit(a); }\n", 0 },
+        .{ quickpack, "fn hasLocalGitConfig(a: anytype) bool { _ = tools.run(a, io, .git_publish, .{}) catch return false; return true; }\n", 0 },
+        .{ quickpack, "fn hasLocalGitConfig(a: anytype) bool { _ = tools.run(a, io, .git_publish, .{}) catch return false; _ = tools.run(a, io, .git_publish, .{}) catch return false; return true; }\n", 1 },
+        .{ quickpack, "test \"t\" { var r = try tools.run(a, io, .git_publish, .{}); r.deinit(a); }\n", 0 },
+        .{ "packages/quickpack/src/tools.zig", "fn f(a: anytype) !void { var r = try run(a, io, .git_publish, .{}); r.deinit(a); }\n", 0 },
+        .{ outside, "fn f(a: anytype) !void { var r = try tools.run(a, io, .git_publish, .{}); r.deinit(a); }\n", 0 },
     }) |case| {
         try th.expectCleanParse(a, case[1]);
         var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);

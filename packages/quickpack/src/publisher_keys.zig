@@ -61,19 +61,15 @@ pub fn generate(
     defer fsopen.deleteTreeBestEffortAt(a, keys.fd, stage);
     const stage_key = try std.fmt.allocPrint(a, "{s}/{s}/{s}/key", .{ config_path, KEYS_DIR, stage });
     defer a.free(stage_key);
-    var res = tools.run(a, io, .ssh_keygen_sign, .{
+    var res = tools.runRequired(a, io, .ssh_keygen_sign, .{
         .tool_args = &.{ "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", stage_key },
         .env_lookup = tool_env,
-    }) catch |err| switch (err) {
+    }, "qpk key: ssh-keygen failed", .{}) catch |err| switch (err) {
         tools.Error.OutOfMemory => return error.OutOfMemory,
         tools.Error.ToolNotFound => return error.SshKeygenNotFound,
         else => return error.SshKeygenFailed,
     };
     defer res.deinit(a);
-    if (res.status != .exited or res.status.exited != 0) {
-        std.debug.print("qpk key: ssh-keygen failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
-        return error.SshKeygenFailed;
-    }
 
     const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ config_path, KEYS_DIR, name });
     errdefer a.free(path);
