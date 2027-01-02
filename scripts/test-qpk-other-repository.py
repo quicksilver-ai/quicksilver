@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -345,7 +346,9 @@ def write_project(app: Path, p: Package) -> None:
 
 def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
     # No comma: clang takes one in a path after -Wl as the end of the path.
-    user = work / "users" / p.label.replace(",", "").replace(" ", "-")
+    # Cut, with a hash: the label names every older package, and a file name has 255 bytes at most.
+    name = p.label.replace(",", "").replace(" ", "-")
+    user = work / "users" / f"{name[:60]}-{hashlib.sha256(name.encode()).hexdigest()[:8]}"
     app, home = user / "app", user / "home"
     home.mkdir(parents=True)
     write_project(app, p)
