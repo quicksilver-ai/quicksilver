@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -236,7 +237,12 @@ class Public:
         tag = f"{p.prefix}-v{'.'.join(map(str, version))}"
         ref = f"refs/public/{tag}"
         if self.h.run_cmd(["git", "for-each-ref", ref], cwd=self.source).stdout == "":
-            self.h.run_cmd(["git", "fetch", "-q", "--depth", "1", "--no-tags", self.url, f"refs/tags/{tag}:{ref}"], cwd=self.source)
+            # git stops with "shallow file has changed since we read it" if another git process writes that file at the
+            # same moment. The fetch changes nothing else, so it can run again.
+            for last in (False, False, True):
+                if self.h.run_cmd(["git", "fetch", "-q", "--depth", "1", "--no-tags", self.url, f"refs/tags/{tag}:{ref}"], cwd=self.source, check=last).returncode == 0:
+                    break
+                time.sleep(2)
         commit = self.h.run_cmd(["git", "rev-parse", f"{ref}^{{commit}}"], cwd=self.source).stdout.strip()
         old = Package(self.h.run_cmd(["git", "show", f"{commit}:{p.folder}/quickpack.yaml"], cwd=self.source).stdout, p.folder)
         old.commit = commit
@@ -369,6 +375,8 @@ def main() -> int:
     # The user's git config (hooks, signing program) must not reach the test's repositories.
     os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    # Else git leaves a process behind that tidies the repository while the next command uses it.
+    os.environ.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false", GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
     packages, wanted = read_packages(h), sys.argv[1:]
     if wanted == ["--all"]:
         wanted = [p.name for p in packages]
