@@ -86,6 +86,8 @@ fn changed(a: Allocator, next: ?Next) ![]const Package {
     const entries: []const manifest.LockEntry = blk: {
         if (read.lock.isLegacy()) break :blk read.lock.entries.items;
         const sections = read.lock.sections.items;
+        // Before the first install, the folder can be there without a lock.
+        if (sections.len == 0) return &.{};
         if (sections.len == 1) break :blk sections[0].entries.items;
         // The lock also has the sections of other targets, whose packages are not in this store.
         if (next) |n| {
@@ -215,6 +217,14 @@ test "error-path: changed, findUsers" {
         }
     }.body, .{io});
     try std.testing.expect(runs >= 2);
+
+    {
+        try tmp.dir.deleteFile(io, store.STORE_LOCK_DISPLAY_PATH);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const first = try findUsers(arena.allocator(), io, .{ .root = "next", .section_key = "cpu/linux/x86_64", .entries = &.{} });
+        try std.testing.expect(first.found.complete and first.packages.len == 0);
+    }
 
     // A lock that nobody can read: the command goes on, and the user hears that the check is missing.
     try tmp.dir.writeFile(io, .{ .sub_path = store.STORE_LOCK_DISPLAY_PATH, .data = "version: 5\nsections: 7\n" });

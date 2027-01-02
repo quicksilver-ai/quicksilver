@@ -38,7 +38,7 @@ pub const Program = struct {
 
 pub const Found = struct {
     programs: []const Program = &.{},
-    /// False: the time was over before every program was looked at.
+    /// False: the time was over before every program was looked at, or the system did not answer.
     complete: bool = true,
 };
 
@@ -116,21 +116,38 @@ pub fn look(a: Allocator, io: std.Io, pids: []const i32, folders: []const []cons
         programs.deinit(a);
     }
     const end = nowNs(io) + @as(i96, limit_ms) * std.time.ns_per_ms;
-    var complete = true;
-    for (pids) |pid| {
-        const info = ProcessInfo.of(pid) orelse continue;
-        var search: Search = .{ .io = io, .folders = folders, .end = end };
-        try scan(a, pid, &search);
-        if (search.late) complete = false;
-        if (search.folder) |folder| {
-            const name = try a.dupe(u8, info.name());
-            errdefer a.free(name);
-            try programs.append(a, .{ .pid = pid, .started = info.started, .name = name, .folder = folder, .sign = search.sign });
+    const Candidate = struct { info: ?ProcessInfo, search: Search };
+    const candidates = try a.alloc(Candidate, pids.len);
+    defer a.free(candidates);
+    for (pids, candidates) |pid, *c| c.* = .{
+        .info = ProcessInfo.of(pid),
+        .search = .{ .io = io, .folders = folders, .end = end },
+    };
+    // The slow part comes last, so that a busy computer does not hide the programs that the quick one finds.
+    const complete = search: for (std.enums.values(Part)) |part| {
+        for (pids, candidates) |pid, *c| {
+            if (c.info == null) continue;
+            try scan(a, pid, part, &c.search);
+            if (c.search.late) break :search false;
         }
-        if (search.late) break;
+    } else !is_macos or
+        // This program has a file of its own, so no answer means that this macOS does not know the question.
+        darwin.ask(darwin.Region, @intCast(std.c.getpid()), .region, 0) != null;
+    for (pids, candidates) |pid, *c| {
+        const folder = c.search.folder orelse continue;
+        const name = try a.dupe(u8, c.info.?.name());
+        errdefer a.free(name);
+        try programs.append(a, .{ .pid = pid, .started = c.info.?.started, .name = name, .folder = folder, .sign = c.search.sign });
     }
     return .{ .programs = try programs.toOwnedSlice(a), .complete = complete };
 }
+
+const Part = enum {
+    /// The command line, and the folders that the program has open.
+    quick,
+    /// The program file and the libraries.
+    mapped,
+};
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, .awake).nanoseconds;
@@ -188,8 +205,19 @@ const Search = struct {
 };
 
 /// Looks for the signs of `pid` until one of them is enough. What the system does not show is not there.
-fn scan(a: Allocator, pid: i32, search: *Search) Allocator.Error!void {
+fn scan(a: Allocator, pid: i32, part: Part, search: *Search) Allocator.Error!void {
     if (is_macos) {
+        if (part == .mapped) {
+            var address: u64 = 0;
+            while (!search.isOver()) {
+                const region = darwin.ask(darwin.Region, pid, .region, address) orelse return;
+                search.seePath(std.mem.sliceTo(&region.node.path, 0), .path);
+                const next = region.address +| region.size;
+                if (next <= address) return;
+                address = next;
+            }
+            return;
+        }
         {
             const bytes = try a.alloc(u8, darwin.ARG_MAX);
             defer a.free(bytes);
@@ -225,32 +253,22 @@ fn scan(a: Allocator, pid: i32, search: *Search) Allocator.Error!void {
                 if (file.node.type == darwin.Node.DIRECTORY) search.seePath(std.mem.sliceTo(&file.node.path, 0), .handle);
             }
         }
-        var address: u64 = 0;
-        while (!search.isOver()) {
-            const region = darwin.ask(darwin.Region, pid, .region, address) orelse return;
-            search.seePath(std.mem.sliceTo(&region.node.path, 0), .path);
-            const next = region.address +| region.size;
-            if (next <= address) return;
-            address = next;
-        }
         return;
     }
 
-    for ([_][]const u8{ "cmdline", "maps" }) |file| {
-        if (search.isOver()) return;
-        var buf: [64]u8 = undefined;
-        const text = fsopen.readAlloc(a, fsopen.CWD, procPath(&buf, pid, file), .{ .source = .typed, .max_bytes = 64 * 1024 * 1024 }) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            continue;
-        };
-        defer a.free(text);
-        const is_maps = file[0] == 'm';
-        var parts = std.mem.splitScalar(u8, text, if (is_maps) '\n' else 0);
-        while (parts.next()) |part| {
-            if (!is_maps) search.seeArgument(part) else if (std.mem.indexOfScalar(u8, part, '/')) |start| search.seePath(part[start..], .path);
-        }
+    if (search.isOver()) return;
+    const is_maps = part == .mapped;
+    var buf: [64]u8 = undefined;
+    const text = fsopen.readAlloc(a, fsopen.CWD, procPath(&buf, pid, if (is_maps) "maps" else "cmdline"), .{ .source = .typed, .max_bytes = 64 * 1024 * 1024 }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return;
+    };
+    defer a.free(text);
+    var texts = std.mem.splitScalar(u8, text, if (is_maps) '\n' else 0);
+    while (texts.next()) |one| {
+        if (!is_maps) search.seeArgument(one) else if (std.mem.indexOfScalar(u8, one, '/')) |start| search.seePath(one[start..], .path);
     }
-    if (!search.isOver()) seeOpenFolders(pid, search) catch {};
+    if (!is_maps and !search.isOver()) seeOpenFolders(pid, search) catch {};
 }
 
 /// Linux: the folder that `pid` works in, and those that it holds open.
@@ -342,8 +360,10 @@ const darwin = struct {
     const Flavor = enum(c_int) {
         handles = 1,
         process = 3,
-        region = 8,
         folders = 9,
+        /// `PROC_PIDREGIONPATHINFO2`: the next region that has a file. It is in the source of XNU, not in the
+        /// public header. The public flavor 8 gives every region: 7 s for 958 programs, against 0.3 s.
+        region = 22,
     };
 
     fn ask(comptime T: type, pid: i32, flavor: Flavor, arg: u64) ?T {
@@ -476,7 +496,7 @@ test "error-path: others, look, scan" {
         fn body(a: Allocator, h: std.Io, me: i32, shell: i32, dirs: []const []const u8) !void {
             for ([_]Sign{ .path, .handle }, 0..) |want, i| {
                 var search: Search = .{ .io = h, .folders = dirs[i .. i + 1], .end = std.math.maxInt(i96) };
-                try scan(a, me, &search);
+                for (std.enums.values(Part)) |part| try scan(a, me, part, &search);
                 try std.testing.expectEqual(@as(?usize, 0), search.folder);
                 try std.testing.expectEqual(want, search.sign);
             }
@@ -517,13 +537,19 @@ test "error-path: others, look, scan" {
 test "look: the time for all programs of this user" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const start = nowNs(io);
     const all = try others(gpa);
     defer gpa.free(all);
     const got = try look(gpa, io, all, &.{"/nowhere"}, 60_000);
     defer gpa.free(got.programs);
-    const ms: i64 = @intCast(@divTrunc(nowNs(io) - start, std.time.ns_per_ms));
-    std.debug.print("running.look: {d} programs in {d} ms\n", .{ all.len, ms });
     try std.testing.expect(got.complete);
     try std.testing.expectEqual(@as(usize, 0), got.programs.len);
+    for (std.enums.values(Part)) |part| {
+        const start = nowNs(io);
+        for (all) |pid| {
+            var search: Search = .{ .io = io, .folders = &.{"/nowhere"}, .end = std.math.maxInt(i96) };
+            try scan(gpa, pid, part, &search);
+        }
+        const ms: i64 = @intCast(@divTrunc(nowNs(io) - start, std.time.ns_per_ms));
+        std.debug.print("running.look: {t} part of {d} programs in {d} ms\n", .{ part, all.len, ms });
+    }
 }

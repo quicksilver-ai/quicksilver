@@ -2463,6 +2463,13 @@ pub const rows = [_]Row{
                 .remover = "none: process number, not a file",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "look" },
+                .name = "std.c.getpid",
+                .count = 1,
+                .reason = "asks macOS about this process, to see if it still answers the question for mapped files (#2386)",
+                .remover = "none: process number, not a file",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "BatchPipe.stdoutFile" },
                 .name = "std.Io.File",
                 .count = 1,

@@ -137,13 +137,15 @@ def update_names_running_programs(p: Project) -> None:
     line names the folder."""
     for name in ("a", "b"):
         p.depend(name)
-    p.ok("install")
 
     def said(*command: str) -> str:
         r = p.run(*command)
         assert r.returncode == 0, f"{command}: {messages(r)}"
         assert "secret" not in r.stdout + r.stderr, "the output has a command line"
         return r.stderr
+
+    text = said("install")
+    assert "could not check" not in text, f"nothing was installed before: {text}"
 
     def start(*args: str, cwd: Path) -> subprocess.Popen:
         program = subprocess.Popen(["/bin/sh", "-c", "echo ready; read line", "secret", *args], cwd=cwd,
@@ -152,13 +154,15 @@ def update_names_running_programs(p: Project) -> None:
         return program
 
     folder = p.dir / ".quickpack/libs/a"
-    # The second one works in the folder, so it keeps the old files.
-    runs = [start(str(folder), cwd=p.root), start(cwd=folder)]
-    named, inside = (f"(process {program.pid}) still runs a" for program in runs)
+    runs = [start(str(folder), cwd=p.root)]
     try:
         (p.root / "pkg-b/data").write_text("v2\n")
         text = said("update")
         assert "still runs" not in text, f"a did not change: {text}"
+        # This one works in the folder, so it keeps the old files. It starts here because each update
+        # moves the folder of every package, and a program inside goes with it.
+        runs.append(start(cwd=folder))
+        named, inside = (f"(process {program.pid}) still runs a" for program in runs)
         (p.root / "pkg-a/data").write_text("v2\n")
         text = said("update")
         assert named in text and "mix files" in text, text
