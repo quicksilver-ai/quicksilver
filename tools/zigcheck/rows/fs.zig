@@ -1416,6 +1416,48 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "others" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc, a fixed path of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "scan" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc/<pid>/cmdline and maps, fixed paths of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "seeOpenFolders" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc/<pid>/fd, a fixed path of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "seeOpenFolders" },
+                .name = "statFollow",
+                .count = 1,
+                .reason = "asks if an open file of another program is a folder; /proc shows it as a link (#2386)",
+                .remover = "none: reads only the kind",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "ProcessInfo.readProc" },
+                .name = "statFollow",
+                .count = 1,
+                .reason = "the user of a process is the owner of /proc/<pid>, a folder of the kernel (#2386)",
+                .remover = "none: reads only the owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "ProcessInfo.readProc" },
+                .name = "typed",
+                .count = 1,
+                .reason = "/proc/<pid>/stat, a fixed path of the kernel (#2386)",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "openRootDirNoFollow" },
                 .name = "typed",
                 .count = 3,
@@ -2414,6 +2456,13 @@ pub const rows = [_]Row{
                 .remover = "none: subprocess pipe handle",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "others" },
+                .name = "std.c.getpid",
+                .count = 1,
+                .reason = "leaves out this process and its parents when it looks for users of a package (#2386)",
+                .remover = "none: process number, not a file",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "BatchPipe.stdoutFile" },
                 .name = "std.Io.File",
                 .count = 1,
@@ -3130,6 +3179,34 @@ pub const rows = [_]Row{
                 .remover = "none: the one owner of process groups and the terminal (TL-2)",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.proc_listallpids" },
+                .name = "proc_listallpids",
+                .count = 1,
+                .reason = "macOS: lists the processes that can use a package (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.proc_pidinfo" },
+                .name = "proc_pidinfo",
+                .count = 1,
+                .reason = "macOS: user, start time, folders and mapped files of a process (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.proc_pidfdinfo" },
+                .name = "proc_pidfdinfo",
+                .count = 1,
+                .reason = "macOS: the path of a folder that a process holds open (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/running.zig", .decl = "darwin.sysctl" },
+                .name = "sysctl",
+                .count = 1,
+                .reason = "macOS: the command line of a process, KERN_PROCARGS2 (#2386)",
+                .remover = "none: the one owner of questions about other processes",
+            },
+            .{
                 .site = .{ .path = "packages/quickmlx/src/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
                 .name = "mlx_oracle_primitive",
                 .count = 1,
@@ -3495,12 +3572,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
     // +1 qs_gpu_test_before_each, the hook of the GPU test runner;
     // +5 usleep and pthread externs: the residency tests are three files and a shared fake backend, #1644;
-    // +3 process group and terminal calls of program.zig, #2028).
+    // +3 process group and terminal calls of program.zig, #2028;
+    // +4 macOS questions about other processes in running.zig, #2386).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 49), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 53), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

@@ -31,7 +31,7 @@ pub const Program = struct {
     sign: Sign,
 
     pub fn stillRuns(self: *const Program) bool {
-        const now = Info.of(self.pid) orelse return false;
+        const now = ProcessInfo.of(self.pid) orelse return false;
         return now.started == self.started;
     }
 };
@@ -63,14 +63,9 @@ pub fn others(a: Allocator) (Allocator.Error || error{IoFailed})![]const i32 {
         defer proc.close();
         var it = fsopen.iterate(a, proc.fd) catch |err| return ioError(err);
         defer it.deinit();
-        while (true) {
-            const next = it.next() catch |err| switch (err) {
-                // It ended since the folder was read.
-                error.NotFound => continue,
-                else => return ioError(err),
-            };
-            const entry = next orelse break;
-            try all.append(a, std.fmt.parseInt(i32, entry.name, 10) catch continue);
+        while (nextOf(&it) catch |err| return ioError(err)) |entry| {
+            if (!std.ascii.isDigit(entry.name[0])) continue;
+            try all.append(a, std.fmt.parseInt(i32, entry.name, 10) catch return error.IoFailed);
         }
     }
 
@@ -79,13 +74,13 @@ pub fn others(a: Allocator) (Allocator.Error || error{IoFailed})![]const i32 {
     var at: i32 = @intCast(std.c.getpid());
     while (depth < own.len and at > 1) : (depth += 1) {
         own[depth] = at;
-        at = (Info.of(at) orelse Info{}).parent;
+        at = (ProcessInfo.of(at) orelse ProcessInfo{}).parent;
     }
     const uid: u32 = @intCast(std.c.geteuid());
     var kept: usize = 0;
     for (all.items) |pid| {
         if (std.mem.indexOfScalar(i32, own[0..depth], pid) != null) continue;
-        const info = Info.of(pid) orelse continue;
+        const info = ProcessInfo.of(pid) orelse continue;
         if (info.uid != uid) continue;
         all.items[kept] = pid;
         kept += 1;
@@ -96,6 +91,20 @@ pub fn others(a: Allocator) (Allocator.Error || error{IoFailed})![]const i32 {
 
 fn ioError(err: fsopen.Error) (Allocator.Error || error{IoFailed}) {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.IoFailed;
+}
+
+/// The next entry of a folder in `/proc`, where entries go away while it is read.
+fn nextOf(it: *fsopen.Iterator) fsopen.Error!?fsopen.Entry {
+    while (true) {
+        return it.next() catch |err| switch (err) {
+            error.NotFound => continue,
+            else => return err,
+        };
+    }
+}
+
+fn procPath(buf: *[64]u8, pid: i32, name: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "/proc/{d}/{s}", .{ pid, name }) catch unreachable;
 }
 
 /// Which of `pids` use something in one of `folders`, which are full paths without links. The names and the
@@ -109,7 +118,7 @@ pub fn look(a: Allocator, io: std.Io, pids: []const i32, folders: []const []cons
     const end = nowNs(io) + @as(i96, limit_ms) * std.time.ns_per_ms;
     var complete = true;
     for (pids) |pid| {
-        const info = Info.of(pid) orelse continue;
+        const info = ProcessInfo.of(pid) orelse continue;
         var search: Search = .{ .io = io, .folders = folders, .end = end };
         try scan(a, pid, &search);
         if (search.late) complete = false;
@@ -149,11 +158,16 @@ const Search = struct {
         self.sign = sign;
     }
 
-    fn seePath(self: *Search, path: []const u8, sign: Sign) void {
+    fn folderOf(self: *const Search, path: []const u8) ?usize {
         for (self.folders, 0..) |folder, i| {
             if (!std.mem.startsWith(u8, path, folder)) continue;
-            if (path.len == folder.len or path[folder.len] == '/') return self.found(i, sign);
+            if (path.len == folder.len or path[folder.len] == '/') return i;
         }
+        return null;
+    }
+
+    fn seePath(self: *Search, path: []const u8, sign: Sign) void {
+        if (self.folderOf(path)) |folder| self.found(folder, sign);
     }
 
     /// An argument can have the path inside other text, for example `--root=<path>`.
@@ -215,7 +229,7 @@ fn scan(a: Allocator, pid: i32, search: *Search) Allocator.Error!void {
         while (!search.isOver()) {
             const region = darwin.ask(darwin.Region, pid, .region, address) orelse return;
             search.seePath(std.mem.sliceTo(&region.node.path, 0), .path);
-            const next = std.math.add(u64, region.address, region.size) catch return;
+            const next = region.address +| region.size;
             if (next <= address) return;
             address = next;
         }
@@ -225,8 +239,7 @@ fn scan(a: Allocator, pid: i32, search: *Search) Allocator.Error!void {
     for ([_][]const u8{ "cmdline", "maps" }) |file| {
         if (search.isOver()) return;
         var buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&buf, "/proc/{d}/{s}", .{ pid, file }) catch unreachable;
-        const text = fsopen.readAlloc(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 * 1024 * 1024 }) catch |err| {
+        const text = fsopen.readAlloc(a, fsopen.CWD, procPath(&buf, pid, file), .{ .source = .typed, .max_bytes = 64 * 1024 * 1024 }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             continue;
         };
@@ -237,62 +250,63 @@ fn scan(a: Allocator, pid: i32, search: *Search) Allocator.Error!void {
             if (!is_maps) search.seeArgument(part) else if (std.mem.indexOfScalar(u8, part, '/')) |start| search.seePath(part[start..], .path);
         }
     }
-    if (search.isOver()) return;
+    if (!search.isOver()) seeOpenFolders(pid, search) catch {};
+}
+
+/// Linux: the folder that `pid` works in, and those that it holds open.
+fn seeOpenFolders(pid: i32, search: *Search) fsopen.Error!void {
     var small: [3 * std.fs.max_path_bytes]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&small);
     var buf: [64]u8 = undefined;
-    var proc = fsopen.openDir(fba.allocator(), fsopen.CWD, std.fmt.bufPrint(&buf, "/proc/{d}", .{pid}) catch unreachable, .{ .source = .typed, .max_bytes = 0 }) catch return;
-    defer proc.close();
-    if (fsopen.readLinkAt(fba.allocator(), proc.fd, "cwd")) |path| search.seePath(path, .handle) else |_| {}
+    search.seePath(try fsopen.readLinkAt(fba.allocator(), fsopen.CWD, procPath(&buf, pid, "cwd")), .handle);
     fba.reset();
-    var handles = fsopen.openDir(fba.allocator(), proc.fd, "fd", .{ .source = .typed, .max_bytes = 0 }) catch return;
+    var handles = try fsopen.openDir(fba.allocator(), fsopen.CWD, procPath(&buf, pid, "fd"), .{ .source = .typed, .max_bytes = 0 });
     defer handles.close();
-    var it = fsopen.iterate(fba.allocator(), handles.fd) catch return;
+    var it = try fsopen.iterate(fba.allocator(), handles.fd);
     defer it.deinit();
     while (!search.isOver()) {
-        const next = it.next() catch |err| switch (err) {
-            // Closed since the folder was read.
-            error.NotFound => continue,
-            else => return,
-        };
-        const entry = next orelse return;
+        const entry = try nextOf(&it) orelse return;
         fba.reset();
-        const target = fsopen.statFollow(fba.allocator(), handles.fd, entry.name) catch continue;
-        if (target.kind != .directory) continue;
         const path = fsopen.readLinkAt(fba.allocator(), handles.fd, entry.name) catch continue;
-        search.seePath(path, .handle);
+        // Only a file of a package is asked for its kind: one on a dead network disk would never answer.
+        if (search.folderOf(path) == null) continue;
+        const target = fsopen.statFollow(fba.allocator(), handles.fd, entry.name) catch continue;
+        if (target.kind == .directory) search.seePath(path, .handle);
     }
 }
 
-const Info = struct {
+const ProcessInfo = struct {
     uid: u32 = 0,
     parent: i32 = 0,
     started: u64 = 0,
     name_buf: [64]u8 = @splat(0),
 
-    fn name(self: *const Info) []const u8 {
+    fn name(self: *const ProcessInfo) []const u8 {
         return std.mem.sliceTo(&self.name_buf, 0);
     }
 
-    fn of(pid: i32) ?Info {
-        var info: Info = .{};
-        if (is_macos) {
-            const got = darwin.ask(darwin.Process, pid, .process, 0) orelse return null;
-            info.uid = got.uid;
-            info.parent = @intCast(got.parent);
-            info.started = got.start_s * std.time.us_per_s + got.start_us;
-            const long = std.mem.sliceTo(&got.name, 0);
-            const text = if (long.len > 0) long else std.mem.sliceTo(&got.short_name, 0);
-            @memcpy(info.name_buf[0..text.len], text);
-            return info;
-        }
+    fn of(pid: i32) ?ProcessInfo {
+        if (!is_macos) return readProc(pid) catch null;
+        const got = darwin.ask(darwin.Process, pid, .process, 0) orelse return null;
+        var info: ProcessInfo = .{
+            .uid = got.uid,
+            .parent = @intCast(got.parent),
+            .started = got.start_s * std.time.us_per_s + got.start_us,
+        };
+        const long = std.mem.sliceTo(&got.name, 0);
+        const text = if (long.len > 0) long else std.mem.sliceTo(&got.short_name, 0);
+        @memcpy(info.name_buf[0..text.len], text);
+        return info;
+    }
+
+    fn readProc(pid: i32) (fsopen.Error || std.fmt.ParseIntError)!?ProcessInfo {
+        var info: ProcessInfo = .{};
         var small: [8 * 1024]u8 = undefined;
         var fba: std.heap.FixedBufferAllocator = .init(&small);
         var buf: [64]u8 = undefined;
-        const folder = std.fmt.bufPrint(&buf, "/proc/{d}", .{pid}) catch unreachable;
-        info.uid = (fsopen.statFollow(fba.allocator(), fsopen.CWD, folder) catch return null).uid;
-        const path = std.fmt.bufPrint(&buf, "/proc/{d}/stat", .{pid}) catch unreachable;
-        const text = fsopen.readAlloc(fba.allocator(), fsopen.CWD, path, .{ .source = .typed, .max_bytes = 2048 }) catch return null;
+        // The folder itself: of a protected program, the files in it belong to root.
+        info.uid = (try fsopen.statFollow(fba.allocator(), fsopen.CWD, procPath(&buf, pid, ""))).uid;
+        const text = try fsopen.readAlloc(fba.allocator(), fsopen.CWD, procPath(&buf, pid, "stat"), .{ .source = .typed, .max_bytes = 2048 });
         // `<pid> (<name>) <state> <parent> ...`. The name can hold every character.
         const open = std.mem.indexOfScalar(u8, text, '(') orelse return null;
         const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
@@ -303,9 +317,9 @@ const Info = struct {
         var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
         var i: usize = 3;
         while (fields.next()) |field| : (i += 1) switch (i) {
-            4 => info.parent = std.fmt.parseInt(i32, field, 10) catch return null,
+            4 => info.parent = try std.fmt.parseInt(i32, field, 10),
             22 => {
-                info.started = std.fmt.parseInt(u64, field, 10) catch return null;
+                info.started = try std.fmt.parseInt(u64, field, 10);
                 return info;
             },
             else => {},
@@ -491,7 +505,7 @@ test "error-path: others, look, scan" {
     defer gpa.free(late.programs);
     try std.testing.expect(!late.complete);
 
-    const started = (Info.of(pid) orelse return error.TestUnexpectedResult).started;
+    const started = (ProcessInfo.of(pid) orelse return error.TestUnexpectedResult).started;
     const program: Program = .{ .pid = pid, .started = started, .name = "sh", .folder = 0, .sign = .path };
     const reused: Program = .{ .pid = pid, .started = started + 1, .name = "sh", .folder = 0, .sign = .path };
     try std.testing.expect(!reused.stillRuns());
