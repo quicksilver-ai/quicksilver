@@ -130,6 +130,19 @@ fn getGroupOpsArgReduceMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0
     return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsArgReduceMlxBundle(fn_name_z, caller));
 }
 
+pub fn groupOpsLayerNormMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    _ = caller;
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_layer_norm_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getGroupOpsLayerNormMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return precompiled_catalog.compileUnitBundle(cache, dev, groupOpsLayerNormMlxBundle(fn_name_z, caller));
+}
+
 pub fn groupOpsMatmulMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
     const native = unitPrimaryMathMode(.kg_ops_matmul_mlx);
     return .{
@@ -892,6 +905,240 @@ pub fn rmsNorm(
     switch (v.route) {
         .metal_fast, .metal_mlx => try dispatchRmsNormMetal(dev, cache, enc, x, weight, out, eps, v),
         .cuda => try dispatchRmsNormCuda(dev, cache, enc, x, weight, out, eps, v),
+    }
+}
+
+pub const LayerNormArg = enum(u8) {
+    x = 0,
+    weight = 1,
+    bias = 2,
+    out = 3,
+};
+
+pub const LayerNormRoute = enum(u8) {
+    metal_bf16 = 0,
+    metal_f16 = 1,
+    metal_f32 = 2,
+};
+
+pub const LayerNormDims = struct {
+    rows: usize,
+    axis_size: u32,
+    w_stride: u32,
+    b_stride: u32,
+};
+
+pub const StockNormPlan = struct {
+    kernel: [:0]const u8,
+    tg_size: u32,
+};
+
+pub const STOCK_LAYER_NORM_LOOPED_LIMIT: u32 = 6656;
+
+/// Single-owner Stock MLX 0.33.0 LayerNorm kernel name selector (`normalization.cpp:278-310`).
+pub fn stockLayerNormKernelName(dt: types.DType, axis_size: u32) Error![:0]const u8 {
+    const looped = axis_size > STOCK_LAYER_NORM_LOOPED_LIMIT;
+    return switch (dt) {
+        .float32 => if (looped) "layer_norm_loopedfloat32" else "layer_normfloat32",
+        .float16 => if (looped) "layer_norm_loopedfloat16" else "layer_normfloat16",
+        .bfloat16 => if (looped) "layer_norm_loopedbfloat16" else "layer_normbfloat16",
+        else => Error.InvalidDType,
+    };
+}
+
+/// Single-owner Stock MLX 0.33.0 `LayerNorm::eval_gpu` (`normalization.cpp:278-310`) kernel + TG chooser.
+pub fn chooseStockLayerNorm(dt: types.DType, axis_size: u32, max_tg_threads: u32) Error!StockNormPlan {
+    const simd_size: u32 = 32;
+    const n_reads: u32 = 8;
+    if (axis_size == 0 or max_tg_threads < simd_size) return Error.InvalidShape;
+    const kernel = try stockLayerNormKernelName(dt, axis_size);
+    const tg_size: u32 = if (axis_size <= STOCK_LAYER_NORM_LOOPED_LIMIT) blk: {
+        const tg_needed = (axis_size + n_reads - 1) / n_reads;
+        const simds_needed = (tg_needed + simd_size - 1) / simd_size;
+        const tg = simd_size * simds_needed;
+        if (tg > max_tg_threads) return Error.InvalidShape;
+        break :blk tg;
+    } else max_tg_threads;
+    return .{ .kernel = kernel, .tg_size = tg_size };
+}
+
+/// Single-owner Stock MLX optional weight/bias parameter binder (binds 1.0 or 0.0 scalar when null).
+pub fn bindStockNormParam(enc: *Encoder, tensor_opt: ?Tensor, dt: types.DType, comptime is_one: bool, slot: u32) Error!void {
+    if (tensor_opt) |t| return enc.setTensorReadOnly(t, slot);
+    switch (dt) {
+        .float32 => {
+            const v: u32 = if (is_one) 0x3F80_0000 else 0;
+            return enc.setValue(u32, &v, slot);
+        },
+        .float16 => {
+            const v = [2]u16{ if (is_one) 0x3C00 else 0, 0 };
+            return enc.setValue([2]u16, &v, slot);
+        },
+        .bfloat16 => {
+            const v = [2]u16{ if (is_one) 0x3F80 else 0, 0 };
+            return enc.setValue([2]u16, &v, slot);
+        },
+        else => return Error.InvalidDType,
+    }
+}
+
+fn layerNormParamNeed(opt_f: ?op_contract.ArgFacts, axis_size: u32) op_contract.Error!struct { stride: u32, elems: u64 } {
+    const pf = opt_f orelse return .{ .stride = 0, .elems = 0 };
+    if (pf.ndim != 1 or pf.shape[0] != @as(i32, @intCast(axis_size))) return error.InvalidShape;
+    const s0 = pf.strides[0];
+    if (s0 < 0 or s0 > std.math.maxInt(u32)) return error.InvalidShape;
+    return .{ .stride = @intCast(s0), .elems = axis_size };
+}
+
+fn layerNormDims(
+    facts: *const op_contract.Facts(LayerNormArg),
+    eps: f32,
+) op_contract.Error!op_contract.Need(LayerNormArg, LayerNormDims) {
+    if (!std.math.isFinite(eps) or eps < 0.0) return error.InvalidShape;
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    if (xf.ndim == 0 or xf.ndim != of.ndim) return error.InvalidShape;
+    for (0..xf.ndim) |d| {
+        if (xf.shape[d] != of.shape[d]) return error.InvalidShape;
+    }
+    const axis_size = try op_contract.checkedPosDimU32(xf.shape[xf.ndim - 1]);
+    var rows: usize = 1;
+    for (0..xf.ndim - 1) |d| {
+        const dim = try op_contract.checkedDimU32(xf.shape[d]);
+        rows = std.math.mul(usize, rows, dim) catch return error.InvalidShape;
+    }
+    const total = try op_contract.checkedMulU64(rows, axis_size);
+    const w_need = try layerNormParamNeed(facts.get(.weight), axis_size);
+    const b_need = try layerNormParamNeed(facts.get(.bias), axis_size);
+    return .{
+        .dims = .{
+            .rows = rows,
+            .axis_size = axis_size,
+            .w_stride = w_need.stride,
+            .b_stride = b_need.stride,
+        },
+        .elems = .init(.{
+            .x = total,
+            .weight = w_need.elems,
+            .bias = b_need.elems,
+            .out = total,
+        }),
+    };
+}
+
+const LAYER_NORM_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 });
+
+pub const layer_norm_contract: op_contract.OpContract(
+    LayerNormArg,
+    LayerNormRoute,
+    f32,
+    LayerNormDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
+            .dtypes = LAYER_NORM_DTYPES,
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .weight = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.exact(1),
+            .dtypes = LAYER_NORM_DTYPES,
+            .dtype_as = @backingInt(LayerNormArg.x),
+            .layout = .init(.{ .metal_bf16 = .strided, .metal_f16 = .strided, .metal_f32 = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .bias = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.exact(1),
+            .dtypes = LAYER_NORM_DTYPES,
+            .dtype_as = @backingInt(LayerNormArg.x),
+            .layout = .init(.{ .metal_bf16 = .strided, .metal_f16 = .strided, .metal_f32 = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
+            .dtypes = LAYER_NORM_DTYPES,
+            .dtype_as = @backingInt(LayerNormArg.x),
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = @backingInt(LayerNormArg.x),
+        },
+    }),
+    .index = .initFill(.{ .width = .u32, .counts = .elements_and_reach }),
+    .kernels = .init(.{
+        .metal_bf16 = &.{ "layer_normbfloat16", "layer_norm_loopedbfloat16" },
+        .metal_f16 = &.{ "layer_normfloat16", "layer_norm_loopedfloat16" },
+        .metal_f32 = &.{ "layer_normfloat32", "layer_norm_loopedfloat32" },
+    }),
+    .dims = layerNormDims,
+};
+
+fn layerNormRoute(dev: Device, x: Tensor) Error!LayerNormRoute {
+    return switch (dev.vt.kind) {
+        .metal => switch (x.dtype) {
+            .bfloat16 => .metal_bf16,
+            .float16 => .metal_f16,
+            .float32 => .metal_f32,
+            else => Error.InvalidDType,
+        },
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+/// Stock MLX 0.33.0 LayerNorm over the last dimension (`x [..., D]`, optional `weight [D]` & `bias [D]` -> `out`),
+/// 0-ULP bit-exact with `mlx_fast_layer_norm` (`bf16`/`f16`/`f32`, supports in-place `out == x`).
+pub fn layerNorm(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    weight: ?Tensor,
+    bias: ?Tensor,
+    out: Tensor,
+    eps: f32,
+) Error!void {
+    const r = try layerNormRoute(dev, x);
+    const facts: op_contract.Facts(LayerNormArg) = .init(.{
+        .x = x.facts(),
+        .weight = if (weight) |w| w.facts() else null,
+        .bias = if (bias) |b| b.facts() else null,
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&layer_norm_contract, r, &facts, eps);
+    if (v.dims.rows == 0) return;
+
+    const ax = v.dims.axis_size;
+    const kernel = try stockLayerNormKernelName(x.dtype, ax);
+    const pso = try getGroupOpsLayerNormMlxPso(dev, cache, kernel, .native);
+    const plan = try chooseStockLayerNorm(x.dtype, ax, pso.max_tg_threads);
+
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    const row_bytes = std.math.mul(usize, @as(usize, ax), x.dtype.byteSize()) catch return Error.InvalidShape;
+    var slices: encoder.RowSlices = .{ .n_rows = v.dims.rows, .group_size = plan.tg_size };
+    while (slices.next()) |sl| {
+        const row_off = std.math.mul(usize, sl.start, row_bytes) catch return Error.InvalidShape;
+        try bindStockNormParam(enc, weight, x.dtype, true, 1);
+        try bindStockNormParam(enc, bias, x.dtype, false, 2);
+        try enc.setValue(f32, &eps, 4);
+        try enc.setValue(u32, &ax, 5);
+        try enc.setValue(u32, &v.dims.w_stride, 6);
+        try enc.setValue(u32, &v.dims.b_stride, 7);
+        try enc.setTensorReadOnly(try x.advanceBytes(row_off), 0);
+        try enc.setTensor(try out.advanceBytes(row_off), 3);
+        try enc.launchThreadgroups(ticket, .{ sl.rows, 1, 1 }, .{ plan.tg_size, 1, 1 });
     }
 }
 
@@ -3925,7 +4172,7 @@ pub fn fillBf16(
     return fillBf16WithCaller(dev, cache, enc, out, value, .native);
 }
 
-fn fillBf16WithCaller(
+pub fn fillBf16WithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -4518,6 +4765,327 @@ fn sigmoidWithCaller(
     switch (v.route) {
         .metal_fast_bf16, .metal_mlx_bf16, .metal_fast_f32, .metal_mlx_f32 => try dispatchSigmoidMetal(dev, cache, enc, src, dst, v, caller),
     }
+}
+
+pub const GeluKind = enum(u8) {
+    /// Exact GELU: `x * (1 + erf(x / sqrt(2))) / 2` (Stock MLX `nn.gelu`).
+    exact = 0,
+    /// Tanh-approx GELU: Stock MLX `nn.gelu_approx` (`gelu_pytorch_tanh`).
+    tanh_approx = 1,
+};
+
+pub const GeluArg = enum(u8) {
+    src = 0,
+    dst = 1,
+};
+
+pub const GeluRoute = enum(u8) {
+    gelu_bf16 = 0,
+    gelu_f16 = 1,
+    gelu_f32 = 2,
+    gelu_approx_bf16 = 3,
+    gelu_approx_f16 = 4,
+    gelu_approx_f32 = 5,
+};
+
+pub const GeluDims = struct {
+    count: u32,
+    wide: bool,
+};
+
+fn geluDims(
+    facts: *const op_contract.Facts(GeluArg),
+    _: void,
+) op_contract.Error!op_contract.Need(GeluArg, GeluDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    const df = facts.get(.dst) orelse return error.InvalidShape;
+    if (sf.ndim != df.ndim) return error.InvalidShape;
+    for (0..sf.ndim) |d| {
+        if (sf.shape[d] != df.shape[d]) return error.InvalidShape;
+    }
+    const count = try op_contract.checkedElemCount(sf);
+    if (count > metal_units.MLX_ELEM_MAX_CONTIG_ELEMS) return error.InvalidShape;
+    const count_u32: u32 = @intCast(count);
+    return .{
+        .dims = .{ .count = count_u32, .wide = count_u32 >= metal_units.MLX_ELEM_WPT_THRESHOLD },
+        .elems = .init(.{ .src = count, .dst = count }),
+    };
+}
+
+const GELU_LAYOUT_RC = op_contract.LayoutCap(GeluRoute).init(.{
+    .gelu_bf16 = .row_contiguous,
+    .gelu_f16 = .row_contiguous,
+    .gelu_f32 = .row_contiguous,
+    .gelu_approx_bf16 = .row_contiguous,
+    .gelu_approx_f16 = .row_contiguous,
+    .gelu_approx_f32 = .row_contiguous,
+});
+
+pub const gelu_contract: op_contract.OpContract(
+    GeluArg,
+    GeluRoute,
+    void,
+    GeluDims,
+) = .{
+    .args = .init(.{
+        .src = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = LAYER_NORM_DTYPES,
+            .dtype_as = null,
+            .layout = GELU_LAYOUT_RC,
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .dst = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = LAYER_NORM_DTYPES,
+            .dtype_as = @backingInt(GeluArg.src),
+            .layout = GELU_LAYOUT_RC,
+            .extent = .exact,
+            .in_place_with = @backingInt(GeluArg.src),
+        },
+    }),
+    .kernels = .init(.{
+        .gelu_bf16 = &.{ "qs_fus__mlx_u1_gelu_v_bf16", "qs_fus__mlx_u1_gelu_vn_bf16" },
+        .gelu_f16 = &.{ "qs_fus__mlx_u1_gelu_v_f16", "qs_fus__mlx_u1_gelu_vn_f16" },
+        .gelu_f32 = &.{ "qs_fus__mlx_u1_gelu_v_f32", "qs_fus__mlx_u1_gelu_vn_f32" },
+        .gelu_approx_bf16 = &.{ "qs_fus__mlx_u1_gelu_approx_v_bf16", "qs_fus__mlx_u1_gelu_approx_vn_bf16" },
+        .gelu_approx_f16 = &.{ "qs_fus__mlx_u1_gelu_approx_v_f16", "qs_fus__mlx_u1_gelu_approx_vn_f16" },
+        .gelu_approx_f32 = &.{ "qs_fus__mlx_u1_gelu_approx_v_f32", "qs_fus__mlx_u1_gelu_approx_vn_f32" },
+    }),
+    .dims = geluDims,
+};
+
+fn geluRoute(dev: Device, src: Tensor, kind: GeluKind) Error!GeluRoute {
+    return switch (dev.vt.kind) {
+        .metal => switch (kind) {
+            .exact => switch (src.dtype) {
+                .bfloat16 => .gelu_bf16,
+                .float16 => .gelu_f16,
+                .float32 => .gelu_f32,
+                else => Error.InvalidDType,
+            },
+            .tanh_approx => switch (src.dtype) {
+                .bfloat16 => .gelu_approx_bf16,
+                .float16 => .gelu_approx_f16,
+                .float32 => .gelu_approx_f32,
+                else => Error.InvalidDType,
+            },
+        },
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchGeluMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    kind: GeluKind,
+) Error!void {
+    const r = try geluRoute(dev, src, kind);
+    const facts: op_contract.Facts(GeluArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+    });
+    const v = try op_contract.validate(&gelu_contract, r, &facts, {});
+    if (v.dims.count == 0) return;
+
+    const fn_name = gelu_contract.kernels.get(v.route)[if (v.dims.wide) 1 else 0];
+    const unit = metal_units.findDeclared(&ops_kernels.OPS_GELU, fn_name) orelse return Error.FunctionNotFound;
+    const pso = try precompiled_catalog.compileUnit(cache, dev, .msl, unit.source, fn_name, .mlx_safe);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    var p: metal_units.MlxElemContigParams = .{ .total_elems = v.dims.count };
+    try enc.setValue(metal_units.MlxElemContigParams, &p, 2);
+
+    const launch = metal_units.planMlxElemContigLaunch(v.dims.count, src.dtype.byteSize(), pso.max_tg_threads);
+    std.debug.assert(launch.wide == v.dims.wide);
+    try enc.launchThreads(ticket, .{ launch.nthreads, 1, 1 }, .{ launch.tg, 1, 1 });
+}
+
+/// Exact GELU (`x * (1 + erf(x / sqrt(2))) / 2`), 0-ULP bit-exact with Stock MLX `nn.gelu` (`bf16`/`f16`/`f32`).
+pub fn gelu(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    return dispatchGeluMetal(dev, cache, enc, src, dst, .exact);
+}
+
+/// Tanh-approx GELU (`gelu_pytorch_tanh`), 0-ULP bit-exact with Stock MLX `nn.gelu_approx` (`bf16`/`f16`/`f32`).
+pub fn geluApprox(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    return dispatchGeluMetal(dev, cache, enc, src, dst, .tanh_approx);
+}
+
+pub const PlaceLastDimArg = enum(u8) {
+    src = 0,
+    dst = 1,
+};
+
+pub const PlaceLastDimRoute = enum(u8) {
+    vec16 = 0,
+    u16 = 1,
+};
+
+pub const PlaceLastDimDims = struct {
+    outer: u32,
+    src_dim: u32,
+    dst_dim: u32,
+    inner: u32,
+    rows: u32,
+};
+
+fn placeLastDimDims(
+    facts: *const op_contract.Facts(PlaceLastDimArg),
+    route: PlaceLastDimRoute,
+) op_contract.Error!op_contract.Need(PlaceLastDimArg, PlaceLastDimDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    const df = facts.get(.dst) orelse return error.InvalidShape;
+    if (sf.ndim == 0 or sf.ndim != df.ndim) return error.InvalidShape;
+    var outer: u64 = 1;
+    for (0..sf.ndim - 1) |d| {
+        if (sf.shape[d] != df.shape[d]) return error.InvalidShape;
+        outer = try op_contract.checkedMulU64(outer, try op_contract.checkedDimU32(sf.shape[d]));
+    }
+    const d_in = try op_contract.checkedPosDimU32(sf.shape[sf.ndim - 1]);
+    const d_out = try op_contract.checkedPosDimU32(df.shape[df.ndim - 1]);
+    if (d_in > d_out) return error.InvalidShape;
+    if (outer > op_contract.index_limit) return error.InvalidShape;
+    const outer_u32: u32 = @intCast(outer);
+
+    const src_elems = try op_contract.checkedMulU64(outer, d_in);
+    const dst_elems = try op_contract.checkedMulU64(outer, d_out);
+
+    const unit_in: u32 = if (route == .vec16) blk: {
+        if ((d_in & 7) != 0 or (d_out & 7) != 0) return error.InvalidShape;
+        break :blk d_in >> 3;
+    } else d_in;
+    const unit_out: u32 = if (route == .vec16) (d_out >> 3) else d_out;
+    const g = std.math.gcd(unit_in, unit_out);
+    const src_dim = unit_in / g;
+    const dst_dim = unit_out / g;
+    const rows_u64 = try op_contract.checkedMulU64(outer_u32, src_dim);
+    if (rows_u64 > op_contract.index_limit) return error.InvalidShape;
+
+    return .{
+        .dims = .{
+            .outer = outer_u32,
+            .src_dim = src_dim,
+            .dst_dim = dst_dim,
+            .inner = g,
+            .rows = @intCast(rows_u64),
+        },
+        .elems = .init(.{ .src = src_elems, .dst = dst_elems }),
+    };
+}
+
+const DTYPE_2_BYTES = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .uint16, .int16 });
+
+pub const place_last_dim_u16_contract: op_contract.OpContract(
+    PlaceLastDimArg,
+    PlaceLastDimRoute,
+    PlaceLastDimRoute,
+    PlaceLastDimDims,
+) = .{
+    .args = .init(.{
+        .src = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
+            .dtypes = DTYPE_2_BYTES,
+            .dtype_as = null,
+            .layout = .init(.{ .vec16 = .row_contiguous, .u16 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .dst = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
+            .dtypes = DTYPE_2_BYTES,
+            .dtype_as = @backingInt(PlaceLastDimArg.src),
+            .layout = .init(.{ .vec16 = .row_contiguous, .u16 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .vec16 = &.{"qs_concat_place_vec16"},
+        .u16 = &.{"qs_concat_place_u16"},
+    }),
+    .dims = placeLastDimDims,
+};
+
+/// Places row-contiguous 2-byte `src [..., D_in]` into `[..., 0..D_in]` of `dst [..., D_out]` (`D_in <= D_out`).
+/// Caller zeros `[..., D_in..D_out]` of `dst` beforehand if zero-padding is desired.
+pub fn placeLastDimU16(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    return placeLastDimU16WithCaller(dev, cache, enc, src, dst, .native);
+}
+
+pub fn placeLastDimU16WithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    caller: MathCaller,
+) Error!void {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    if (src.ndim == 0 or src.ndim != dst.ndim) return Error.InvalidShape;
+    const d_in = src.shape[src.ndim - 1];
+    const d_out = dst.shape[dst.ndim - 1];
+    const can_vec16 = d_in > 0 and d_out >= d_in and
+        (@as(u32, @intCast(d_in)) & 7) == 0 and (@as(u32, @intCast(d_out)) & 7) == 0 and
+        src.mtlBuf() != null and dst.mtlBuf() != null and
+        op_contract.isByteOffsetAligned(src.facts(), 16) and
+        op_contract.isByteOffsetAligned(dst.facts(), 16);
+    const r: PlaceLastDimRoute = if (can_vec16) .vec16 else .u16;
+    const facts: op_contract.Facts(PlaceLastDimArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+    });
+    const v = try op_contract.validate(&place_last_dim_u16_contract, r, &facts, r);
+    if (v.dims.outer == 0) return;
+
+    const fn_name = place_last_dim_u16_contract.kernels.get(v.route)[0];
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, caller);
+    const params: QsConcatPlaceParams = .{
+        .outer = v.dims.outer,
+        .src_dim = v.dims.src_dim,
+        .dst_dim = v.dims.dst_dim,
+        .dst_off = 0,
+        .inner = v.dims.inner,
+    };
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsConcatPlaceParams, &params, 2);
+    const tg_x = @min(v.dims.inner, 256);
+    const tg_y = @min(v.dims.rows, 256 / tg_x);
+    try enc.launchThreads(ticket, .{ v.dims.inner, v.dims.rows, 1 }, .{ tg_x, tg_y, 1 });
 }
 
 pub const TileBf16Arg = enum(u8) {
@@ -5149,7 +5717,7 @@ pub fn copyStrided(
     return copyStridedWithCaller(dev, cache, enc, src, dst, .native);
 }
 
-fn copyStridedWithCaller(
+pub fn copyStridedWithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -7727,6 +8295,7 @@ test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-
         &kg_ops.MATMUL_MLX_ENTRIES,
         &kg_ops.MATMUL_ENTRIES,
         &kg_ops.SDPA_ENTRIES,
+        &kg_ops.ops_kernels.OPS_GELU,
     };
     for (ops_tables) |tbl| {
         for (tbl) |e| try known.put(e, {});
@@ -7767,7 +8336,13 @@ test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-
 /// `mlx_*` ABI entrypoints (#919): identical validation and routing to the native `ops.*`
 /// functions above, binding Metal pipelines with `caller = .mlx_abi` (`.mlx_stock` via
 /// `types.resolveMode`). Native `ops.*` callers stay on `.native`.
+const ops_mod = @This();
+
 pub const mlx_abi = struct {
+    pub const StockNormPlan = ops_mod.StockNormPlan;
+    pub const stockLayerNormKernelName = ops_mod.stockLayerNormKernelName;
+    pub const chooseStockLayerNorm = ops_mod.chooseStockLayerNorm;
+    pub const bindStockNormParam = ops_mod.bindStockNormParam;
     pub fn fillAny(dev: Device, cache: *PipelineCache, enc: *Encoder, out: Tensor, value: f32) Error!void {
         return fillAnyWithCaller(dev, cache, enc, out, value, .mlx_abi);
     }

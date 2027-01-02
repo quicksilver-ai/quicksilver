@@ -392,7 +392,7 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(stock.StockSdpaChoice.full_steel, stock.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), false, false, false, false, -1, true, false, false));
     try std.testing.expectEqual(stock.StockSdpaChoice.full_steel, stock.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .float32), false, false, false, false, -1, false, false, false));
     try std.testing.expectEqual(stock.StockSdpaChoice.full_steel, stock.stockSdpaChoice(m3_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), false, false, false, false, -1, false, false, false));
-    try std.testing.expectEqual(stock.StockSdpaPlan.full_nax_pad96, stock.plan(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), .{}));
+    try std.testing.expectEqual(stock.StockSdpaPlan{ .full_nax_pad96 = stock.FULL_NAX_PAD96_PARAMS }, stock.plan(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), .{}));
 
     // Non-NAX SQ=12, SK=64, D=128: MLX chooses .full_steel (#1260).
     const p_non_nax_steel = stock.plan(m3_max, mk(1, 16, 2, 12, 64, 128, 128, .bfloat16), .{ .is_causal = true });

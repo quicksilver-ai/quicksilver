@@ -132,6 +132,82 @@ def verify_after_add_with_build(p: Project) -> None:
     verify_says_not_built(p)
 
 
+def update_names_running_programs(p: Project) -> None:
+    """#2386. The shell stands for a server that was started from a package, as 0MLX is: only its command
+    line names the folder."""
+    for name in ("a", "b"):
+        p.depend(name)
+
+    def said(*command: str) -> str:
+        r = p.run(*command)
+        assert r.returncode == 0, f"{command}: {messages(r)}"
+        assert "secret" not in r.stdout + r.stderr, "the output has a command line"
+        return r.stderr
+
+    text = said("install")
+    assert "could not check" not in text, f"nothing was installed before: {text}"
+
+    def start(*args: str, cwd: Path) -> subprocess.Popen:
+        program = subprocess.Popen(["/bin/sh", "-c", "echo ready; read line", "secret", *args], cwd=cwd,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert program.stdout.readline() == "ready\n"
+        return program
+
+    folder = p.dir / ".quickpack/libs/a"
+    runs = [start(str(folder), cwd=p.root)]
+    try:
+        (p.root / "pkg-b/data").write_text("v2\n")
+        text = said("update")
+        assert "still runs" not in text, f"a did not change: {text}"
+        # This one works in the folder, so it keeps the old files. It starts here because each update
+        # moves the folder of every package, and a program inside goes with it.
+        runs.append(start(cwd=folder))
+        named, inside = (f"(process {program.pid}) still runs a" for program in runs)
+        (p.root / "pkg-a/data").write_text("v2\n")
+        text = said("update")
+        assert named in text and "mix files" in text, text
+        assert inside in text and "use the new version" in text, text
+        text = said("rollback")
+        assert named in text, text
+        said("install")
+        for version in ("v3\n", "v4\n"):
+            (p.root / "pkg-a/data").write_text(version)
+            said("update")
+        text = said("clean")
+        assert named in text and "removed now" in text, text
+        runs[0].kill()
+        runs[0].wait()
+        text = said("install")
+        assert "still runs" not in text, text
+    finally:
+        for program in runs:
+            program.kill()
+            program.communicate()
+
+
+def gc_keeps_a_version_in_use(p: Project) -> None:
+    """#2386. A program that works in a folder of the installed store keeps that version after updates."""
+    p.depend("a")
+    p.ok("install")
+    program = subprocess.Popen(["/bin/sh", "-c", "echo ready; read line; cat data"], cwd=p.file("a", "data").parent,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert program.stdout.readline() == "ready\n"
+        (p.root / "pkg-a/data").write_text("v2\n")
+        p.ok("update")
+        # Without the chain of `rollback`, nothing else keeps the older version.
+        (p.dir / ".quickpack/.qpk-previous").unlink()
+        r = p.run("gc")
+        assert r.returncode == 0 and f"(process {program.pid}) still uses it" in r.stderr, messages(r)
+        out, _ = program.communicate("go on\n", timeout=30)
+        assert out == "v1\n", f"the program reads {out!r}"
+    finally:
+        program.kill()
+        program.communicate()
+    r = p.run("gc")
+    assert "removed .qpk-history/" in r.stdout + r.stderr, f"gc keeps a version that nobody uses: {messages(r)}"
+
+
 def gc_after_first_install(p: Project) -> None:
     p.depend("a")
     for _ in range(3):
@@ -2040,6 +2116,8 @@ CASES = (
     add_keeps_other_builds,
     verify_after_no_build,
     verify_after_add_with_build,
+    update_names_running_programs,
+    gc_keeps_a_version_in_use,
     gc_after_first_install,
     gc_after_uninstall_weight,
     gc_after_clean,

@@ -2,13 +2,13 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single GPU verification owner for built `mlx-0.33.0+quicksilver.<N>` macOS 27.2+
-# arm64 wheels (runs on bare-metal Apple Silicon macOS 27.2+ hardware against the
+# Single GPU verification owner for built `mlx-0.33.0+quicksilver.<N>` macOS
+# arm64 wheels (runs on bare-metal Apple Silicon hardware, macOS `MIN_MACOS` or newer, against the
 # exact wheel files produced by `scripts/package-mlx-wheel.sh`):
 #   - For EVERY wheel (`cp312` plus each `--extra-wheel` `cp311`/`cp313`):
 #     1. Clean empty-HOME, zero-Zig, zero-Xcode `pip install --no-deps --no-index`,
-#        zero-dependency `import mlx` + `METADATA` commit check + macOS < 27.2
-#        refusal test + live GPU Metal op.
+#        zero-dependency `import mlx` + `METADATA` commit check + live GPU Metal op +
+#        oldest macOS of the wheel (`scripts/mlx-wheel-min-macos.py`).
 #     2. Hash-pinned `numpy==2.3.5` install (from `scripts/ci/compat-suites.requirements.txt`)
 #        followed by `bindings/mlx/tests/smoke_test.py selfcheck` in the same empty HOME.
 #   - `--wheel <cp312.whl>`: runs the whole oMLX compatibility pytest suite via
@@ -37,6 +37,9 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/package-lib.sh
+source "$repo_root/scripts/package-lib.sh"
+macos_min="$(qs_pkg_min_macos verify-mlx-wheel-omlx-suite "$repo_root")"
 wheel=""
 commit_sha=""
 out_receipt=""
@@ -94,8 +97,8 @@ whl_sha="$(shasum -a 256 "$wheel" | awk '{print $1}')"
 unset PYTHONPATH PYTHONHOME PIP_TARGET PIP_PREFIX PIP_USER PIP_REQUIRE_VIRTUALENV
 export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1
 
-# Run clean empty-HOME, zero-Zig, zero-Xcode pip install, zero-dep wheel smoke + macOS < 27.2
-# guard check + hash-pinned numpy install + smoke_test.py selfcheck on one exact wheel file.
+# Run clean empty-HOME, zero-Zig, zero-Xcode pip install, zero-dep wheel smoke + check of the
+# oldest macOS + hash-pinned numpy install + smoke_test.py selfcheck on one exact wheel file.
 verify_empty_home_and_selfcheck() {
   local cp_tag="$1" base_py="$2" whl_path="$3" want_ver="$4" want_commit="$5" stage_dir="$6"
   local install_venv="$stage_dir/install-venv"
@@ -112,7 +115,6 @@ verify_empty_home_and_selfcheck() {
     "$install_venv/bin/python" -I - "$want_ver" "$want_commit" <<'PY'
 import importlib.metadata as im
 import sys
-import mlx
 import mlx.core as mx
 
 want_ver, want_commit = sys.argv[1:3]
@@ -121,12 +123,6 @@ assert im.version("mlx") == want_ver, f"dist version={im.version('mlx')!r} != {w
 meta_text = str(im.metadata("mlx"))
 assert want_commit in meta_text, f"quicksilver commit {want_commit} missing from METADATA"
 
-try:
-    mlx._check_macos_min("27.1")
-    raise AssertionError("expected macOS 27.1 refusal")
-except ImportError as exc:
-    assert "requires macOS 27.2 or newer" in str(exc) and "27.1" in str(exc), str(exc)
-
 a = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
 b = mx.array([4.0, 5.0, 6.0], dtype=mx.float32)
 c = a + b
@@ -134,6 +130,9 @@ mx.eval(c)
 assert c.tolist() == [5.0, 7.0, 9.0], c.tolist()
 print(f"empty-HOME zero-dep smoke PASS: {mx.__version__} ({mx.__file__})")
 PY
+
+  env -i PATH=/usr/bin:/bin HOME="$empty_home" DEVELOPER_DIR=/nonexistent \
+    "$install_venv/bin/python" -I "$repo_root/scripts/mlx-wheel-min-macos.py" "$macos_min"
 
   # Install hash-pinned numpy==2.3.5 from compat-suites.requirements.txt AFTER zero-dep smoke passes.
   "$base_py" -I - "$repo_root/scripts/ci/compat-suites.requirements.txt" "$numpy_req" <<'PY'

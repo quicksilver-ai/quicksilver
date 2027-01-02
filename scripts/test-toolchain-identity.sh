@@ -198,7 +198,7 @@ if [ -n "\$out" ]; then
   env -u DEVELOPER_DIR /usr/bin/python3 - "\$out" "\$STATE" "\$air_in" <<'PY'
 import os, pathlib, struct, sys
 out_path, state_dir, air_in = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-plat_str = (state_dir / "sdk_ver").read_text().strip()
+plat_str = "27.0"  # MIN_MACOS, not the SDK
 parts = [int(x) for x in plat_str.split(".")]
 pmaj, pmin, ppat = parts[0], parts[1], (parts[2] if len(parts) > 2 else 0)
 name_bytes = (os.path.basename(air_in) if (state_dir / "tag_metallib_by_air").exists() else "mock").encode("utf-8") + b"\x00"
@@ -500,7 +500,7 @@ fi
 # ---------------------------------------------------------------------------
 # K9: Precompiled AIR target-triple & MinVersion parity gate against real `xcrun -sdk macosx`.
 # Prevents silent AIR target downgrades (e.g. air64_v28 / macosx26.0.0 on Metal 4.0 NAX units,
-# or air64_v27 / macosx15.0.0 on Metal 3.2 units) relative to main's JIT / `xcrun -sdk macosx` path.
+# or air64_v27 / macosx15.0.0 on Metal 3.2 units) relative to `xcrun -sdk macosx` with -mmacosx-version-min=27.0.
 # ---------------------------------------------------------------------------
 k9_dir="$TMP/k9"
 k9_cache="$k9_dir/zig-cache"
@@ -560,7 +560,7 @@ if [ -z "$k9_err" ]; then
     ref_triple_40=""
     ref_minver_40=""
     for std in metal3.2 metal4.0; do
-      if ! DEVELOPER_DIR="$k9_dev" /usr/bin/xcrun -sdk macosx metal -std="$std" -O2 -c "$k9_dir/ref.metal" -o "$k9_dir/ref_${std}.air" 2>"$k9_dir/ref_${std}.err" \
+      if ! DEVELOPER_DIR="$k9_dev" /usr/bin/xcrun -sdk macosx metal -std="$std" -mmacosx-version-min=27.0 -O2 -c "$k9_dir/ref.metal" -o "$k9_dir/ref_${std}.air" 2>"$k9_dir/ref_${std}.err" \
          || ! DEVELOPER_DIR="$k9_dev" /usr/bin/xcrun -sdk macosx metallib "$k9_dir/ref_${std}.air" -o "$k9_dir/ref_${std}.metallib" 2>>"$k9_dir/ref_${std}.err"; then
         k9_err="reference xcrun compile failed for $std: $(cat "$k9_dir/ref_${std}.err")"
         break
@@ -879,19 +879,19 @@ else
   fail "K11d math mode invalidation" "hits=$k11d_h"
 fi
 
-# K11e: Language version (metal3.2 -> metal4.0) and compiler flags (metal32_needs_min_os=0 -> 1) bust cache.
+# K11e: Language version (metal3.2 -> metal4.0) and compiler flags (another math flag) bust cache.
 reset_hits
 "$QS_AOT" "$k11_dir/out_m40" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr1" \
   --test-unit "alpha:mlx_safe:metal4.0:$k11_dir/unit_v1.metal" >"$k11_dir/r_std.out" 2>"$k11_dir/r_std.err"
 k11e_h_std="$(hit_count)"
-k11_pr_minos="$k11_dir/pr_minos.txt"
-sed 's/^metal32_needs_min_os=0$/metal32_needs_min_os=1/' "$k11_pr1" > "$k11_pr_minos"
+k11_pr_flag="$k11_dir/pr_flag.txt"
+sed 's/^math_flag_kind=fmetal_math_mode$/math_flag_kind=fmath_mode/' "$k11_pr1" > "$k11_pr_flag"
 reset_hits
-"$QS_AOT" "$k11_dir/out_minos" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr_minos" \
-  --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_flag.out" 2>"$k11_dir/r_flag.err"
+"$QS_AOT" "$k11_dir/out_flag" --cache-dir "$k11_cache" --identity-file "$k11_id1" --probe-file "$k11_pr_flag" \
+  --test-unit "alpha:fast:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_flag.out" 2>"$k11_dir/r_flag.err"
 k11e_h_flag="$(hit_count)"
 if [ "$k11e_h_std" -eq 1 ] && [ "$k11e_h_flag" -eq 1 ]; then
-  pass "K11e language version (metal3.2->4.0) and compiler flag (min_os) changes bust cache (std=1, flag=1)"
+  pass "K11e language version (metal3.2->4.0) and compiler flag (math) changes bust cache (std=1, flag=1)"
 else
   fail "K11e lang/flag invalidation" "std=$k11e_h_std flag=$k11e_h_flag"
 fi

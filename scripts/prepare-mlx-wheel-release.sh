@@ -159,7 +159,9 @@ fi
 mlx_ver="${BASH_REMATCH[1]}"
 qs_build="${BASH_REMATCH[2]}"
 qs_version="${mlx_ver}+quicksilver.${qs_build}"
-macos_min="27.2"
+# shellcheck source=scripts/package-lib.sh
+source "$script_dir/package-lib.sh"
+macos_min="$(qs_pkg_min_macos prepare-mlx-wheel-release "$repo_root")"
 plat_tag="macosx_27_0_arm64"
 
 if [[ -z "$commit_sha" ]]; then
@@ -237,7 +239,7 @@ for path in "$dist"/*; do
 done
 
 # Verify every wheel's ZIP/PEP 427 RECORD integrity, WHEEL tag, METADATA, .meta.json receipt,
-# macOS 27.2 guard, optional .whl.sha256 sidecar, and the mandatory omlx-suite-receipt.json.
+# macOS guard, optional .whl.sha256 sidecar, and the mandatory omlx-suite-receipt.json.
 python3 - "$dist" "$repo_root" "$qs_version" "$qs_build" "$plat_tag" "$macos_min" "$commit_sha" "$omlx_receipt" "$expected_build_run_id" "${wheels[@]}" <<'PY'
 import base64
 import hashlib

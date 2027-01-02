@@ -1947,6 +1947,20 @@ def linux_set_for(base_ref: str, head_ref: str, draft: str, labels: list[str]) -
     return "complete" if into_main else "labeled"
 
 
+def draft_and_labels_now(repo_name: str, number: str, api_url: str, token: str) -> tuple[str, list[str]]:
+    """The draft flag and the labels that the pull request has now, as `linux_set_for` takes them.
+
+    The event that started the run has them from before. If a push and the label come together, GitHub starts two runs and cancels one of them,
+    perhaps the one whose event has the label. Without a clear answer the draft flag is "", and the whole Linux set runs.
+    """
+    pr = _gh_api_json(api_url, f"repos/{repo_name}/pulls/{number}", token) if REPO_RE.match(repo_name) and number.isdecimal() else None
+    draft, labels = (pr.get("draft"), pr.get("labels")) if isinstance(pr, dict) else (None, None)
+    if type(draft) is not bool or not isinstance(labels, list) or not all(isinstance(x, dict) and isinstance(x.get("name"), str) for x in labels):
+        sys.stderr.write(f"ci-path-router: GitHub gave no draft flag and labels for pull request {number!r}: the whole Linux set runs\n")
+        return "", []
+    return str(draft).lower(), [x["name"] for x in labels]
+
+
 def decide(
     repo: pathlib.Path,
     event: str,
@@ -2085,8 +2099,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mac-ci", default="", help="Repository variable MAC_CI. Only `on` lets GitHub start Mac jobs.")
     ap.add_argument("--base-ref", default="", help="Branch that the pull request goes into. Without it the whole Linux set runs.")
     ap.add_argument("--head-ref", default="", help="Branch of the pull request. Without it a pull request into main runs the whole Linux set.")
-    ap.add_argument("--draft", default="", help="true or false, as in the pull request event.")
-    ap.add_argument("--labels", default="[]", help="Names of the pull request's labels, as a JSON list.")
+    ap.add_argument("--pr-number", default="", help="Ask GitHub for the draft flag and the labels of this pull request, and ignore --draft and --labels.")
+    ap.add_argument("--draft", default="", help="true or false, for a run without --pr-number.")
+    ap.add_argument("--labels", default="[]", help="Names of the pull request's labels as a JSON list, for a run without --pr-number.")
     ap.add_argument("--changed-files-stdin", action="store_true")
     ap.add_argument("--github-output", default="")
     ap.add_argument("--json", action="store_true")
@@ -2114,6 +2129,9 @@ def main(argv: list[str] | None = None) -> int:
         labels = json.loads(args.labels or "null") or []
         if not isinstance(labels, list):
             raise ValueError("--labels is not a JSON list")
+        draft = args.draft
+        if args.event == "pull_request" and args.pr_number:
+            draft, labels = draft_and_labels_now(args.repo_name, args.pr_number, args.api_url, os.environ.get("GITHUB_TOKEN", ""))
         plan = decide(
             args.repo,
             args.event,
@@ -2124,7 +2142,7 @@ def main(argv: list[str] | None = None) -> int:
             already_tested=unchanged,
             already_tested_reason=unchanged_reason,
             mac_ci=args.mac_ci,
-            linux_set=linux_set_for(args.base_ref, args.head_ref, args.draft, labels) if args.event == "pull_request" else "complete",
+            linux_set=linux_set_for(args.base_ref, args.head_ref, draft, labels) if args.event == "pull_request" else "complete",
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"ci-path-router: ERROR: {exc}\n")

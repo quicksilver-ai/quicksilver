@@ -2285,7 +2285,9 @@ test "op_contract: #1302 mlx_sdpa_stock.plan, scratch, and dispatchFused cover e
     try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(cuda_dev, &cache, &enc, .{ .vector_1pass = .{ .csl = false } }, q, k, v, o, 0.0625, .{}));
     try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(dev_nax, &cache, &enc, .unfused, q, k, v, o, 0.0625, .{ .is_causal = true }));
     try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(dev_nax, &cache, &enc, .full_blocked_d512, q, k, v, o, 0.0625, .{ .is_causal = true }));
-    try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(dev_nax, &cache, &enc, .full_nax_pad96, q, k, v, o, 0.0625, .{}));
+    const pad96_plan: stock.StockSdpaPlan = .{ .full_nax_pad96 = stock.FULL_NAX_PAD96_PARAMS };
+    try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev_nax, &cache, &enc, pad96_plan, q, k, v, o, 0.0625, .{}));
+    try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(dev_nax, &cache, &enc, pad96_plan, q, k, v, o, 0.0625, .{ .is_causal = true }));
     try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(dev_nax, &cache, &enc, .{ .refuse_force_fused = "refused" }, q, k, v, o, 0.0625, .{}));
     try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(dev_nax, &cache, &enc, .{ .unavailable = .full_nax }, q, k, v, o, 0.0625, .{}));
     try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev_nax, &cache, &enc, p_sn, q, k, v, o, 0.0625, .{ .is_causal = true }));
@@ -2596,7 +2598,7 @@ test "op_contract: contract-table alignment probe covers every ops and mlx_nax c
     const sdpa_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_sdpa);
     const qmm_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_nax_qmm);
     const stock_n = try counting_mock.probeAllModuleContracts(ops_host.mlx_sdpa_stock);
-    try std.testing.expectEqual(@as(usize, 34), ops_n);
+    try std.testing.expectEqual(@as(usize, 37), ops_n);
     try std.testing.expectEqual(@as(usize, 2), gemm_n);
     try std.testing.expectEqual(@as(usize, 3), sdpa_n);
     try std.testing.expectEqual(@as(usize, 2), qmm_n);
@@ -2654,6 +2656,161 @@ test "op_contract: contract-table alignment probe covers every ops and mlx_nax c
     }
 }
 
+test "op_contract #504: layerNorm, gelu, geluApprox, placeLastDimU16 & full_nax_pad96 fail closed and dispatch cleanly" {
+    CountingMock.resetAll();
+    const env_snap = try qs.config.snapshot();
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const cuda_vt = CountingMock.makeVTable(.cuda);
+    const dev: qs.Device = .{
+        .vt = &metal_vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+        .env = env_snap,
+    };
+    const non_nax: qs.Device = .{
+        .vt = &metal_vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .matrix_accel = .none },
+        .env = env_snap,
+    };
+    const cuda_dev: qs.Device = .{
+        .vt = &cuda_vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .cuda },
+        .env = env_snap,
+    };
+    const stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. ops.layerNorm contract & dispatch (normal + looped + optional w/b + in-place + refusals).
+    {
+        const x = makeBufTensor(0x10000, 0, &.{ 4, 1152 }, .bfloat16);
+        const w = makeBufTensor(0x20000, 0, &.{1152}, .bfloat16);
+        const b = makeBufTensor(0x30000, 0, &.{1152}, .bfloat16);
+        const out = makeBufTensor(0x40000, 0, &.{ 4, 1152 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.UnsupportedOperation, ops_host.ops.layerNorm(cuda_dev, &cache, &enc, x, w, b, out, 1e-6));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, x, w, b, out, -1e-6));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, x, w, b, out, std.math.nan(f32)));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, x, w, b, out, std.math.inf(f32)));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{1024}, .bfloat16), b, out, 1e-6));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, x, w, b, makeBufTensor(0x40000, 0, &.{ 4, 1024 }, .bfloat16), 1e-6));
+        try std.testing.expectError(Error.InvalidDType, ops_host.ops.layerNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{1152}, .float32), b, out, 1e-6));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, makeBufTensor(0x10000, 1, &.{ 4, 1152 }, .bfloat16), w, b, out, 1e-6));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.layerNorm(dev, &cache, &enc, x, w, b, makeBufTensor(0x20000, 0, &.{ 4, 1152 }, .bfloat16), 1e-6));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        try ops_host.ops.layerNorm(dev, &cache, &enc, x, w, b, out, 1e-6);
+        try std.testing.expectEqualStrings("layer_normbfloat16", CountingMock.dispatchedPipelines()[0]);
+        // In-place out == x and optional null weight/bias are allowed.
+        CountingMock.resetCounts();
+        try ops_host.ops.layerNorm(dev, &cache, &enc, x, null, null, x, 1e-6);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        // Strided (stride > 1) and broadcast (stride == 0) 1D weight/bias views are accepted.
+        var w_strided = w;
+        w_strided.strides[0] = 2;
+        var b_strided = b;
+        b_strided.strides[0] = 3;
+        CountingMock.resetCounts();
+        try ops_host.ops.layerNorm(dev, &cache, &enc, x, w_strided, b_strided, out, 1e-6);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        var w_bcast = w;
+        w_bcast.strides[0] = 0;
+        CountingMock.resetCounts();
+        try ops_host.ops.layerNorm(dev, &cache, &enc, x, w_bcast, null, out, 1e-6);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        // Strided weight whose reach (axis_size - 1) * stride overflows 32-bit kernel indexing is refused.
+        var w_reach_overflow = w;
+        w_reach_overflow.strides[0] = 4_000_000;
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.ElementLimitExceeded, ops_host.ops.layerNorm(dev, &cache, &enc, x, w_reach_overflow, null, out, 1e-6));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        // Looped variant when D > 6656.
+        CountingMock.resetCounts();
+        const xl = makeBufTensor(0x50000, 0, &.{ 2, 7000 }, .float16);
+        const ol = makeBufTensor(0x60000, 0, &.{ 2, 7000 }, .float16);
+        try ops_host.ops.layerNorm(dev, &cache, &enc, xl, null, null, ol, 1e-5);
+        try std.testing.expectEqualStrings("layer_norm_loopedfloat16", CountingMock.dispatchedPipelines()[0]);
+    }
+
+    // 2. ops.gelu & ops.geluApprox contract & dispatch (v vs vn, bf16/f16/f32, in-place, refusals).
+    {
+        const s_small = makeBufTensor(0x10000, 0, &.{ 4, 32 }, .bfloat16);
+        const d_small = makeBufTensor(0x20000, 0, &.{ 4, 32 }, .bfloat16);
+        const s_wide = makeBufTensor(0x30000, 0, &.{ 64, 1024 }, .bfloat16);
+        const d_wide = makeBufTensor(0x40000, 0, &.{ 64, 1024 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.UnsupportedOperation, ops_host.ops.gelu(cuda_dev, &cache, &enc, s_small, d_small));
+        try std.testing.expectError(Error.InvalidDType, ops_host.ops.gelu(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{16}, .int32), makeBufTensor(0x20000, 0, &.{16}, .int32)));
+        try std.testing.expectError(Error.InvalidShape, ops_host.ops.geluApprox(dev, &cache, &enc, s_small, makeBufTensor(0x20000, 0, &.{ 4, 16 }, .bfloat16)));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        try ops_host.ops.gelu(dev, &cache, &enc, s_small, d_small);
+        try std.testing.expectEqualStrings("qs_fus__mlx_u1_gelu_v_bf16", CountingMock.dispatchedPipelines()[0]);
+        CountingMock.resetCounts();
+        try ops_host.ops.gelu(dev, &cache, &enc, s_wide, d_wide);
+        try std.testing.expectEqualStrings("qs_fus__mlx_u1_gelu_vn_bf16", CountingMock.dispatchedPipelines()[0]);
+        CountingMock.resetCounts();
+        try ops_host.ops.geluApprox(dev, &cache, &enc, s_wide, s_wide);
+        try std.testing.expectEqualStrings("qs_fus__mlx_u1_gelu_approx_vn_bf16", CountingMock.dispatchedPipelines()[0]);
+    }
+
+    // 3. mlx_sdpa_stock.dispatchFullPad96 & dispatchFused(.full_nax_pad96).
+    {
+        const stock = ops_host.mlx_sdpa_stock;
+        const specs = try stock.scratchForPad96(.bfloat16, 1, 16, 16, 576, 576);
+        try std.testing.expectEqual([4]i32{ 1, 16, 576, 96 }, specs[0].dims[0..4].*);
+        try std.testing.expectError(Error.InvalidDType, stock.scratchForPad96(.float32, 1, 16, 16, 576, 576));
+
+        const q72 = makeBufTensor(0x100000, 0, &.{ 1, 16, 576, 72 }, .bfloat16);
+        const k72 = makeBufTensor(0x200000, 0, &.{ 1, 16, 576, 72 }, .bfloat16);
+        const v72 = makeBufTensor(0x300000, 0, &.{ 1, 16, 576, 72 }, .bfloat16);
+        const o72 = makeBufTensor(0x400000, 0, &.{ 1, 16, 576, 72 }, .bfloat16);
+        const qp = makeBufTensor(0x500000, 0, &.{ 1, 16, 576, 96 }, .bfloat16);
+        const kp = makeBufTensor(0x600000, 0, &.{ 1, 16, 576, 96 }, .bfloat16);
+        const vp = makeBufTensor(0x700000, 0, &.{ 1, 16, 576, 96 }, .bfloat16);
+        const op_s = makeBufTensor(0x800000, 0, &.{ 1, 16, 576, 96 }, .bfloat16);
+        const sc = [4]?qs.Tensor{ qp, kp, vp, op_s };
+
+        const pad96_plan: stock.StockSdpaPlan = .{ .full_nax_pad96 = stock.FULL_NAX_PAD96_PARAMS };
+        CountingMock.resetCounts();
+        // Refusals: non-NAX, D=64, wrong scratch shape, aliased scratch, missing scratch -> 0 dispatches.
+        try std.testing.expectError(Error.UnsupportedOperation, stock.dispatchFused(non_nax, &cache, &enc, pad96_plan, q72, k72, v72, o72, 0.125, .{ .pad96_scratch = sc }));
+        const q64 = makeBufTensor(0x100000, 0, &.{ 1, 16, 576, 64 }, .bfloat16);
+        try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, pad96_plan, q64, q64, q64, o72, 0.125, .{ .pad96_scratch = sc }));
+        try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, pad96_plan, q72, k72, v72, o72, 0.125, .{ .pad96_scratch = .{ qp, qp, vp, op_s } }));
+        try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, pad96_plan, q72, k72, v72, o72, 0.125, .{ .pad96_scratch = .{ qp, kp, vp, null } }));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Contiguous O: 3 fills + 3 places + 1 NAX D=96 SDPA + 1 2D vec16 slice = 8 dispatches.
+        try stock.dispatchFused(dev, &cache, &enc, pad96_plan, q72, k72, v72, o72, 0.11785113, .{ .pad96_scratch = sc });
+        try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16", CountingMock.dispatchedPipelines()[6]);
+
+        // Head-inner transposed Q/K/V and O (`{16*576*72, 72, 16*72, 1}`) also dispatch cleanly without extra copies.
+        var q72_t = q72;
+        var k72_t = k72;
+        var v72_t = v72;
+        var o72_t = o72;
+        for ([_]*qs.Tensor{ &q72_t, &k72_t, &v72_t, &o72_t }) |t| {
+            t.strides[0] = 16 * 576 * 72;
+            t.strides[1] = 72;
+            t.strides[2] = 16 * 72;
+            t.strides[3] = 1;
+        }
+        CountingMock.resetCounts();
+        try stock.dispatchFused(dev, &cache, &enc, pad96_plan, q72_t, k72_t, v72_t, o72_t, 0.11785113, .{ .pad96_scratch = sc });
+        try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
+    }
+}
+
 test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-built mismatched bq/bk/wm/wn" {
     const stock = ops_host.mlx_sdpa_stock;
 
@@ -2662,6 +2819,8 @@ test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-bui
     const valid_cases = [_]TileCase{
         .{ .is_nax = true, .dt = .bfloat16, .D = 64, .V_D = 64, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .float16, .D = 96, .V_D = 64, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .bfloat16, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
+        .{ .is_nax = true, .dt = .float16, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .float32, .D = 96, .V_D = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .bfloat16, .D = 128, .V_D = 128, .bq = 64, .bk = 32, .wm = 4, .wn = 1 },
         .{ .is_nax = true, .dt = .float16, .D = 256, .V_D = 256, .bq = 64, .bk = 32, .wm = 4, .wn = 2 },
@@ -2729,6 +2888,34 @@ test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-bui
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
+    // `.full_nax_pad96` D=72 (padded to 96) requires (pad_to=96, bq=64, bk=32, wm=4, wn=1) before any pad dispatch.
+    {
+        const q72 = makeBufTensor(0x100000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const k72 = makeBufTensor(0x200000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const v72 = makeBufTensor(0x300000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const o72 = makeBufTensor(0x400000, 0, &.{ 1, 16, 64, 72 }, .bfloat16);
+        const qp = makeBufTensor(0x500000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const kp = makeBufTensor(0x600000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const vp = makeBufTensor(0x700000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const op_s = makeBufTensor(0x800000, 0, &.{ 1, 16, 64, 96 }, .bfloat16);
+        const sc = [4]?qs.Tensor{ qp, kp, vp, op_s };
+        const bad_pad96 = [_]stock.StockSdpaPlan{
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 32, .bk = 32, .wm = 4, .wn = 1 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 64, .bk = 16, .wm = 4, .wn = 1 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 64, .bk = 32, .wm = 2, .wn = 1 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 64, .bk = 32, .wm = 4, .wn = 2 } },
+            .{ .full_nax_pad96 = .{ .pad_to = 96, .bq = 0, .bk = 0, .wm = 0, .wn = 0 } },
+        };
+        CountingMock.resetCounts();
+        for (bad_pad96) |bp| {
+            try std.testing.expectError(Error.InvalidShape, stock.dispatchFused(dev, &cache, &enc, bp, q72, k72, v72, o72, 0.11785113, .{ .pad96_scratch = sc }));
+        }
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        try stock.dispatchFused(dev, &cache, &enc, .{ .full_nax_pad96 = stock.FULL_NAX_PAD96_PARAMS }, q72, k72, v72, o72, 0.11785113, .{ .pad96_scratch = sc });
+        try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
+    }
+
     // `.full_steel` D=256: bf16 accepts bk in {16, 32} (rejects 64/0); f32 accepts only bk=16 (rejects 32).
     {
         const q_bf = makeBufTensor(0x50000, 0, &.{ 1, 4, 32, 256 }, .bfloat16);
@@ -2749,6 +2936,7 @@ test "op_contract #2489: dispatchFullWithBacking & dispatchFused refuse hand-bui
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 16, .wm = 4, .wn = 2 } }, q_bf, k_bf, v_bf, o_bf, 0.0625, .{});
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try stock.dispatchFused(dev, &cache, &enc, .{ .full_steel = .{ .bq = 32, .bk = 32, .wm = 4, .wn = 2 } }, q_bf, k_bf, v_bf, o_bf, 0.0625, .{});
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 

@@ -33,7 +33,7 @@ my-package/
 ## 2. Manifest Rules (`quickpack.yaml`)
 
 - **Strict YAML 1.2 subset (`qsyaml`)**: no tabs, no duplicate keys.
-- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (an SPDX ID or expression; `qpk publish` accepts only `Apache-2.0`, or `Apache-2.0 AND MIT` for code from MLX, in `quicksilver-ai` repositories), and `header` (relative path to public C header whenever exporting native symbols).
+- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (an SPDX ID or expression; in `quicksilver-ai` repositories it names `Apache-2.0` and, joined with `AND`, the license of every file from somebody else: `MIT`, `BSD-3-Clause` or `PSF-2.0`. `qpk publish` compares it with the files and wants the text of each of these licenses, with its copyright line, in the package's `NOTICE`), and `header` (relative path to public C header whenever exporting native symbols).
 - **Non-standalone internal packages**: set `package.standalone: false` if a package only builds inside its monorepo (`qpk` refuses standalone install and points callers to `source_only: true`).
 - **Cross-platform `entrypoints:`**:
   - Always use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux).
@@ -86,5 +86,6 @@ qpk publish --apply --tag-only
 
 - **Security scan**: `qpk publish` refuses files that a package may not have (symlinks, undeclared native binaries, pickle weights, spoofed weights). Suspicious words in a file are only warnings, so `security.waive:` in `quickpack.yaml` has no effect; do not add it.
 - **Signing & publisher trust**: configure publisher signing with `qpk key generate <name>`, `qpk key select <name>` and `qpk config set publish.sign true`, and verify third-party publisher fingerprints out-of-band before `qpk trust add`.
+- **Keys of dependencies**: a GitHub dependency of another publisher with a `version:` needs `publisher_key: ssh-ed25519 AAAA...` in its entry and `schema: 2` at the top of the file, or `qpk publish` stops. `qpk add` writes both if the user trusts the publisher. Never copy the key from the release alone ([rules](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#name-the-keys-of-your-dependencies)).
 
 Related: `qpk-simple`, `quickpack`, `quickengine-authoring`, `quickbackend-authoring`, `quicksilver-dev`.

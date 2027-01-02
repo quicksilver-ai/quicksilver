@@ -27,6 +27,7 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const semver = @import("semver.zig");
 const store = @import("store.zig");
+const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -51,6 +52,9 @@ pub const GateOptions = struct {
     /// global container root itself (which has no project `LICENSE`) while still auditing
     /// every locked dependency strictly. Ignored in `.publish` mode.
     skip_project_root: bool = false,
+    /// The folder of the package, if it is one of an official repository. Then its files, its
+    /// `package.license` and its NOTICE must agree (`license.checkOwnPackage`). Its path lies in `project_dir`.
+    own_dir: ?*const store.Dir = null,
 };
 
 pub const DepResult = struct {
@@ -71,6 +75,7 @@ pub const GateReport = struct {
     project_name: []u8,
     skipped_project_root: bool = false,
     project_report: license.LicenseReport,
+    own_report: ?license.OwnReport = null,
     deps: std.ArrayListUnmanaged(DepResult) = .empty,
     store_mismatch: bool = false,
     store_mismatch_reason: ?[]u8 = null,
@@ -86,6 +91,7 @@ pub const GateReport = struct {
     pub fn deinit(self: *GateReport) void {
         self.allocator.free(self.project_name);
         self.project_report.deinit();
+        if (self.own_report) |*r| r.deinit();
         for (self.deps.items) |*d| d.deinit(self.allocator);
         self.deps.deinit(self.allocator);
         if (self.store_mismatch_reason) |r| self.allocator.free(r);
@@ -212,6 +218,9 @@ pub const GateReport = struct {
                 self.project_report.block_reason orelse "disallowed license",
             });
         }
+        if (self.own_report) |*own| for (own.problems.items) |problem| {
+            std.debug.print("qpk: [LICENSE BLOCKED] '{s}': {s}\n", .{ self.project_name, problem });
+        };
         for (self.deps.items) |*d| {
             if (d.report) |*rep| {
                 for (rep.ignored_waivers.items) |iw| {
@@ -438,6 +447,10 @@ pub fn publishLicenseGate(
     if (gate.project_report.blocked) {
         gate.blocked_count += 1;
     }
+    if (opts.own_dir) |dir| {
+        gate.own_report = try license.checkOwnPackage(allocator, dir, opts.project_name, &gate.project_report);
+        if (gate.own_report.?.problems.items.len > 0) gate.blocked_count += 1;
+    }
 
     // Step 2: Check every locked dependency (all kinds: libs, kernels, backends, plugins, weights, assets).
     if (opts.entries.len > 0) {
@@ -645,7 +658,7 @@ pub fn publishLicenseGate(
         gate.notices_checked = true;
         if (fsopen.readOptional(allocator, opts.project_dir.fd, license.NOTICES_FILE, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         })) |committed_opt| {
             defer if (committed_opt) |c| allocator.free(c);
 
@@ -694,7 +707,7 @@ pub fn publishLicenseGate(
         gate.citations_checked = true;
         if (fsopen.readOptional(allocator, opts.project_dir.fd, license.CITATIONS_FILE, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         })) |committed_cit_opt| {
             defer if (committed_cit_opt) |c| allocator.free(c);
 
@@ -963,6 +976,30 @@ pub const CommitDeps = struct {
     }
 };
 
+/// Every user of a release gets the packages that it needs from the publishers that its author meant.
+pub fn requireNamedKeys(name: []const u8, own_repo: []const u8, deps: []const manifest.DepSpec) error{PublisherKeyMissing}!void {
+    for (deps) |*dep| {
+        if (!trust.needsNamedKey(dep, own_repo)) continue;
+        std.debug.print(
+            "qpk publish: {s}: '{s}' is from another publisher, and a version chooses it, so {s} must say which key signs it: add `publisher_key: ssh-ed25519 AAAA...` to its entry and `schema: 2` at the top of the file. Get the key from the publisher, not only from the release. If you trust it already, {f} writes both\n",
+            .{ name, dep.name, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .add }}) },
+        );
+        return error.PublisherKeyMissing;
+    }
+}
+
+test "error-path: requireNamedKeys" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  child:\n    source: github\n    repo: bob/child\n    version: ^1.0.0\n");
+            defer m.deinit();
+            try requireNamedKeys("app", "bob/app", m.deps.items);
+            try std.testing.expectError(error.PublisherKeyMissing, requireNamedKeys("app", "alice/app", m.deps.items));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 /// Reads what `name` takes from its own commit, whose files are in `commit_fd`. Each package must be one
 /// that an install accepts later: it may be published, and its version fits every range that names it.
 /// With `ready_built`, the release has archives that need no build. A `source_only` dependency may then
@@ -1150,18 +1187,6 @@ test "error-path: readCommitDeps" {
         }
     }.body, .{ dir.fd, &neighbours });
     try std.testing.expect(runs >= 2);
-}
-
-/// The licenses that a package of an official repository may declare. MIT is for the parts that come from MLX.
-pub fn isOfficialLicense(spdx: []const u8) bool {
-    return std.mem.eql(u8, spdx, "Apache-2.0") or std.mem.eql(u8, spdx, "Apache-2.0 AND MIT");
-}
-
-test "isOfficialLicense" {
-    for ([_][]const u8{ "Apache-2.0", "Apache-2.0 AND MIT" }) |ok| try std.testing.expect(isOfficialLicense(ok));
-    for ([_][]const u8{ "", "MIT", "Apache-2.0 OR MIT", "Apache-2.0 AND GPL-3.0", "Apache-2.0 AND MIT AND GPL-3.0" }) |bad| {
-        try std.testing.expect(!isOfficialLicense(bad));
-    }
 }
 
 fn checkZigFileForEscapingPaths(

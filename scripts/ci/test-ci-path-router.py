@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import re
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 ROUTER = REPO_ROOT / "scripts" / "ci" / "ci-path-router.py"
@@ -441,6 +444,47 @@ class CiPathRouterTests(unittest.TestCase):
             p = self._decide(small, event=event, pr=pr("batch/7-open", "true"))
             self.assertEqual((p["linux_set"], on(p), p["run_builds"]), ("complete", set(jobs), True), event)
         self.assertEqual(self._run("--event", "pull_request", "--changed-files-stdin", "--labels", '"full-linux"', stdin_text="build.zig\n").returncode, 2)
+
+    def test_07d_the_labels_are_those_of_now_and_not_of_the_event(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod07d", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        asked: list[str] = []
+
+        def linux_set(answer: object, event_labels: str = "[]", event_draft: str = "false", number: str = "7", repo_name: str = "o/r") -> str:
+            def api(url: str, path: str, token: str) -> object:
+                asked.append(path)
+                return answer
+
+            mod._gh_api_json = api
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO("build.zig\n")), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = mod.main(["--event", "pull_request", "--changed-files-stdin", "--json", "--repo", str(REPO_ROOT), "--base-ref", "main", "--head-ref", "fix/x",
+                               "--draft", event_draft, "--labels", event_labels, "--pr-number", number, "--repo-name", repo_name])
+            self.assertEqual(rc, 0)
+            return json.loads(out.getvalue())["linux_set"]
+
+        label, other = {"name": "full-linux"}, {"name": "bug"}
+        self.assertEqual(linux_set({"draft": False, "labels": [other, label]}), "complete", "event without the label, pull request with it")
+        self.assertEqual(asked, ["repos/o/r/pulls/7"])
+        self.assertEqual(linux_set({"draft": False, "labels": [other]}, event_labels='["full-linux"]'), "quick")
+        self.assertEqual(linux_set({"draft": False, "labels": [label]}, event_draft="true"), "complete")
+        self.assertEqual(linux_set({"draft": True, "labels": [label]}), "draft")
+        # No clear answer: the whole set, also if the event says less.
+        for bad in (None, [], {}, {"draft": False}, {"labels": []}, {"draft": "false", "labels": []}, {"draft": False, "labels": None}, {"draft": False, "labels": ["bug"]},
+                    {"draft": False, "labels": [{}]}):
+            self.assertEqual(linux_set(bad, event_draft="true"), "complete", bad)
+        asked.clear()
+        for odd in ({"number": "7/files"}, {"repo_name": "bad"}):
+            self.assertEqual(linux_set({"draft": False, "labels": []}, **odd), "complete", odd)
+        self.assertEqual(asked, [])
+
+        plan = re.search(r"(?ms)^  ci-plan:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n)", CI_YML.read_text(encoding="utf-8")).group(1)
+        self.assertIn('            --pr-number "${{ github.event.pull_request.number }}" \\\n', plan)
+        self.assertIn("      pull-requests: read\n", plan)
+        self.assertNotRegex(plan, r"pull_request\.(draft|labels)")
 
     def test_07c_the_check_names_a_missing_linux_set_and_fails_closed(self) -> None:
         body = re.search(r"(?ms)^  full-linux-set:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", CI_YML.read_text(encoding="utf-8")).group(1)

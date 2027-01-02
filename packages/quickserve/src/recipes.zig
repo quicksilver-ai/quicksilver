@@ -559,7 +559,8 @@ fn validateSamplingDefaultsObject(
 
     var validated: qe.Sampling = .{};
     if (openai.parseSamplingDefaultsFields(obj, 0, &validated)) |err_resp| {
-        if (diag) |d| d.set("invalid serve.defaults ({s}): {s}", .{ err_resp.param orelse "defaults", err_resp.message });
+        const source = if (from_recipe) "serve.defaults" else "--defaults";
+        if (diag) |d| d.set("invalid {s} ({s}): {s}", .{ source, err_resp.param orelse "defaults", err_resp.message });
         return error.InvalidDefaults;
     }
 
@@ -3267,15 +3268,17 @@ fn setRootNotBuiltDiag(diag: ?*Diagnostic, backend: []const u8, scope: qpl.Scope
     setDiag(diag, "root model package library is missing for backend '{s}'; run {f} (or pass --engine builtin)", .{ backend, builtText(scope) });
 }
 
-/// The installed model engines for `backend`, built or not. Null if nothing is installed here.
+/// The installed model engines for `backend`, built or not. Null if nothing is installed here. `arch` is
+/// that of the lock section that `checkLock` checks.
 fn listModelEngines(
     allocator: Allocator,
     io: std.Io,
     project: *const EffectiveProjectDir,
     backend: []const u8,
+    arch: []const u8,
     diag: ?*Diagnostic,
 ) qpl.LookupError!?[][]u8 {
-    return qpl.listEntrypointPackages(allocator, io, project.path, .model, backend) catch |err| switch (err) {
+    return qpl.listEntrypointPackages(allocator, io, project.path, .model, backend, arch) catch |err| switch (err) {
         error.StoreMissing => null,
         else => {
             setDiag(diag, "failed to scan .quickpack/models/ ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, project.scope) });
@@ -3292,6 +3295,7 @@ fn setEngineMissingDiag(
     project: *const EffectiveProjectDir,
     name: []const u8,
     backend: []const u8,
+    arch: []const u8,
     diag: ?*Diagnostic,
 ) qpl.LookupError!void {
     var root = qpl.resolveRootEntrypoint(allocator, io, project.path, null, name, backend) catch |err| switch (err) {
@@ -3301,7 +3305,7 @@ fn setEngineMissingDiag(
     };
     if (root) |*ep| ep.deinit(allocator);
 
-    const installed_opt = try listModelEngines(allocator, io, project, backend, diag);
+    const installed_opt = try listModelEngines(allocator, io, project, backend, arch, diag);
     defer if (installed_opt) |list| qpl.freeStringSlice(allocator, list);
     const installed: []const []u8 = if (installed_opt) |list| list else &.{};
     for (installed) |engine| {
@@ -3333,11 +3337,11 @@ test "error-path: listModelEngines, setEngineMissingDiag" {
     const project: EffectiveProjectDir = .{ .path = dir, .scope = .project };
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, here: *const EffectiveProjectDir) !void {
-            const engines = (try listModelEngines(a, std.testing.io, here, "cuda", null)).?;
+            const engines = (try listModelEngines(a, std.testing.io, here, "cuda", "x86_64", null)).?;
             defer qpl.freeStringSlice(a, engines);
             try std.testing.expectEqual(@as(usize, 1), engines.len);
             var diag: Diagnostic = .{};
-            try setEngineMissingDiag(a, std.testing.io, here, "beta", "cuda", &diag);
+            try setEngineMissingDiag(a, std.testing.io, here, "beta", "cuda", "x86_64", &diag);
             try std.testing.expectEqualStrings("engine 'beta' is not installed (installed here for backend 'cuda': alpha); run `qpk install beta`", diag.message());
         }
     }.body, .{&project});
@@ -3356,12 +3360,13 @@ fn resolveInstalledEnginePackage(
     project: *const EffectiveProjectDir,
     name: []const u8,
     backend: []const u8,
+    arch: []const u8,
     require_built: bool,
     is_models_store: bool,
     diag: ?*Diagnostic,
 ) !ResolvedEnginePackage {
     const project_dir = project.path;
-    if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend)) |ep_val| {
+    if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend, arch)) |ep_val| {
         var ep = ep_val;
         defer ep.deinit(allocator);
         const name_dup = try allocator.dupe(u8, name);
@@ -3382,7 +3387,7 @@ fn resolveInstalledEnginePackage(
             } else |_| {}
         }
         if (!is_models_store and (err == error.NotInstalled or err == error.StoreMissing))
-            try setEngineMissingDiag(allocator, io, project, name, backend, diag)
+            try setEngineMissingDiag(allocator, io, project, name, backend, arch, diag)
         else
             setEngineResolveDiag(diag, is_models_store, name, backend, err, project.scope);
         return err;
@@ -3729,6 +3734,7 @@ pub fn resolveProjectBackend(
                 &eff_proj,
                 opts.engine_arg,
                 res.backend,
+                res.profile.arch.asString(),
                 opts.require_built_engine,
                 false,
                 opts.diag,
@@ -3765,7 +3771,7 @@ pub fn resolveProjectBackend(
             is_builtin_engine = false;
             pkg_dir = try allocator.dupe(u8, active_project_dir);
         } else {
-            if (try listModelEngines(allocator, io, &eff_proj, res.backend, opts.diag)) |candidates| {
+            if (try listModelEngines(allocator, io, &eff_proj, res.backend, res.profile.arch.asString(), opts.diag)) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
                 const store_label: []const u8 = if (eff_proj.scope == .user) "user-global store" else ".quickpack/models/";
                 const chosen_opt: ?[]const u8 = if (candidates.len == 1)
@@ -3805,6 +3811,7 @@ pub fn resolveProjectBackend(
                         &eff_proj,
                         chosen,
                         res.backend,
+                        res.profile.arch.asString(),
                         opts.require_built_engine,
                         true,
                         opts.diag,

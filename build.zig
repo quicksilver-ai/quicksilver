@@ -5410,7 +5410,10 @@ pub fn build(b: *std.Build) void {
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
     const qpk_patch_probe_step = b.step("qpk-patch-probe", "Build the non-shipped patcher differential-test probe");
     const qpk_release_sums_step = b.step("qpk-release-sums", "Build the non-shipped single-owner SHA256SUMS/sig helper");
+    const qpk_own_license_check_step = b.step("qpk-own-license-check", "Build the non-shipped tool of scripts/check-license.sh (#2459)");
     if (qpk_dep_opt) |qpk_dep| {
+        const own_license_bin_name = b.fmt("qpk-own-license-check{s}", .{target.result.exeFileExt()});
+        qpk_own_license_check_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-own-license-check"), own_license_bin_name).step);
         const qpk_bin_name = b.fmt("qpk{s}", .{target.result.exeFileExt()});
         qpk_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-cli"), qpk_bin_name).step);
         const probe_bin_name = b.fmt("qpk-patch-probe{s}", .{target.result.exeFileExt()});
@@ -5422,6 +5425,7 @@ pub fn build(b: *std.Build) void {
         qpk_step.dependOn(&missing_qpk.step);
         qpk_patch_probe_step.dependOn(&missing_qpk.step);
         qpk_release_sums_step.dependOn(&missing_qpk.step);
+        qpk_own_license_check_step.dependOn(&missing_qpk.step);
     }
 
     // Headless Metal backend plugin ABI guard (`zig build metal-plugin-abi-guard` -> `zig-out/bin/metal-plugin-abi-guard`).

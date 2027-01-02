@@ -23,6 +23,7 @@ const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
 const license = @import("license.zig");
 const manifest = @import("manifest.zig");
+const manifest_edit = @import("manifest_edit.zig");
 const publish_gate = @import("publish_gate.zig");
 const publish_odb = @import("publish_odb.zig");
 const release_fetch = @import("release_fetch.zig");
@@ -194,6 +195,8 @@ pub const PackagePlan = struct {
     commit: []const u8,
     pkg_dir: []const u8,
     repo_root_tree: []const u8,
+    /// The submodules of the commit. `repo_root_tree` does not hold their files.
+    gitlinks: []const []const u8,
     package_kind: ?manifest.DepKind = null,
     tag_prefix: ?[]const u8 = null,
     source_layout: release_fetch.SourceLayout = .package_root,
@@ -559,6 +562,95 @@ pub fn parseSha256SumsAlloc(a: Allocator, text: []const u8) Error!std.StringArra
         try out.put(a, key_dup, hex[0..64].*);
     }
     return out;
+}
+
+fn freeSums(a: Allocator, sums: *std.StringArrayHashMapUnmanaged([64]u8)) void {
+    for (sums.keys()) |name| a.free(name);
+    sums.deinit(a);
+}
+
+const ReadBackError = error{ OutOfMemory, NotReadBack };
+
+/// An install must read from `release.json` what the publish put in.
+const ReleaseJsonCheck = struct {
+    plan: *const PackagePlan,
+    source_name: []const u8,
+    assets: []const AssetSpec,
+
+    pub fn verify(self: ReleaseJsonCheck, a: Allocator, text: []const u8) ReadBackError!void {
+        var got = release_fetch.parseReleaseMetadataJsonAlloc(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.NotReadBack;
+        defer got.deinit(a);
+        const p = self.plan;
+        for ([_][2][]const u8{
+            .{ p.name, got.package },
+            .{ p.version, got.version },
+            .{ p.tag, got.tag },
+            .{ p.commit, got.commit },
+            .{ self.source_name, got.source_archive },
+        }) |pair| if (!std.mem.eql(u8, pair[0], pair[1])) return error.NotReadBack;
+        if (got.source_layout != p.source_layout) return error.NotReadBack;
+        if (p.source_layout == .closure and !std.mem.eql(u8, p.source_subdir orelse p.rel, got.source_subdir.?)) return error.NotReadBack;
+
+        var listed: usize = 0;
+        for (self.assets) |*want| {
+            if (want.kind != .source and want.kind != .prebuilt) continue;
+            listed += 1;
+            for (got.assets.items) |*have| {
+                if (std.mem.eql(u8, want.name, have.name)) {
+                    if (!sameAsset(want, have)) return error.NotReadBack;
+                    break;
+                }
+            } else return error.NotReadBack;
+        }
+        if (listed != got.assets.items.len) return error.NotReadBack;
+    }
+
+    fn sameAsset(want: *const AssetSpec, got: *const release_fetch.MetadataAsset) bool {
+        // A new field that an install reads must be compared here; then raise the number.
+        comptime std.debug.assert(@typeInfo(release_fetch.MetadataAsset).@"struct".field_names.len == 15);
+        if (got.has_unknown_constraint or got.is_prebuilt != (want.kind == .prebuilt) or !std.mem.eql(u8, &want.sha256, &got.sha256)) return false;
+        const same = manifest_edit.same;
+        if (!same(want.os, got.os) or !same(want.arch, got.arch) or !same(want.min_os, got.min_os) or !same(want.backend, got.backend)) return false;
+        if (!same(want.gpu_families, got.gpu_families) or !same(want.min_metal, got.min_metal)) return false;
+        if (!same(want.required_features, got.required_features) or !same(want.abi, got.abi)) return false;
+        if (want.library_default != got.library_default or want.min_cpu != got.min_cpu) return false;
+        if (want.binaries.len != got.binaries.len) return false;
+        for (want.binaries) |w| {
+            for (got.binaries) |g| {
+                if (std.mem.eql(u8, w.path, g.path) and std.mem.eql(u8, &w.sha256, &g.sha256)) break;
+            } else return false;
+        }
+        return true;
+    }
+};
+
+const SumsCheck = struct {
+    assets: []const AssetSpec,
+
+    pub fn verify(self: SumsCheck, a: Allocator, text: []const u8) ReadBackError!void {
+        var got = parseSha256SumsAlloc(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.NotReadBack;
+        defer freeSums(a, &got);
+        if (got.count() != self.assets.len) return error.NotReadBack;
+        for (self.assets) |*want| {
+            const sha = got.getPtr(want.name) orelse return error.NotReadBack;
+            if (!std.mem.eql(u8, &want.sha256, sha)) return error.NotReadBack;
+        }
+    }
+};
+
+/// Writes a text of the release that `qpk install` reads. A public release never changes, so a text
+/// that does not pass `check` must not get there.
+fn writeReleaseText(a: Allocator, dist_fd: fsopen.Fd, name: []const u8, text: []const u8, check: anytype) Error!void {
+    fsopen.replaceVerifiedFile(a, dist_fd, name, text, .{
+        .source = .project,
+        .max_bytes = release_fetch.RELEASE_TEXT_MAX_BYTES,
+    }, check) catch |err| switch (err) {
+        error.NotReadBack, error.TooLarge => {
+            std.debug.print("qpk publish: qpk could not read the new {s} of this release ({s}), so nothing was published\n", .{ name, @errorName(err) });
+            return error.InvalidAsset;
+        },
+        else => |e| return mapFsErr(e),
+    };
 }
 
 pub fn parseRemoteReleaseJson(a: Allocator, raw_json: []const u8) Error!RemoteReleaseState {
@@ -1570,6 +1662,7 @@ fn verifyQpkPathsClosurePresentInArchive(
     archive_root_fd: fsopen.Fd,
     pkg_rel: []const u8,
     gitlinks: []const []const u8,
+    archive_label: []const u8,
 ) Error!void {
     const tsv_bytes = (fsopen.readOptional(a, odb_root_fd, manifest.QPK_PATHS_FILE, .{
         .source = .project,
@@ -1606,7 +1699,7 @@ fn verifyQpkPathsClosurePresentInArchive(
     }
     if (!pkg_in_closure) return;
     for (archive_entries.items) |arch_rel| {
-        try verifyOdbPathPresentInArchive(a, odb_root_fd, archive_root_fd, arch_rel, gitlinks, "--source-archive");
+        try verifyOdbPathPresentInArchive(a, odb_root_fd, archive_root_fd, arch_rel, gitlinks, archive_label);
     }
 }
 
@@ -1818,6 +1911,62 @@ pub fn verifySuppliedSourceArchive(
     );
 }
 
+/// Unpacks an archive that holds the package at `pkg_rel` with the packages beside it, and requires that it equals
+/// the commit: no other file, no changed file, and no missing file of the package, of a `../` folder that its build
+/// names, or of `qpk-paths.tsv`. `--source-archive` and the bootstrap archive of qpk both come through here.
+/// The caller closes the returned folder and removes `unpack_path`.
+fn unpackClosureOfCommit(
+    a: Allocator,
+    io: std.Io,
+    odb_tree_root: []const u8,
+    pkg_rel: []const u8,
+    pkg_name: []const u8,
+    gitlinks: []const []const u8,
+    stage_dir: []const u8,
+    unpack_path: []const u8,
+    archive_path: []const u8,
+    archive_label: []const u8,
+    limits: fetcher.ArchiveLimits,
+    tool_env: tools.EnvLookup,
+    reject_out: ?*fetcher.ArchiveRejectKind,
+) Error!fsopen.Dir {
+    errdefer fsopen.deleteRelTreeBestEffort(a, unpack_path);
+    var odb_root = try openTypedDir(a, odb_tree_root, false);
+    defer odb_root.close();
+    var required: RequiredArchiveFiles = .{};
+    defer required.deinit(a);
+    const clean_rel = cleanOdbRel(pkg_rel);
+    try required.addOdbPath(a, odb_root.fd, clean_rel, clean_rel, gitlinks, archive_label);
+
+    var unpack_dir = try extractAndVerifySourceArchiveAgainstOdb(
+        a,
+        io,
+        archive_path,
+        archive_label,
+        unpack_path,
+        stage_dir,
+        odb_tree_root,
+        null,
+        &required,
+        limits,
+        tool_env,
+        reject_out,
+    );
+    errdefer unpack_dir.close();
+
+    var ref_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (ref_paths.items) |rp| a.free(rp);
+        ref_paths.deinit(a);
+    }
+    publish_gate.validateStandaloneArchiveCollectRefs(a, unpack_dir.fd, pkg_name, &ref_paths) catch |err| return mapGateErr(err);
+    for (ref_paths.items) |rp| {
+        try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp, gitlinks, archive_label);
+    }
+    try verifyQpkPathsClosurePresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel, gitlinks, archive_label);
+    return unpack_dir;
+}
+
 fn verifySuppliedSourceArchiveWithLimits(
     a: Allocator,
     io: std.Io,
@@ -1838,32 +1987,24 @@ fn verifySuppliedSourceArchiveWithLimits(
     defer a.free(unpack_path);
     errdefer fsopen.deleteRelTreeBestEffort(a, unpack_path);
 
-    var odb_root = try openTypedDir(a, odb_tree_root, false);
-    defer odb_root.close();
-    var required: RequiredArchiveFiles = .{};
-    defer required.deinit(a);
-    const clean_rel = cleanOdbRel(pkg_rel);
-    try required.addOdbPath(a, odb_root.fd, clean_rel, clean_rel, gitlinks, "--source-archive");
-
-    // 1-2. Single verification owner: safe tar extraction + byte/mode parity against commit ODB
-    //      + completeness of every committed file under pkg_rel (#1753, #1808).
-    var unpack_dir = try extractAndVerifySourceArchiveAgainstOdb(
+    var unpack_dir = try unpackClosureOfCommit(
         a,
         io,
+        odb_tree_root,
+        pkg_rel,
+        pkg_name,
+        gitlinks,
+        stage_dir,
+        unpack_path,
         archive_path,
         "--source-archive",
-        unpack_path,
-        stage_dir,
-        odb_tree_root,
-        null,
-        &required,
         limits,
         tool_env,
         reject_out,
     );
     defer unpack_dir.close();
 
-    // 3. Manifest inside the unpacked archive must match package name, version, and tag.
+    // Manifest inside the unpacked archive must match package name, version, and tag.
     const arch_mpath = if (pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, "."))
         try a.dupe(u8, manifest.MANIFEST_FILE)
     else
@@ -1898,20 +2039,6 @@ fn verifySuppliedSourceArchiveWithLimits(
         );
         return error.InvalidAsset;
     }
-
-    // 4. Standalone check moved onto the unpacked archive (root LICENSE + all ../ inside archive),
-    //    and every referenced ../ sibling plus any packages/quickpack/qpk-paths.tsv closure entry must be
-    //    complete against the tagged commit ODB tree.
-    var ref_paths: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (ref_paths.items) |rp| a.free(rp);
-        ref_paths.deinit(a);
-    }
-    publish_gate.validateStandaloneArchiveCollectRefs(a, unpack_dir.fd, pkg_name, &ref_paths) catch |err| return mapGateErr(err);
-    for (ref_paths.items) |rp| {
-        try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp, gitlinks, "--source-archive");
-    }
-    try verifyQpkPathsClosurePresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel, gitlinks);
 }
 
 fn mapGateErr(err: anyerror) Error {
@@ -2318,6 +2445,21 @@ fn isAuxiliaryAssetName(base: []const u8) bool {
         std.mem.eql(u8, base, "install-qpk.sh");
 }
 
+/// The name of the archive that `install-qpk.sh --from-source` builds: qpk with the packages that it needs, for a
+/// computer without qpk. The source archive of the package is another file, which `qpk publish` packs.
+/// Its files must equal the commit (`unpackClosureOfCommit`), because users build and run them.
+fn isBootstrapArchiveName(base: []const u8, version: []const u8) bool {
+    const rest = if (std.mem.startsWith(u8, base, "quickpack-")) base["quickpack-".len..] else return false;
+    return std.mem.startsWith(u8, rest, version) and std.mem.eql(u8, rest[version.len..], "-bootstrap.tar.gz");
+}
+
+test "isBootstrapArchiveName" {
+    try std.testing.expect(isBootstrapArchiveName("quickpack-0.7.8-bootstrap.tar.gz", "0.7.8"));
+    for ([_][]const u8{ "quickpack-0.7.80-bootstrap.tar.gz", "quickpack-0.7-bootstrap.tar.gz", "qpk-0.7.8-bootstrap.tar.gz", "quickpack-0.7.8-source.tar.gz", "quickpack-0.7.8-bootstrap.tar.gz.tar.gz" }) |name| {
+        try std.testing.expect(!isBootstrapArchiveName(name, "0.7.8"));
+    }
+}
+
 fn stageAndValidateExtraAssets(
     a: Allocator,
     io: std.Io,
@@ -2327,6 +2469,7 @@ fn stageAndValidateExtraAssets(
     expected_tag_prefix: ?[]const u8,
     pkg_dir: ?[]const u8,
     repo_root_tree: ?[]const u8,
+    gitlinks: []const []const u8,
     remote_repo_slug: ?[]const u8,
     dist_dir_path: []const u8,
     dist_dir_fd: fsopen.Fd,
@@ -2594,7 +2737,7 @@ fn stageAndValidateExtraAssets(
         // No `.meta.json` receipt: ONLY allow explicit non-tarball release helpers
         // (`provenance.json`, `install-qpk.sh`) or standalone `qpk`
         // installer tarballs (containing `bin/qpk` or root `qpk` for `qpk-*` without
-        // `quickpack.yaml`) as `.auxiliary`. Refuse everything else (including `.tgz`,
+        // `quickpack.yaml`, or the source for `isBootstrapArchiveName`) as `.auxiliary`. Refuse everything else (including `.tgz`,
         // raw binaries, or package `.tar.gz` missing its receipt) (#1641).
         if (isAuxiliaryAssetName(base)) {
             const base_dup = try a.dupe(u8, base);
@@ -2612,6 +2755,23 @@ fn stageAndValidateExtraAssets(
             const probe_dir = try std.fmt.allocPrint(a, "{s}/aux-check-{d}", .{ stage_dir, idx });
             defer a.free(probe_dir);
             defer fsopen.deleteRelTreeBestEffort(a, probe_dir);
+            const is_qpk_pkg = std.mem.eql(u8, expected_pkg_name, "quickpack") or
+                (expected_tag_prefix != null and std.mem.eql(u8, expected_tag_prefix.?, "qpk"));
+            if (is_qpk_pkg and isBootstrapArchiveName(base, expected_pkg_version)) {
+                const qpk_rel = comptime std.fs.path.dirname(manifest.QPK_PATHS_FILE).?;
+                const tree_root = repo_root_tree orelse return error.InvalidAsset;
+                var unpacked = try unpackClosureOfCommit(a, io, tree_root, qpk_rel, expected_pkg_name, gitlinks, stage_dir, probe_dir, dst_path, base, .{}, tool_env, null);
+                unpacked.close();
+                // It holds only source, so no native program is allowed in it.
+                release_fetch.scanArchiveTree(a, probe_dir, &.{}, base) catch |err| return switch (err) {
+                    release_fetch.Error.OutOfMemory => error.OutOfMemory,
+                    else => error.InvalidAsset,
+                };
+                const base_dup = try a.dupe(u8, base);
+                errdefer a.free(base_dup);
+                try assets.append(a, .{ .name = base_dup, .path = dst_path, .sha256 = a_sha, .kind = .auxiliary });
+                continue;
+            }
             _ = fetcher.extractVerifiedTarballToDir(a, io, dst_path, probe_dir, base, stage_dir, tool_env) catch |err| {
                 if (err == fetcher.FetchError.OutOfMemory) return error.OutOfMemory;
                 std.debug.print("qpk publish: auxiliary archive '{s}' rejected by archive validator ({s})\n", .{ base, @errorName(err) });
@@ -2619,8 +2779,6 @@ fn stageAndValidateExtraAssets(
             };
             var pdir = try openTypedDir(a, probe_dir, false);
             defer pdir.close();
-            const is_qpk_pkg = std.mem.eql(u8, expected_pkg_name, "quickpack") or
-                (expected_tag_prefix != null and std.mem.eql(u8, expected_tag_prefix.?, "qpk"));
             const is_qpk_named_tar = is_qpk_pkg and std.mem.startsWith(u8, base, "qpk-");
             const has_manifest = (fsopen.statOptional(a, pdir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
             const has_qpk_bin_sub = is_qpk_named_tar and
@@ -2672,6 +2830,7 @@ pub fn validatePublishExtraAssets(
     expected_tag_prefix: ?[]const u8,
     pkg_dir: ?[]const u8,
     repo_root_tree: ?[]const u8,
+    gitlinks: []const []const u8,
     remote_repo_slug: ?[]const u8,
     stage_dir: []const u8,
     extra_assets: []const []const u8,
@@ -2706,6 +2865,7 @@ pub fn validatePublishExtraAssets(
         expected_tag_prefix,
         pkg_dir,
         repo_root_tree,
+        gitlinks,
         remote_repo_slug,
         dist_dir_path,
         dist_dir.fd,
@@ -2843,6 +3003,7 @@ pub fn publishPackageRelease(
         plan.tag_prefix,
         plan.pkg_dir,
         plan.repo_root_tree,
+        plan.gitlinks,
         remote_repo_slug,
         dist_dir_path,
         dist_dir.fd,
@@ -2860,10 +3021,7 @@ pub fn publishPackageRelease(
     emit_plan.dep_commits = dep_commits;
     const rel_json = try formatReleaseJsonAlloc(a, emit_plan, assets.items[0].name, assets.items);
     defer a.free(rel_json);
-    fsopen.replaceFile(a, dist_dir.fd, "release.json", rel_json, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| return mapFsErr(err);
+    try writeReleaseText(a, dist_dir.fd, "release.json", rel_json, ReleaseJsonCheck{ .plan = &emit_plan, .source_name = assets.items[0].name, .assets = assets.items });
     const rel_json_sha = fsopen.sha256BytesHex(rel_json);
     {
         const rname = try a.dupe(u8, "release.json");
@@ -2904,10 +3062,7 @@ pub fn publishPackageRelease(
     // Write SHA256SUMS
     const sums_txt = try formatSha256SumsAlloc(a, assets.items);
     defer a.free(sums_txt);
-    fsopen.replaceFile(a, dist_dir.fd, "SHA256SUMS", sums_txt, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| return mapFsErr(err);
+    try writeReleaseText(a, dist_dir.fd, "SHA256SUMS", sums_txt, SumsCheck{ .assets = assets.items });
     const sums_sha = fsopen.sha256BytesHex(sums_txt);
     const sums_path_ref = blk_sums: {
         const sname = try a.dupe(u8, "SHA256SUMS");
@@ -3240,7 +3395,86 @@ pub fn publishPackageRelease(
     };
 }
 
-test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, releasedCommitsAlloc, publishPackageRelease" {
+test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Not `tmp.dir.handle`: on Linux, std opens that folder with O_PATH, and fsync refuses such a handle.
+    var dir = try fsopen.openDir(a, tmp.dir.handle, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    const plan: PackagePlan = .{
+        .rel = "packages/demo",
+        .name = "demo",
+        .version = "0.1.0",
+        .tag = "demo-v0.1.0",
+        .commit = "0123456789abcdef0123456789abcdef01234567",
+        .pkg_dir = "",
+        .repo_root_tree = "",
+        .gitlinks = &.{},
+        .source_layout = .closure,
+        .source_subdir = "packages/demo",
+    };
+    var families = [_][]u8{@constCast("apple10")};
+    var binaries = [_]release_fetch.BinaryEntry{
+        .{ .path = @constCast("lib/b.dylib"), .sha256 = @splat('b') },
+        .{ .path = @constCast("lib/a.dylib"), .sha256 = @splat('a') },
+    };
+    const assets = [_]AssetSpec{
+        .{ .name = @constCast("demo-0.1.0-source.tar.gz"), .path = &.{}, .sha256 = @splat('1'), .kind = .source },
+        .{ .name = @constCast("demo-0.1.0-darwin-arm64.tar.gz"), .path = &.{}, .sha256 = @splat('2'), .kind = .prebuilt, .os = @constCast("macos"), .arch = @constCast("arm64"), .min_os = @constCast("26.0"), .gpu_families = &families, .abi = .{ .backend_abi = 8 }, .binaries = &binaries },
+        .{ .name = @constCast("release.pub"), .path = &.{}, .sha256 = @splat('3'), .kind = .auxiliary },
+    };
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, p: PackagePlan, specs: []const AssetSpec, fd: fsopen.Fd) !void {
+            const json = try formatReleaseJsonAlloc(alloc, p, specs[0].name, specs);
+            defer alloc.free(json);
+            const check: ReleaseJsonCheck = .{ .plan = &p, .source_name = specs[0].name, .assets = specs };
+            try ReleaseJsonCheck.verify(check, alloc, json);
+            try writeReleaseText(alloc, fd, "release.json", json, check);
+            const sums = try formatSha256SumsAlloc(alloc, specs);
+            defer alloc.free(sums);
+            try SumsCheck.verify(.{ .assets = specs }, alloc, sums);
+        }
+    }.body, .{ plan, @as([]const AssetSpec, &assets), dir.fd });
+    try std.testing.expect(runs >= 2);
+
+    // A text that an install would refuse, or read in another way, is never written (#2362).
+    var bad_plans: [3]PackagePlan = @splat(plan);
+    bad_plans[0].version = "0.1.0+build";
+    bad_plans[1].tag = "demo-\xFF";
+    bad_plans[2].source_subdir = "../demo";
+    for (&bad_plans) |*bad| {
+        const json = try formatReleaseJsonAlloc(a, bad.*, assets[0].name, &assets);
+        defer a.free(json);
+        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, dir.fd, "bad.json", json, ReleaseJsonCheck{ .plan = bad, .source_name = assets[0].name, .assets = &assets }));
+    }
+    var bad_assets: [2][assets.len]AssetSpec = @splat(assets);
+    bad_assets[0][1].os = @constCast("");
+    bad_assets[1][1].name = @constCast("a+b.tar.gz");
+    for (&bad_assets) |*bad| {
+        const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, bad);
+        defer a.free(json);
+        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, dir.fd, "bad.json", json, ReleaseJsonCheck{ .plan = &plan, .source_name = assets[0].name, .assets = bad }));
+    }
+    {
+        const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, &assets);
+        defer a.free(json);
+        var others: [2][assets.len]AssetSpec = @splat(assets);
+        others[0][1].library_default = true;
+        others[1][1].min_cpu = .x86_64_v3;
+        for (&others) |*other| {
+            try std.testing.expectError(error.NotReadBack, ReleaseJsonCheck.verify(.{ .plan = &plan, .source_name = assets[0].name, .assets = other }, a, json));
+        }
+    }
+    var twice = assets;
+    twice[2].name = twice[1].name;
+    const sums = try formatSha256SumsAlloc(a, &twice);
+    defer a.free(sums);
+    try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, dir.fd, "bad.json", sums, SumsCheck{ .assets = &twice }));
+    try std.testing.expect(try fsopen.statAnyOptional(a, dir.fd, "bad.json", .{ .source = .project, .max_bytes = 0 }) == null);
+}
+
+test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, unpackClosureOfCommit, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, releasedCommitsAlloc, publishPackageRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3315,6 +3549,7 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
         .commit = "0123456789abcdef0123456789abcdef01234567",
         .pkg_dir = pkg_abs,
         .repo_root_tree = repo_abs,
+        .gitlinks = &.{},
     };
 
     try std.testing.expectError(
@@ -3370,11 +3605,7 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             const s = try formatSha256SumsAlloc(alloc, as_slice);
             defer alloc.free(s);
             var parsed = try parseSha256SumsAlloc(alloc, s);
-            defer {
-                var it = parsed.iterator();
-                while (it.next()) |kv| alloc.free(kv.key_ptr.*);
-                parsed.deinit(alloc);
-            }
+            defer freeSums(alloc, &parsed);
             var st = try parseRemoteReleaseJson(alloc, "{\"isDraft\":true,\"targetCommitish\":\"0123456789abcdef0123456789abcdef01234567\"}");
             st.deinit(alloc);
             _ = parseRemoteTagObjectSha("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/demo-v0.1.0\n", "demo-v0.1.0");
@@ -3405,6 +3636,12 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
                 dir.close();
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            if (unpackClosureOfCommit(alloc, io_h, p.repo_root_tree, p.rel, p.name, p.gitlinks, stage_root, "/nonexistent/unpack", "/nonexistent/src.tar.gz", "source archive", .{}, .{ .path_override = "/nonexistent" }, null)) |d| {
+                var dir = d;
+                dir.close();
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
             }
             if (verifySuppliedSourceArchive(alloc, io_h, p.repo_root_tree, p.rel, p.name, p.version, p.tag, true, &.{}, stage_root, "/nonexistent/src.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -3511,11 +3748,11 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
     defer ok_d.close();
     try std.testing.expectError(
         error.InvalidAsset,
-        verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{}),
+        verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{}, "--source-archive"),
     );
     // Every section of this repository's own table is known.
     try tmp.dir.writeFile(io, .{ .sub_path = "odb/packages/quickpack/qpk-paths.tsv", .data = @embedFile("qpk_paths_tsv") });
-    try verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{});
+    try verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{}, "--source-archive");
 
     // Directory inheriting setgid (common under Linux setgid TMPDIR) is allowed in post-extract comparison.
     try tmp.dir.createDirPath(io, "sgid-arc/packages/demo");
@@ -3846,6 +4083,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
             .commit = "0123456789abcdef0123456789abcdef01234567",
             .pkg_dir = "/tmp",
             .repo_root_tree = "/tmp",
+            .gitlinks = &.{},
         };
         const lib_assets = [_]AssetSpec{
             .{ .name = @constCast("demo-0.1.0-source.tar.gz"), .path = @constCast("s"), .sha256 = dummy_sha, .kind = .source },
@@ -3907,6 +4145,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
             .commit = "0123456789abcdef0123456789abcdef01234567",
             .pkg_dir = "/tmp",
             .repo_root_tree = "/tmp",
+            .gitlinks = &.{},
         };
         const em_assets = [_]AssetSpec{
             .{ .name = @constCast("quickmetal-0.1.0-source.tar.gz"), .path = @constCast("s"), .sha256 = dummy_sha, .kind = .source },
@@ -3964,11 +4203,11 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     const bad_extras = [_][]const u8{tgz_abs};
     try std.testing.expectError(
         error.InvalidAsset,
-        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
+        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, &.{}, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
     );
 
     // Empty extra_assets passes validatePublishExtraAssets cleanly.
-    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, null, "/tmp", &.{}, .{});
+    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, null, null, &.{}, null, "/tmp", &.{}, .{});
 
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, sha: *const [64]u8, dj: []const AssetSpec, ef: []const []const u8) !void {
@@ -3976,7 +4215,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
             pm.deinit(alloc);
             try validatePrebuiltAssetFilename(alloc, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", ef);
             try checkNoOverlappingPrebuilts(dj);
-            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, null, null, null, "/tmp", &.{}, .{});
+            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, null, null, &.{}, null, "/tmp", &.{}, .{});
         }
     }.body, .{ io, &dummy_sha, &disjoint, empty_fams });
     try std.testing.expect(runs >= 2);
@@ -4106,6 +4345,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             .commit = "0123456789abcdef0123456789abcdef01234567",
             .pkg_dir = "/tmp",
             .repo_root_tree = "/tmp",
+            .gitlinks = &.{},
             .source_layout = .package_root,
         }, "demo-0.1.0-source.tar.gz", &dummy_assets);
         defer a.free(j_pr);
@@ -4121,6 +4361,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             .commit = "0123456789abcdef0123456789abcdef01234567",
             .pkg_dir = "/tmp",
             .repo_root_tree = "/tmp",
+            .gitlinks = &.{},
             .source_layout = .closure,
             .source_subdir = "packages/demo",
         }, "demo-0.1.0-source.tar.gz", &dummy_assets);

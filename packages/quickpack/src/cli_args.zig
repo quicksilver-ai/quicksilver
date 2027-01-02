@@ -101,6 +101,7 @@ pub const CommandId = enum {
     trust_add,
     trust_list,
     trust_remove,
+    trust_revoke,
     key_group,
     key_generate,
     key_select,
@@ -259,6 +260,12 @@ const TRUST_SUBS = [_]Spec{
         },
         .positionals = .{ .names = &.{"<publisher>"}, .min = 1, .max = 1 },
         .summary = "Remove a trusted third-party publisher (all keys or one --fingerprint)",
+    },
+    .{
+        .id = .trust_revoke,
+        .name = "revoke",
+        .positionals = .{ .names = &.{"<SHA256:...>"}, .min = 1, .max = 1 },
+        .summary = "Refuse every release signed with this key, whoever trusts or names it",
     },
 };
 
