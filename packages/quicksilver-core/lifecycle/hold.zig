@@ -118,6 +118,8 @@ pub const Hold = struct {
     /// Set by MemPool before dropping its pool reference on a busy slab; `BufferHold.drop`
     /// subtracts `len` from `ctx.inflight_dead_bytes` iff this flag is set.
     counted: std.atomic.Value(bool) = .init(false),
+    /// Set by the first `abandon`.
+    abandoned: std.atomic.Value(bool) = .init(false),
     drop_fn: DropFn,
     /// Owning `HoldContext` (the sole decider for waking reuse waiters when `gpu_holds` reaches 0).
     /// Retained by `Hold.init` and released as the last touch on drop.
@@ -313,6 +315,15 @@ pub const Hold = struct {
 
     pub fn releaseGpu(self: *Hold) bool {
         return self.releaseGpuWithKind(false);
+    }
+
+    /// For work outside a command buffer that the GPU may still run, without a way to prove its end. The resource stays
+    /// held for ever, and its context is lost. A second call changes nothing.
+    pub fn abandon(self: *Hold) void {
+        if (self.abandoned.swap(true, .acq_rel)) return;
+        self.acquireOpen();
+        self.promoteOpenToGpu();
+        self.ctx.markFaulted();
     }
 
     /// Core in-place reuse gate:

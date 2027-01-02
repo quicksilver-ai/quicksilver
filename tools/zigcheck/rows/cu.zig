@@ -33,7 +33,47 @@ pub const rows = [_]Row{
             },
         } },
     },
+    .{
+        // These calls do not hold the buffer. `StreamWork` holds it until the GPU is proven done, and the two copies wait (#2488).
+        .id = "CU-2",
+        .added_by = "cuda-stream-holds",
+        .scope = &.{"packages/quicksilver-core/backend/cuda.zig"},
+        .owners = &.{
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "Submission" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "StreamWork" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "copyH2D" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "copyD2H" },
+        },
+        .rule = .{ .names_only_in_owners = .{
+            .names = &.{
+                .{ .exact = "enqueueCopyIn" },
+                .{ .exact = "enqueueCopyOut" },
+                .{ .exact = "enqueueFill" },
+            },
+        } },
+    },
 };
+
+test "CU-2: only StreamWork and the copies that wait put a fill or a copy on a CUDA stream (#2488)" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const path = "packages/quicksilver-core/backend/cuda.zig";
+    const single = [_]zc.Row{th.findLiveRow("CU-2") orelse return error.MissingCu2Row};
+    inline for (.{ "enqueueCopyIn(addr, src)", "enqueueCopyOut(dst, addr)", "enqueueFill(addr, 0, n)" }) |call| {
+        inline for (.{
+            .{ "pub fn memsetD8() void { _ = sub." ++ call ++ "; }\n", true },
+            .{ "fn copyH2D() void { _ = sub." ++ call ++ "; }\n", false },
+            .{ "pub const StreamWork = struct { fn f() void { _ = sub." ++ call ++ "; } };\n", false },
+        }) |case| {
+            try th.expectCleanParse(a, case[0]);
+            var rep = try zc.checkSource(a, path, case[0], &single, th.NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expectEqual(case[1], th.hasFindingId(&rep, "CU-2"));
+        }
+    }
+}
 
 test "CU-1: only a Submission and graph capture put work on a CUDA stream (#2262)" {
     const std = @import("std");

@@ -312,6 +312,12 @@ const Stream = struct {
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
     }
+    /// `sync` for a caller that has not pushed the context.
+    fn syncFromOutside(s: *Stream) Error!void {
+        try s.d.push();
+        defer s.d.pop();
+        try s.sync();
+    }
     fn destroy(s: *Stream) void {
         defer release(s.d);
         // The queue is empty here: every queued command holds a reference to the stream.
@@ -346,14 +352,15 @@ const Submission = struct {
     fn end(sub: Submission) void {
         _ = std.c.pthread_mutex_unlock(&sub.s.submit_mu);
     }
-    fn copyIn(sub: Submission, addr: u64, src: []const u8) Error!void {
-        try check(sub.s.d.cu.cuMemcpyHtoDAsync_v2(addr, src.ptr, src.len, sub.s.raw), "cuMemcpyHtoDAsync", error.CommandBufferExecutionFailed);
+    /// The next three do not hold the buffer, so only `StreamWork` and the copies that wait may call them (zigcheck row CU-2).
+    fn enqueueCopyIn(sub: Submission, addr: u64, src: []const u8) Error!void {
+        try check(sub.s.d.cu.cuMemcpyHtoDAsync_v2(addr, src.ptr, src.len, sub.s.raw), "cuMemcpyHtoDAsync", error.CommandBufferCommitFailed);
     }
-    fn copyOut(sub: Submission, dst: []u8, addr: u64) Error!void {
-        try check(sub.s.d.cu.cuMemcpyDtoHAsync_v2(dst.ptr, addr, dst.len, sub.s.raw), "cuMemcpyDtoHAsync", error.CommandBufferExecutionFailed);
+    fn enqueueCopyOut(sub: Submission, dst: []u8, addr: u64) Error!void {
+        try check(sub.s.d.cu.cuMemcpyDtoHAsync_v2(dst.ptr, addr, dst.len, sub.s.raw), "cuMemcpyDtoHAsync", error.CommandBufferCommitFailed);
     }
-    fn fill(sub: Submission, addr: u64, value: u8, bytes: usize) Error!void {
-        try check(sub.s.d.cu.cuMemsetD8Async(addr, value, bytes, sub.s.raw), "cuMemsetD8Async", error.CommandBufferExecutionFailed);
+    fn enqueueFill(sub: Submission, addr: u64, value: u8, bytes: usize) Error!void {
+        try check(sub.s.d.cu.cuMemsetD8Async(addr, value, bytes, sub.s.raw), "cuMemsetD8Async", error.CommandBufferCommitFailed);
     }
     fn record(sub: Submission, event: H, failed: Error) Error!void {
         try check(sub.s.d.cu.cuEventRecord(event, sub.s.raw), "cuEventRecord", failed);
@@ -530,53 +537,82 @@ pub fn smCount(dev: device.Device) Error!u32 {
     return d.sm_count;
 }
 
-/// Stream-ordered device byte fill (`cuMemsetD8Async`) on `stream` into `dst` at `dst_offset`.
-/// Validates CUDA handles, device ownership, and buffer bounds through `Buffer.range`.
-/// Replaces out-of-backend `dlopen("libcuda.so.1")`.
-/// Caller keeps `dst` alive until a recorded `GpuEvent` or `streamSynchronize` completes.
-pub fn memsetD8(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, value: u8, bytes: usize) Error!void {
-    try requireCuda(stream.vt, "memsetD8");
-    try requireCuda(dst.vt, "memsetD8");
-    const s = as(Stream, stream.raw);
-    const addr = try as(Buffer, dst.raw).range(s, dst_offset, bytes);
-    if (bytes == 0) return;
-    try s.d.push();
-    defer s.d.pop();
-    const sub = s.submit();
-    defer sub.end();
-    try sub.fill(addr, value, bytes);
-}
+/// Single fills and copies on a stream, without a command buffer. It holds every buffer that it writes until `wait` or
+/// `deinit` proves that the GPU is done (#2488). Until then no pool hands such a buffer out again, and a check for its
+/// reuse returns `error.Busy`. A buffer without a hold is the duty of the caller. Only one thread may use it at a time.
+pub const StreamWork = struct {
+    stream: *Stream,
+    holds: hold_mod.HoldList = .{},
 
-/// Truly asynchronous Host-to-Device copy on `stream` into `dst` at `dst_offset` without
-/// host synchronization. Validates CUDA handles, device ownership, and buffer bounds through
-/// `Buffer.range`. Pass pinned memory: the driver may block on other memory, and every commit on
-/// the stream waits meanwhile.
-/// Caller guarantees `src` remains valid and keeps `dst` alive until a recorded `GpuEvent` or
-/// `streamSynchronize` completes.
-pub fn copyH2DAsync(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, src: []const u8) Error!void {
-    try requireCuda(stream.vt, "copyH2DAsync");
-    try requireCuda(dst.vt, "copyH2DAsync");
-    const s = as(Stream, stream.raw);
-    const addr = try as(Buffer, dst.raw).range(s, dst_offset, src.len);
-    if (src.len == 0) return;
-    try s.d.push();
-    defer s.d.pop();
-    const sub = s.submit();
-    defer sub.end();
-    try sub.copyIn(addr, src);
-}
+    pub fn init(stream: device.Stream) Error!StreamWork {
+        try requireCuda(stream.vt, "StreamWork.init");
+        const s = as(Stream, stream.raw);
+        retain(s);
+        return .{ .stream = s };
+    }
+
+    pub fn fill(self: *StreamWork, dst: buffer.Buffer, dst_offset: usize, value: u8, bytes: usize) Error!void {
+        const addr = try self.reserve(dst, dst_offset, bytes);
+        if (bytes == 0) return;
+        const s = self.stream;
+        try s.d.push();
+        defer s.d.pop();
+        const sub = s.submit();
+        defer sub.end();
+        try sub.enqueueFill(addr, value, bytes);
+    }
+
+    /// Keep `src` valid until the GPU is done. Pass pinned memory: the driver may block on other memory, and every
+    /// commit on the stream waits meanwhile.
+    pub fn copyIn(self: *StreamWork, dst: buffer.Buffer, dst_offset: usize, src: []const u8) Error!void {
+        const addr = try self.reserve(dst, dst_offset, src.len);
+        if (src.len == 0) return;
+        const s = self.stream;
+        try s.d.push();
+        defer s.d.pop();
+        const sub = s.submit();
+        defer sub.end();
+        try sub.enqueueCopyIn(addr, src);
+    }
+
+    /// Waits for all work on the stream, then gives the buffers back. After an error they stay held for ever, and their
+    /// context is lost.
+    pub fn wait(self: *StreamWork) Error!void {
+        self.stream.syncFromOutside() catch |err| {
+            if (self.holds.len > 0) {
+                const hc = self.holds.inline_items[0].ctx;
+                self.holds.promoteAllOpenToGpu();
+                self.holds.markAllFaulted(hc);
+            }
+            return err;
+        };
+        self.holds.releaseAllOpen();
+    }
+
+    /// Waits like `wait`. An error shows in the lost context.
+    pub fn deinit(self: *StreamWork) void {
+        self.wait() catch {};
+        release(self.stream);
+    }
+
+    fn reserve(self: *StreamWork, dst: buffer.Buffer, offset: usize, bytes: usize) Error!u64 {
+        try requireCuda(dst.vt, "StreamWork");
+        const addr = try as(Buffer, dst.raw).range(self.stream, offset, bytes);
+        if (bytes > 0) {
+            if (dst.ownerHold()) |h| try self.holds.appendOpen(h);
+        }
+        return addr;
+    }
+};
 
 /// Synchronize the host thread until all work enqueued on `stream` completes.
 pub fn streamSynchronize(stream: device.Stream) Error!void {
     try requireCuda(stream.vt, "streamSynchronize");
-    const s = as(Stream, stream.raw);
-    try s.d.push();
-    defer s.d.pop();
-    try s.sync();
+    try as(Stream, stream.raw).syncFromOutside();
 }
 
 /// Owned RAII handle for a host memory range page-locked via `cuMemHostRegister_v2` (flags = 0)
-/// so `copyH2DAsync` reads directly via the hardware DMA engine without a staging copy.
+/// so `StreamWork.copyIn` reads directly via the hardware DMA engine without a staging copy.
 /// Retains the parent CUDA device and unregisters automatically in `deinit`.
 pub const HostRegistration = struct {
     dev: *Device,
@@ -722,10 +758,7 @@ pub const PinnedGraph = struct {
     }
 
     fn streamIsDone(self: *const PinnedGraph) bool {
-        const s = self.stream;
-        s.d.push() catch return false;
-        defer s.d.pop();
-        s.sync() catch return false;
+        self.stream.syncFromOutside() catch return false;
         return true;
     }
 };
@@ -844,12 +877,14 @@ fn copyH2D(p: H, dst: H, _: ?[*]u8, dst_len: usize, off: usize, src: []const u8)
     if (src.len == 0) return;
     try s.d.push();
     defer s.d.pop();
-    {
+    const enqueued = blk: {
         const sub = s.submit();
         defer sub.end();
-        try sub.copyIn(addr,src);
-    }
+        break :blk sub.enqueueCopyIn(addr,src);
+    };
+    // Also after a refused copy: only the wait proves that no part of it runs.
     try s.sync();
+    return enqueued;
 }
 fn copyD2H(p: H, dst: []u8, src: H, _: ?[*]const u8, src_len: usize, off: usize) Error!void {
     if (off > src_len or dst.len > src_len - off) return Error.InvalidShape;
@@ -858,12 +893,13 @@ fn copyD2H(p: H, dst: []u8, src: H, _: ?[*]const u8, src_len: usize, off: usize)
     if (dst.len == 0) return;
     try s.d.push();
     defer s.d.pop();
-    {
+    const enqueued = blk: {
         const sub = s.submit();
         defer sub.end();
-        try sub.copyOut(dst,addr);
-    }
+        break :blk sub.enqueueCopyOut(dst,addr);
+    };
     try s.sync();
+    return enqueued;
 }
 
 const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
@@ -3772,7 +3808,7 @@ test "cuda: cached graph retains referenced kernels and buffers past caller and 
     try std.testing.expectEqual(@as(i32, 0), FakeDriver.modules);
 }
 
-test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and RAII HostRegistration enforce backend/device/bounds checks" {
+test "cuda: memGetInfo, checked StreamWork.copyIn, streamSynchronize, GpuEvent, and RAII HostRegistration enforce backend/device/bounds checks" {
     const d1 = try FakeDriver.device();
     const dev1 = fakeDevice(&vtable, d1);
     const s1_raw = try streamCreate(d1);
@@ -3799,24 +3835,27 @@ test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and R
     try std.testing.expectEqual(@as(usize, 20 * 1024 * 1024 * 1024), mi_after.free_bytes);
     bufferRelease(fixed_alloc.raw);
 
-    // B6: checked (Buffer, offset) copyH2DAsync validates handles, device ownership, and bounds.
+    // B6: checked (Buffer, offset) StreamWork.copyIn validates handles, device ownership, and bounds.
     var payload: [16]u8 = @splat(0x5a);
-    try copyH2DAsync(s1, b1, 16, &payload);
+    try std.testing.expectError(error.UnsupportedOperation, StreamWork.init(fakeStream(&non_cuda_vt, &dummy_non_cuda)));
+    var work = try StreamWork.init(s1);
+    try work.copyIn(b1, 16, &payload);
     try std.testing.expectEqual(@as(u32, 1), FakeDriver.h2d_calls);
     try std.testing.expectEqual(@as(u64, 0x1000 + 16), FakeDriver.last_h2d_addr);
     try std.testing.expectEqual(@as(usize, 16), FakeDriver.last_h2d_len);
     try std.testing.expectEqual(@as(u32, 0), FakeDriver.stream_syncs);
 
     // Out-of-bounds, non-CUDA buffer, and cross-device buffer are all refused before calling driver.
-    try std.testing.expectError(error.InvalidShape, copyH2DAsync(s1, b1, 56, &payload));
-    try std.testing.expectError(error.InvalidShape, copyH2DAsync(s1, b1, 65, payload[0..0]));
-    try std.testing.expectError(error.UnsupportedOperation, copyH2DAsync(s1, bad_buf, 0, &payload));
+    try std.testing.expectError(error.InvalidShape, work.copyIn(b1, 56, &payload));
+    try std.testing.expectError(error.InvalidShape, work.copyIn(b1, 65, payload[0..0]));
+    try std.testing.expectError(error.UnsupportedOperation, work.copyIn(bad_buf, 0, &payload));
     var d2_struct = d1.*;
     d2_struct.refs = .init(1);
     d2_struct.modules = .empty;
     var s2_struct = as(Stream, s1_raw).*;
     s2_struct.d = &d2_struct;
-    try std.testing.expectError(error.InvalidShape, copyH2DAsync(.{ .vt = &vtable, .raw = &s2_struct }, b1, 0, &payload));
+    var work2: StreamWork = .{ .stream = &s2_struct };
+    try std.testing.expectError(error.InvalidShape, work2.copyIn(b1, 0, &payload));
     try std.testing.expectEqual(@as(u32, 1), FakeDriver.h2d_calls);
 
     // S1: GpuEvent.isComplete returns true (0), false (CUDA_ERROR_NOT_READY=600), and errors on failure (700).
@@ -3842,6 +3881,7 @@ test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and R
     reg.deinit();
     try std.testing.expectEqual(@as(i32, 0), FakeDriver.registered_live);
 
+    work.deinit();
     ev.deinit();
     bufferRelease(rb1.raw);
     streamRelease(s1_raw);
@@ -3853,21 +3893,21 @@ test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and R
 const StreamCall = enum {
     copyFromHost,
     copyToHost,
-    copyH2DAsync,
-    memsetD8,
+    copyIn,
+    fill,
     record,
     waitOnStream,
     launchPinned,
 
-    const Target = struct { stream: device.Stream, buf: buffer.Buffer, event: *const GpuEvent, pinned: *PinnedGraph };
+    const Target = struct { stream: device.Stream, buf: buffer.Buffer, work: *StreamWork, event: *const GpuEvent, pinned: *PinnedGraph };
 
     fn run(call: StreamCall, t: Target) Error!void {
         var host: [16]u8 = @splat(0);
         switch (call) {
             .copyFromHost => try t.buf.copyFromHost(t.stream, 0, &host),
             .copyToHost => try t.buf.copyToHost(t.stream, &host, 0),
-            .copyH2DAsync => try copyH2DAsync(t.stream, t.buf, 0, &host),
-            .memsetD8 => try memsetD8(t.stream, t.buf, 0, 0, host.len),
+            .copyIn => try t.work.copyIn(t.buf, 0, &host),
+            .fill => try t.work.fill(t.buf, 0, 0, host.len),
             .record => try t.event.record(t.stream),
             .waitOnStream => try t.event.waitOnStream(t.stream),
             .launchPinned => try t.pinned.launch(t.event),
@@ -3875,9 +3915,9 @@ const StreamCall = enum {
     }
     fn logged(call: StreamCall) FakeDriver.OpKind {
         return switch (call) {
-            .copyFromHost, .copyH2DAsync => .copy_in,
+            .copyFromHost, .copyIn => .copy_in,
             .copyToHost => .copy_out,
-            .memsetD8 => .fill,
+            .fill => .fill,
             .record, .launchPinned => .event_record,
             .waitOnStream => .stream_wait,
         };
@@ -3963,6 +4003,7 @@ test "cuda: the pool never hands out a buffer of a pinned graph before the GPU i
 /// A pool on a stream of the fake driver.
 const PoolRig = struct {
     const MemPool = @import("../pool.zig").MemPool;
+    const PooledBuf = @import("../pool.zig").PooledBuf;
     const MemoryLedger = @import("../device_facts.zig").MemoryLedger;
 
     d: *Device,
@@ -3970,8 +4011,11 @@ const PoolRig = struct {
     ledger: MemoryLedger,
     hc: *HoldContext,
     pool: MemPool,
+    taken_buf: [4]PooledBuf,
+    taken: std.ArrayList(PooledBuf),
 
     fn init(rig: *PoolRig) !void {
+        rig.taken = .initBuffer(&rig.taken_buf);
         rig.d = try FakeDriver.device();
         rig.stream = fakeStream(&vtable, try streamCreate(rig.d));
         rig.ledger = MemoryLedger.init(std.math.maxInt(u64));
@@ -3981,15 +4025,17 @@ const PoolRig = struct {
         rig.pool = try MemPool.initWithHoldContext(std.testing.allocator, dev, rig.stream, rig.hc);
     }
 
-    /// The next buffer of the pool is `slab` again, or not.
+    /// The next buffer of the pool is `slab` again, or not. Another buffer stays taken, so `slab` is the only free one.
     fn expectReuse(rig: *PoolRig, slab: *Hold, want: bool) !void {
         const next = try rig.pool.acquire(4096);
-        defer rig.pool.release(next);
-        try std.testing.expectEqual(want, next.buf.ownerHold().? == slab);
+        const same = next.buf.ownerHold().? == slab;
+        if (same) rig.pool.release(next) else rig.taken.appendAssumeCapacity(next);
+        try std.testing.expectEqual(want, same);
     }
 
     /// `lost` is a buffer that stays held because nobody could prove that the GPU is done.
     fn deinit(rig: *PoolRig, lost: ?*Hold) !void {
+        for (rig.taken.items) |other| rig.pool.release(other);
         rig.pool.deinit();
         if (lost) |h| try std.testing.expect(h.releaseGpu());
         rig.hc.destroy();
@@ -4000,18 +4046,108 @@ const PoolRig = struct {
     }
 };
 
-test "cuda (#2488): the pool never hands out a buffer right after a fill or a copy into it" {
-    for ([_]bool{ false, true }) |copy| {
+test "cuda (#2488): the pool hands out a buffer after a fill or a copy into it only if the GPU is proven done" {
+    const Proof = enum { wait, deinit, failed_wait, failed_push };
+    for ([_]bool{ false, true }) |copy| for (std.enums.values(Proof)) |proof| {
         var rig: PoolRig = undefined;
         try rig.init();
         const host: [16]u8 = @splat(0);
         const first = try rig.pool.acquire(4096);
         const slab = first.buf.ownerHold().?;
-        if (copy) try copyH2DAsync(rig.stream, first.buf, 0, &host) else try memsetD8(rig.stream, first.buf, 0, 0, host.len);
+        var work = try StreamWork.init(rig.stream);
+        // A second use of the buffer takes no second hold.
+        for (0..2) |_| {
+            if (copy) try work.copyIn(first.buf, 0, &host) else try work.fill(first.buf, 0, 0, host.len);
+        }
+        try std.testing.expectEqual(@as(u32, 1), slab.openCount());
         rig.pool.release(first);
         try rig.expectReuse(slab, false);
-        try rig.deinit(null);
+        try std.testing.expectError(error.Busy, slab.waitForReuse());
+
+        switch (proof) {
+            .wait => try work.wait(),
+            .deinit => {},
+            .failed_wait => FakeDriver.stream_sync_status = 700,
+            .failed_push => FakeDriver.push_status.store(700, .release),
+        }
+        const failed = proof == .failed_wait or proof == .failed_push;
+        if (proof == .wait) try rig.expectReuse(slab, true);
+        work.deinit();
+        FakeDriver.push_status.store(0, .release);
+        try rig.expectReuse(slab, !failed);
+        if (failed) try std.testing.expectError(error.CommandBufferExecutionFailed, slab.waitForReuse());
+        try rig.deinit(if (failed) slab else null);
+    };
+}
+
+test "cuda (#2488): an arena is not reset while a fill into its buffer may run, and its memory outlives it until then" {
+    const Arena = @import("../arena.zig").Arena;
+    const device_facts = @import("../device_facts.zig");
+    var profile: @import("quickdevice").DeviceProfile = .{};
+    defer profile.deinit(std.testing.allocator);
+    try profile.setField(std.testing.allocator, .page_size, 4096, .host);
+    try profile.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try profile.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try device_facts.initForTest(&profile);
+    defer device_facts.deinitForTest(facts);
+    var rig: PoolRig = undefined;
+    try rig.init();
+    var dev = fakeDevice(&vtable, rig.d);
+    dev.info.backend = .cuda;
+    dev.facts = facts;
+    var arena = try Arena.initWithHoldContext(dev, 4096, rig.hc);
+    const live = FakeDriver.device_live;
+    var work = try StreamWork.init(rig.stream);
+    try work.fill(arena.buf, 0, 0, 64);
+    try std.testing.expectError(error.Busy, arena.reset());
+    try std.testing.expectError(error.Busy, arena.restore(arena.mark()));
+    try work.wait();
+    try arena.reset();
+
+    try work.fill(arena.buf, 0, 0, 64);
+    arena.deinit();
+    try std.testing.expectEqual(live, FakeDriver.device_live);
+    work.deinit();
+    try std.testing.expectEqual(live - 1, FakeDriver.device_live);
+    try rig.deinit(null);
+}
+
+test "cuda (#2488): a refused fill or copy keeps its buffer until the next wait, and a full hold puts nothing on the stream" {
+    var rig: PoolRig = undefined;
+    try rig.init();
+    const host: [16]u8 = @splat(0);
+    const first = try rig.pool.acquire(4096);
+    const slab = first.buf.ownerHold().?;
+    var work = try StreamWork.init(rig.stream);
+    for ([_]bool{ false, true }) |copy| {
+        test_driver.setFailAtCall(0);
+        const refused = if (copy) work.copyIn(first.buf, 0, &host) else work.fill(first.buf, 0, 0, host.len);
+        test_driver.setFailAtCall(null);
+        try std.testing.expectError(error.CommandBufferCommitFailed, refused);
+        try std.testing.expectEqual(@as(u32, 1), slab.openCount());
+        try work.wait();
+        try std.testing.expectEqual(@as(u32, 0), slab.openCount());
     }
+
+    for (0..Hold.MAX_FOREIGN) |_| slab.acquireOpen();
+    FakeDriver.clearOps();
+    try std.testing.expectError(error.Busy, work.fill(first.buf, 0, 0, host.len));
+    try std.testing.expectError(error.Busy, work.copyIn(first.buf, 0, &host));
+    try std.testing.expectEqual(@as(usize, 0), FakeDriver.op_log_len);
+    try std.testing.expectEqual(Hold.MAX_FOREIGN, slab.openCount());
+    for (0..Hold.MAX_FOREIGN) |_| slab.releaseOpen();
+
+    // A refused copyFromHost waits itself, so the buffer is free again and the context is not lost.
+    test_driver.setFailAtCall(0);
+    const refused = first.buf.copyFromHost(rig.stream, 0, &host);
+    test_driver.setFailAtCall(null);
+    try std.testing.expectError(error.CommandBufferCommitFailed, refused);
+    try std.testing.expect(!rig.hc.isFaulted());
+
+    work.deinit();
+    rig.pool.release(first);
+    try rig.expectReuse(slab, true);
+    try rig.deinit(null);
 }
 
 test "cuda (#2488): the pool never hands out a buffer again if the wait of copyFromHost or copyToHost failed" {
@@ -4022,8 +4158,12 @@ test "cuda (#2488): the pool never hands out a buffer again if the wait of copyF
         const first = try rig.pool.acquire(4096);
         const slab = first.buf.ownerHold().?;
         FakeDriver.stream_sync_status = 700;
-        const result = if (to_host) first.buf.copyToHost(rig.stream, &host, 0) else first.buf.copyFromHost(rig.stream, 0, &host);
-        try std.testing.expectError(error.CommandBufferExecutionFailed, result);
+        // The second failure takes no second hold.
+        for (0..2) |_| {
+            const result = if (to_host) first.buf.copyToHost(rig.stream, &host, 0) else first.buf.copyFromHost(rig.stream, 0, &host);
+            try std.testing.expectError(error.CommandBufferExecutionFailed, result);
+        }
+        try std.testing.expectEqual(@as(u32, 1), slab.gpuCount());
         rig.pool.release(first);
         try rig.expectReuse(slab, false);
         try std.testing.expectError(error.CommandBufferExecutionFailed, slab.waitForReuse());
@@ -4218,7 +4358,8 @@ test "cuda: every call that puts work on a stream holds the stream's lock, and n
     const cubin = fakeCubin(8);
     const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
     var pinned = try pinOneLaunch(s, k.raw);
-    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev, .pinned = &pinned };
+    var work = try StreamWork.init(fakeStream(&vtable, s));
+    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .work = &work, .event = &ev, .pinned = &pinned };
     FakeDriver.stream_syncs = 0;
 
     var names: [256]u8 = undefined;
@@ -4229,6 +4370,7 @@ test "cuda: every call that puts work on a stream holds the stream's lock, and n
     try std.testing.expectEqualStrings("", broken.buffered());
     try std.testing.expectEqual(@as(u32, 2), FakeDriver.stream_syncs);
 
+    work.deinit();
     pinned.deinit();
     kernelRelease(k.raw);
     ev.deinit();
@@ -4256,7 +4398,8 @@ test "cuda: work of another thread never lands inside a command that is being co
     const cubin = fakeCubin(8);
     const k = try compile(d, .cubin, &cubin, "k_pin", .fast);
     var pinned = try pinOneLaunch(s, k.raw);
-    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev, .pinned = &pinned };
+    var work = try StreamWork.init(fakeStream(&vtable, s));
+    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .work = &work, .event = &ev, .pinned = &pinned };
 
     var names: [256]u8 = undefined;
     var intruders: std.Io.Writer = .fixed(&names);
@@ -4295,6 +4438,7 @@ test "cuda: work of another thread never lands inside a command that is being co
     }
     try std.testing.expectEqualStrings("", intruders.buffered());
 
+    work.deinit();
     pinned.deinit();
     kernelRelease(k.raw);
     ev.deinit();
@@ -4372,7 +4516,7 @@ pub const test_driver = if (builtin.is_test) struct {
     }
 } else struct {};
 
-test "cuda: computeCap, smCount, memsetD8, and test_driver failure-index sweep" {
+test "cuda: computeCap, smCount, StreamWork.fill, and test_driver failure-index sweep" {
     const d1 = try FakeDriver.device();
     const dev1 = fakeDevice(&vtable, d1);
 
@@ -4392,20 +4536,20 @@ test "cuda: computeCap, smCount, memsetD8, and test_driver failure-index sweep" 
     const s1 = fakeStream(&vtable, s1_raw);
     const b1_res = try bufferAlloc(d1, 4096, .device_local);
     const b1 = fakeBuffer(&vtable, b1_res.raw, 4096);
-    const bad_stream = fakeStream(&non_cuda_vt, &dummy_non_cuda);
     const bad_buf = fakeBuffer(&non_cuda_vt, &dummy_non_cuda, 4096);
+    var work1 = try StreamWork.init(s1);
 
-    try memsetD8(s1, b1, 0, 0, 0);
+    try work1.fill(b1, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 0), FakeDriver.memset_calls);
-    try memsetD8(s1, b1, 16, 0xAB, 4080);
+    try work1.fill(b1, 16, 0xAB, 4080);
     try std.testing.expectEqual(@as(u32, 1), FakeDriver.memset_calls);
     try std.testing.expectEqual((try bufferDeviceAddress(b1)) + 16, FakeDriver.last_memset_addr);
     try std.testing.expectEqual(@as(u8, 0xAB), FakeDriver.last_memset_val);
     try std.testing.expectEqual(@as(usize, 4080), FakeDriver.last_memset_len);
     // Out-of-bounds and non-CUDA handle checks
-    try std.testing.expectError(error.InvalidShape, memsetD8(s1, b1, 16, 0, 4081));
-    try std.testing.expectError(error.UnsupportedOperation, memsetD8(bad_stream, b1, 0, 0, 64));
-    try std.testing.expectError(error.UnsupportedOperation, memsetD8(s1, bad_buf, 0, 0, 64));
+    try std.testing.expectError(error.InvalidShape, work1.fill(b1, 16, 0, 4081));
+    try std.testing.expectError(error.UnsupportedOperation, work1.fill(bad_buf, 0, 0, 64));
+    work1.deinit();
 
     // Cross-device ownership check (and verifying second initBackend does NOT wipe live counters)
     test_driver_installed = true;
@@ -4414,7 +4558,9 @@ test "cuda: computeCap, smCount, memsetD8, and test_driver failure-index sweep" 
     const d2 = try init(.{}, &info2);
     const s2_raw = try streamCreate(d2);
     const s2 = fakeStream(&vtable, s2_raw);
-    try std.testing.expectError(error.InvalidShape, memsetD8(s2, b1, 0, 0, 64));
+    var work2 = try StreamWork.init(s2);
+    try std.testing.expectError(error.InvalidShape, work2.fill(b1, 0, 0, 64));
+    work2.deinit();
     try std.testing.expectEqual(@as(i32, 1), FakeDriver.device_live);
     streamRelease(s2_raw);
     deviceRelease(d2);
@@ -4444,7 +4590,10 @@ test "cuda: computeCap, smCount, memsetD8, and test_driver failure-index sweep" 
             const cubin = fakeCubin(16);
             const k = try loadCubin(as(Device, raw), &cubin, "k_sweep");
             errdefer kernelRelease(k.raw);
-            try memsetD8(s, b, 0, 0, 256);
+            var work = try StreamWork.init(s);
+            errdefer work.deinit();
+            try work.fill(b, 0, 0, 256);
+            work.deinit();
             kernelRelease(k.raw);
             reg.deinit();
             ev.deinit();
