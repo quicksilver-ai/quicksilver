@@ -50,6 +50,13 @@ on:
       unit_tests:
         description: Only run the unit tests of quickdevice and quickpack of this commit, on Linux x86_64
         default: ''
+      commands:
+        description: Only run these commands, separated by ";", in a checkout of qpk_ref, on both Linux hosts
+        default: ''
+      build_qpk:
+        description: For commands, first build qpk and quickdevice
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -155,6 +162,40 @@ jobs:
         run: |
           zig build qpk quickdevice -Dprecompile-metal=false -Doptimize=ReleaseFast
           zig-out/bin/qpk --version
+
+  commands:
+    if: inputs.commands
+    name: commands, ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.qpk_ref }}
+      - if: inputs.build_qpk
+        run: |
+          bash scripts/ci/install-zig.sh ${{ matrix.target }}
+      - if: inputs.build_qpk
+        run: zig build qpk quickdevice -Dprecompile-metal=false -Doptimize=ReleaseFast
+      - name: Run each command, also after a red one
+        env:
+          COMMANDS: ${{ inputs.commands }}
+        run: |
+          git rev-parse HEAD
+          red=0
+          IFS=';' read -ra commands <<< "$COMMANDS"
+          for command in "${commands[@]}"; do
+            echo "=== $command"
+            bash -euo pipefail -c "$command" && echo "PASS: $command" || { echo "FAIL: $command"; red=1; }
+          done
+          exit "$red"
 
   source-packages:
     if: inputs.source_packages
@@ -287,7 +328,7 @@ jobs:
         run: python3 scripts/test-qpk-source-install.py --zig "$(command -v zig)" --qpk-version 0.7.4 --notes
 
   source-install:
-    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built && !inputs.library_archives && !inputs.source_packages && !inputs.unit_tests }}
+    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built && !inputs.library_archives && !inputs.source_packages && !inputs.unit_tests && !inputs.commands }}
     name: ${{ matrix.packages }} packages
     runs-on: ubuntu-24.04
     timeout-minutes: 90
