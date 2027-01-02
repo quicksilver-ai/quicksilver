@@ -111,8 +111,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "rollback" },
                 .name = "NoPreviousInstallation",
-                .count = 2,
-                .reason = "emits domain NoPreviousInstallation when live store, rollback slot, or lockfile is absent",
+                .count = 1,
+                .reason = "emits domain NoPreviousInstallation when no slot is named",
                 .remover = "none: domain absent error producer",
             },
             .{
@@ -937,13 +937,6 @@ pub const rows = [_]Row{
                 .remover = "none: optional version metadata extraction",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "hashPriorLiveStoreOptional" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "returns null when prior live store is unreadable so a clean-walk install can replace a broken store without recording an invalid rollback digest",
-                .remover = "none: clean-walk rollback digest fallback",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "isBoundedVersionRange" },
                 .name = "catch",
                 .count = 1,
@@ -1000,13 +993,6 @@ pub const rows = [_]Row{
                 .remover = "none: multi-section verification probe",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "completeGenerationDigest" },
-                .name = "switch_arm",
-                .count = 3,
-                .reason = "returns null for a store that is absent or damaged, after a message that names the damage",
-                .remover = "none: predicate for a complete generation",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "recoverProject" },
                 .name = "switch_arm",
                 .count = 1,
@@ -1059,8 +1045,29 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "displaced" },
                 .name = "switch_arm",
                 .count = 1,
-                .reason = "an install repairs a damaged store whose pointer is broken, so the new store starts without a pointer",
+                .reason = "an install replaces a store that is damaged or too old, and names the reason; the pointer then goes to an older slot",
                 .remover = "none: repair by a new install",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "firstFit" },
+                .name = "switch_arm",
+                .count = 3,
+                .reason = "a broken pointer or a slot that is no folder ends the chain; a slot that is damaged or too old is named and passed over",
+                .remover = "none: search for the slot of a rollback",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "inspect" },
+                .name = "switch_arm",
+                .count = 3,
+                .reason = "gc names a slot with a broken pointer or an old form and keeps it, and a damaged slot is removed if nothing leads to it",
+                .remover = "none: state of a slot for gc",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "pinsFit" },
+                .name = "catch",
+                .count = 1,
+                .reason = "predicate for pins in the present form; reading the lock refuses a pin with a bad form before",
+                .remover = "none: predicate",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "collect" },

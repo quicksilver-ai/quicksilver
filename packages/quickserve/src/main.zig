@@ -45,6 +45,42 @@ fn runQpkInstallWeight(
     }
 }
 
+const QPK_VERSION_TIMEOUT_S = 10;
+
+fn readQpkVersion(allocator: std.mem.Allocator, io: std.Io) anyerror!qs.recipes.QpkVersionOutput {
+    const qpk_exe = try qs.diag.findSiblingExeAlloc(allocator, g_argv0, "qpk");
+    errdefer allocator.free(qpk_exe);
+
+    // qpk prints its version on stderr.
+    var qpk = try Program.start(io, .work, .{
+        .argv = &.{ qpk_exe, "--version" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .pipe,
+    });
+    defer qpk.deinit();
+    const deadline = qpk.now() + QPK_VERSION_TIMEOUT_S * std.time.ns_per_s;
+    const stderr = qpk.process.stderr.?.handle;
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const left_ms = @divTrunc(deadline - qpk.now(), std.time.ns_per_ms);
+        if (left_ms <= 0) return error.QpkVersionFailed;
+        var fds: [2]std.posix.pollfd = undefined;
+        fds[0] = .{ .fd = stderr, .events = std.posix.POLL.IN, .revents = 0 };
+        if (qpk.poll(&fds, left_ms) == 0) continue;
+        const n = try std.posix.read(stderr, buf[len..]);
+        if (n == 0) break;
+        len += n;
+    }
+    const term = qpk.wait(deadline) catch return error.QpkVersionFailed;
+    switch (term) {
+        .exited => |code| if (code != 0) return error.QpkVersionFailed,
+        else => return error.QpkVersionFailed,
+    }
+    return .{ .exe = qpk_exe, .answer = try allocator.dupe(u8, buf[0..len]) };
+}
+
 fn leafRecipeLabel(resolved: *const qs.recipes.ResolvedServe) ?[]const u8 {
     if (resolved.chain.len == 0) return null;
     return resolved.chain[resolved.chain.len - 1].name;
@@ -247,6 +283,7 @@ pub fn main(init: std.process.Init) !void {
                     .defaults_json = show_args.defaults,
                 },
                 .picker = null,
+                .no_engine_package = backend_res.is_builtin_engine and !show_args.engine_set,
             }, &rdiag) catch |err| {
                 std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
                 std.process.exit(1);
@@ -573,6 +610,7 @@ pub fn main(init: std.process.Init) !void {
                     .defaults_json = parsed.defaults,
                 },
                 .picker = picker_io,
+                .no_engine_package = backend_res.is_builtin_engine and !parsed.engine_set,
             }, &rdiag) catch |err| {
                 if (err == error.EndOfStream) {
                     std.debug.print("qsrv: {s}\n", .{rdiag.message()});
@@ -637,6 +675,7 @@ pub fn main(init: std.process.Init) !void {
                 .endpoint = backend_res.resolution.backend,
                 .picker = picker_io,
                 .install_weight_fn = runQpkInstallWeight,
+                .qpk_version_fn = readQpkVersion,
             }, &model_diag) catch |err| {
                 if (model_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{model_diag.message()});
@@ -850,8 +889,8 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
 
-            if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |cap_verdict| {
-                std.debug.print("qsrv: resolved sampling defaults require unsupported engine capability: {s}\n", .{cap_verdict.whySlice()});
+            if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |refused| {
+                std.debug.print("qsrv: the sampling defaults (from --defaults, the recipe or generation_config.json) are refused: {s}\n", .{refused.message});
                 std.process.exit(1);
             }
 
@@ -876,25 +915,31 @@ pub fn main(init: std.process.Init) !void {
             // Async-signal-safe self-pipe triggers `server.stop()` from a normal thread context.
             var pipe_fds: [2]std.posix.fd_t = .{ -1, -1 };
             var watcher_thread: ?std.Thread = null;
-            if (@hasDecl(std.posix, "sigaction") and std.c.pipe(&pipe_fds) == 0) {
+            if (@hasDecl(std.posix, "sigaction")) {
+                const pipe_rc = std.c.pipe(&pipe_fds);
+                if (pipe_rc != 0) {
+                    std.debug.print("qsrv: cannot set up the stop signals: pipe failed ({t}); without them SIGINT and SIGTERM end qsrv at once, with no drain. If the open-file limit is reached, raise it (ulimit -n).\n", .{std.posix.errno(pipe_rc)});
+                    std.process.exit(1);
+                }
                 g_sig_count.store(0, .release);
                 g_sig_write_fd.store(pipe_fds[1], .release);
-                watcher_thread = std.Thread.spawn(.{}, signalWatcherMain, .{ pipe_fds[0], &server }) catch null;
-                if (watcher_thread != null) {
-                    const stop_limit: std.posix.Sigaction = .{
-                        .handler = .{ .handler = handleStopLimit },
-                        .mask = std.posix.sigemptyset(),
-                        .flags = 0,
-                    };
-                    std.posix.sigaction(std.posix.SIG.ALRM, &stop_limit, null);
-                    const sa: std.posix.Sigaction = .{
-                        .handler = .{ .handler = handleSignal },
-                        .mask = std.posix.sigemptyset(),
-                        .flags = 0,
-                    };
-                    std.posix.sigaction(std.posix.SIG.INT, &sa, null);
-                    std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
-                }
+                watcher_thread = std.Thread.spawn(.{}, signalWatcherMain, .{ pipe_fds[0], &server }) catch |err| {
+                    std.debug.print("qsrv: cannot set up the stop signals: cannot start their thread ({s}); without them SIGINT and SIGTERM end qsrv at once, with no drain\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                const stop_limit: std.posix.Sigaction = .{
+                    .handler = .{ .handler = handleStopLimit },
+                    .mask = std.posix.sigemptyset(),
+                    .flags = 0,
+                };
+                std.posix.sigaction(std.posix.SIG.ALRM, &stop_limit, null);
+                const sa: std.posix.Sigaction = .{
+                    .handler = .{ .handler = handleSignal },
+                    .mask = std.posix.sigemptyset(),
+                    .flags = 0,
+                };
+                std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+                std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
             }
             defer {
                 g_sig_write_fd.store(-1, .release);

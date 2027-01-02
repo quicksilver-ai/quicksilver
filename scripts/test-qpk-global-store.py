@@ -27,7 +27,7 @@ Verifies:
   9. `qpk store path` and `qpk store gc [--dry-run] [--all]` sweep orphan `.staging/` dirs,
      retain entries referenced by CWD + `$QUICKPACK_HOME/global/`, and remove everything on `--all`.
  10. Lockfile v4 -> v5 policy matrix:
-     - `verify`, `install --frozen`, `run`, `rollback` refuse v4 with migration hint;
+     - `verify`, `install --frozen`, `run` refuse v4 with migration hint, and no rollback leads to it;
      - `list`, `tree` allow v4;
      - `lock` and `install` rewrite v4 -> v5 and print a one-line migration notice.
  11. Concurrent `qpk install` + `qpk store gc` under `flock` complete cleanly with zero
@@ -624,8 +624,12 @@ def main() -> int:
         assert "\nversion: 5\n" in v5_mig
         # The v4 lock had a built package, so the section keeps builds (#1801).
         assert "\n    build_mode: build\n" in v5_mig and "\n        built: true\n" in v5_mig, v5_mig
-        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
+        r_new = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
+        assert "will not go back to the version that is replaced now: an older qpk wrote its lock" in r_new.stderr, r_new.stderr
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_v4, env)
+        # The v4 installation was the only older one.
+        r_back = run_qpk(qpk, ["rollback"], proj_v4, env, check=False)
+        assert r_back.returncode != 0 and "NoPreviousInstallation" in r_back.stderr, r_back.stderr
         print("PASS 10: Lockfile v4 -> v5 refusal, read-only allow, and rewrite migration notice")
 
         # ── 11. Concurrent `qpk install` + `qpk store gc` under flock ──
@@ -1380,6 +1384,23 @@ def main() -> int:
             left = [p for p in proj_deep.joinpath(".qpk-history").iterdir() if p.name.startswith((".trash-", ".tmp-"))]
             assert not left, (case, left)
         print("PASS 22: a package with 64 levels of folders installs and goes away again")
+
+        # ── 23. A package with a file that its owner may not write is not stored, and the install says so ──
+        fixed_pkg = root / "pkg-read-only-file"
+        fixed_pkg.mkdir()
+        (fixed_pkg / "LICENSE").write_text(MIT_LICENSE)
+        (fixed_pkg / "fixed.txt").write_text("fixed\n")
+        (fixed_pkg / "fixed.txt").chmod(0o444)
+        fixed_home = root / "home-read-only-file"
+        proj_fixed = root / "proj-read-only-file"
+        write_project_manifest(proj_fixed, "read-only-file-app", fixed_pkg)
+        r_fixed = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_fixed, make_env(fixed_home))
+        note = ("qpk: note: 'demobuild' was not put into the shared store: it has a file or folder that its owner may not write, "
+                "so an install with --offline cannot take it from there\n")
+        assert r_fixed.stderr.count(note) == 1, r_fixed.stderr
+        fixed_bucket = fixed_home / "store" / "src"
+        assert not fixed_bucket.exists() or not any(fixed_bucket.iterdir()), list(fixed_bucket.iterdir())
+        print("PASS 23: a package that the shared store cannot keep is named")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0

@@ -1,6 +1,6 @@
 .{
     .name = .quicktok,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0xcd3b9dd2ff9e93ce,
     .minimum_zig_version = "0.17.1",
     .paths = .{

@@ -10,7 +10,8 @@ entrypoints:
   default:
     library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
-    build: zig build -Doptimize=ReleaseFast
+    # Only the shared library: qpk refuses a built file that the package does not declare.
+    build: zig build shared -Doptimize=ReleaseFast
 
 scripts:
   test: zig build test
