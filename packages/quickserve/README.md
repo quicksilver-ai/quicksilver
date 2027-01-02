@@ -142,7 +142,7 @@ Describe the format in your prompt too. `qsrv` does not show the schema to the m
 
 `qsrv` never ignores a part of the schema that it cannot enforce. It answers with status 400 and names the part. Today these are, for example, `pattern`, `format`, `minimum`, `maximum`, `allOf`, and a union of two objects. A value that can also be `null` works. The [quickgrammar README](../quickgrammar/README.md#which-schemas-work) has the whole list.
 
-The thinking of the model is free text, and the JSON starts after it. If the answer reaches `max_tokens`, the JSON is cut off and `finish_reason` is `length`. `tools` together with JSON output is refused.
+The thinking of the model is free text, and the JSON starts after it. If the answer reaches `max_tokens`, the JSON is cut off and `finish_reason` is `length`. One of your `stop` strings can cut it off too. `tools` together with JSON output is refused.
 
 ### Compare two models
 

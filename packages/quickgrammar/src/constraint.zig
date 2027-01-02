@@ -38,10 +38,8 @@ pub const Schema = struct {
             },
         };
         defer json.deinit();
-        try schema_check.checkKeywords(json.value, detail);
-
         detail.set("the schema is not valid", .{});
-        var parsed = json_schema.parseExplained(gpa, json.value, detail) catch |err| return switch (err) {
+        var parsed = json_schema.parseChecked(gpa, json.value, detail, schema_check.checkKeywords) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidSchema, error.UnsupportedConstruct => error.SchemaRefused,
         };
@@ -228,7 +226,14 @@ test "a part that is not enforced is refused by name" {
         .{ "{\"allOf\":[{\"type\":\"string\"}]}", "'allOf' is not supported" },
         .{ "{\"type\":\"array\",\"uniqueItems\":true}", "'uniqueItems' is not supported" },
         .{ "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"not\":{}}}}}", "'not' is not supported" },
-        .{ "{\"$defs\":{\"A\":{\"multipleOf\":2}},\"type\":\"string\"}", "'multipleOf' is not supported" },
+        .{ "{\"$defs\":{\"A\":{\"multipleOf\":2}},\"$ref\":\"#/$defs/A\"}", "'multipleOf' is not supported" },
+        .{ "{\"$ref\":5}", "'$ref' must be a string" },
+        .{ "{\"$ref\":{},\"$defs\":{\"A\":{\"type\":\"string\"}}}", "'$ref' must be a string" },
+        // A `$ref` can lead to a place that is no schema by itself, and through several places.
+        .{ "{\"$ref\":\"#/default\",\"default\":{\"type\":\"string\",\"pattern\":\"a+\"}}", "'pattern' is not supported" },
+        .{ "{\"$ref\":\"#/default\",\"default\":{\"$ref\":5}}", "'$ref' must be a string" },
+        .{ "{\"$ref\":\"#/default\",\"default\":{\"$ref\":\"#/examples\",\"minLength\":3},\"examples\":{\"type\":\"string\"}}", "'minLength' beside '$ref' is not supported" },
+        .{ "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/properties\"}}}", "'a' is not supported" },
         .{ "{\"$ref\":\"#/$defs/A\",\"maxLength\":3,\"$defs\":{\"A\":{\"type\":\"string\"}}}", "'maxLength' beside '$ref' is not supported" },
         .{ "{\"anyOf\":[{\"type\":\"null\"}],\"type\":\"string\"}", "'type' beside 'anyOf' is not supported" },
         .{ "{\"properties\":{\"a\":{\"type\":\"string\"}}}", "'properties' without 'type' is not supported" },
@@ -241,12 +246,20 @@ test "a part that is not enforced is refused by name" {
         .{ "{\"anyOf\":[{\"anyOf\":[{\"type\":\"null\"}]},{\"type\":\"string\"}]}", "a union inside a union" },
         .{ "{\"$defs\":{\"A\":{\"anyOf\":[{\"$ref\":\"#/$defs/A\"}]}},\"$ref\":\"#/$defs/A\"}", "nesting deeper than 64" },
         .{ "{\"$defs\":{\"A\":{\"anyOf\":[{\"$ref\":\"#/$defs/A\"},{\"type\":\"null\"}]}},\"$ref\":\"#/$defs/A\"}", "a union inside a union" },
-        .{ "{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}", "a schema must be an object or a boolean" },
+        .{ "{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}", "tuple form" },
+        .{ "{\"type\":\"object\",\"properties\":{\"a\":5}}", "a schema must be an object or a boolean" },
         .{ "{\"type\":\"text\"}", "type 'text' is not supported" },
         .{ "false", "no value conforms" },
         .{ "{\"type\":", "not valid JSON" },
     };
     for (cases) |case| try expectRefused(case[0], case[1]);
+}
+
+test "a definition that no $ref reads does not count, and a $ref may name any schema of the text" {
+    try parseAndFree(std.testing.allocator, "{\"$defs\":{\"A\":{\"multipleOf\":2}},\"type\":\"string\"}");
+    try parseAndFree(std.testing.allocator,
+        \\{"type":"object","properties":{"a":{"type":"string","maxLength":3},"b":{"$ref":"#/properties/a"}}}
+    );
 }
 
 test "a schema of a hostile client is refused within the limits" {

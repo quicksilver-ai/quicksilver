@@ -10,7 +10,7 @@ It works on the CPU and knows no model. Your engine applies the result to its lo
 
 ## Install with qpk
 
-quickgrammar has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `quickgrammar` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Use
 
@@ -40,6 +40,8 @@ Three rules differ from what you may expect:
 - An object without `additionalProperties` allows no other properties.
 - An object needs `properties` or `additionalProperties`.
 - Beside `$ref`, `anyOf` or `oneOf`, only `$defs`, `definitions` and the parts without effect are allowed.
+
+A definition counts only if a `$ref` uses it.
 
 A schema may have 64 KB of text, 64 levels and 4096 parts.
 

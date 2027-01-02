@@ -71,8 +71,7 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | Package | With `qpk` today |
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
-| quickgrammar | It has no release yet. Use a copy of this repository. |
-| mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
+| mlx_stock_metal, op_contract, qs_nonfinite, quickbatch, quickdraft, quickformats, quickgrammar, quickllm, quickmlx, quickquant, quicktok, quickweights, quicksilver-core, quickgroup-catalog, quickgroup-llm-host, quickgroup-ops-host, the kernel groups | Works. [Name the package in `quickpack.yaml`](#name-a-package-in-quickpackyaml). |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |

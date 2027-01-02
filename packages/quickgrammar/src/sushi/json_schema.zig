@@ -128,13 +128,21 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) ParseError!Schema {
 
 /// `parse`, naming in `detail` the construct that failed it.
 pub fn parseExplained(gpa: std.mem.Allocator, value: std.json.Value, detail: ?*Detail) ParseError!Schema {
+    return parseChecked(gpa, value, detail, null);
+}
+
+/// Called on each object that is read as a schema, before anything is taken from it.
+pub const Check = *const fn (std.json.ObjectMap, *Detail) error{SchemaRefused}!void;
+
+/// `parseExplained`, where `check` may refuse a schema too. That is an `UnsupportedConstruct`.
+pub fn parseChecked(gpa: std.mem.Allocator, value: std.json.Value, detail: ?*Detail, check: ?Check) ParseError!Schema {
     var schema: Schema = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
         .root = undefined,
     };
     errdefer schema.arena.deinit();
 
-    var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value, .detail = detail };
+    var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value, .detail = detail, .check = check };
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#", 0);
     try resolveDeferredEnums(&ctx);
@@ -166,7 +174,14 @@ const Ctx = struct {
     hit_unsettled: bool = false,
     budget: SchemaVisitBudget = .{},
     detail: ?*Detail = null,
+    check: ?Check = null,
     relaxed: ?[]const u8 = null,
+
+    fn checkObject(self: *Ctx, obj: std.json.ObjectMap) ParseError!void {
+        const check = self.check orelse return;
+        var unread: Detail = .{};
+        check(obj, self.detail orelse &unread) catch return error.UnsupportedConstruct;
+    }
 
     fn allocNode(self: *Ctx, val: Node) ParseError!*Node {
         const node = try self.arena.create(Node);
@@ -362,6 +377,7 @@ fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
     while (target == .object) : (hops += 1) {
         const next = target.object.get("$ref") orelse break;
         if (next != .string) break;
+        try ctx.checkObject(target.object);
         if (hops == 16) return ctx.relax("$ref '{s}' never reaches a schema", .{clip(ref)});
         cur_ref = next.string;
         if (ctx.refs.get(cur_ref)) |existing| {
@@ -421,6 +437,7 @@ fn parseNode(ctx: *Ctx, value: std.json.Value, depth: usize) ParseError!*const N
     if (value == .bool) return ctx.allocNode(.{ .kind = if (value.bool) .any else .never });
     if (value != .object) return ctx.invalid("a schema must be an object or a boolean", .{});
     const obj = value.object;
+    try ctx.checkObject(obj);
 
     if (obj.get("$ref")) |r| {
         if (r == .string) return parseRef(ctx, r.string, depth);
