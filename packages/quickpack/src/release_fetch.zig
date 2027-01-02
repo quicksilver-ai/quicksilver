@@ -129,6 +129,8 @@ pub const PrebuiltHost = struct {
     os: []const u8 = "",
     arch: []const u8 = "",
     os_version: []const u8 = "",
+    /// Null if it is not known. Then no archive with `min_cpu` matches.
+    x86_level: ?X86Level = null,
     backend: []const u8 = "",
     gpu_family: []const u8 = "",
     pkg_kind: ?manifest.DepKind = null,
@@ -153,6 +155,7 @@ pub const PrebuiltHost = struct {
             .os = triple.os,
             .arch = triple.arch,
             .os_version = profile.os_version,
+            .x86_level = hostX86Level(),
             .backend = triple.backend,
             .gpu_family = profile.gpu_family,
             .device_profile = profile,
@@ -169,6 +172,22 @@ pub const PrebuiltHost = struct {
     }
 };
 
+pub const X86Level = quickdevice.cpu_level.X86Level;
+
+/// The level of this computer. Only the test executable `fault_cli.zig` can set another one.
+fn hostX86Level() ?X86Level {
+    const root = @import("root");
+    if (@hasDecl(root, "x86Level")) return root.x86Level();
+    return quickdevice.cpu_level.host();
+}
+
+/// The value of `min_cpu`, or null for one that `qpk` does not know. `x86_64` is none: every processor has it.
+pub fn parseMinCpu(value: std.json.Value) ?X86Level {
+    if (value != .string) return null;
+    const level = std.meta.stringToEnum(X86Level, value.string) orelse return null;
+    return if (level == .x86_64) null else level;
+}
+
 pub const MetadataAsset = struct {
     name: []u8,
     sha256: [64]u8,
@@ -176,6 +195,7 @@ pub const MetadataAsset = struct {
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
+    min_cpu: ?X86Level = null,
     backend: ?[]u8 = null,
     /// `"library": "default"`: the archive holds `entrypoints.default.library`, which no backend needs. A qpk
     /// that does not know the key takes the source archive.
@@ -204,21 +224,27 @@ pub const MetadataAsset = struct {
     /// `binaries`), unparseable versions, or unattested hardware features render the asset
     /// non-matching (fail-closed -> falls back to source build).
     pub fn matchesHost(self: *const MetadataAsset, host: PrebuiltHost) bool {
-        return self.matchesExceptOsVersion(host) and (self.min_os == null or self.compareHostOs(host) != .lt);
+        return self.fit(host) == .fits;
     }
 
-    /// True if only the host's macOS version is too old for this asset.
-    fn needsNewerMacos(self: *const MetadataAsset, host: PrebuiltHost) bool {
-        return self.matchesExceptOsVersion(host) and self.min_os != null and self.compareHostOs(host) == .lt;
+    const Fit = enum { fits, macos_too_old, processor_too_old, other_machine };
+
+    /// `macos_too_old` and `processor_too_old` are only for an asset that fits in everything else but the minimums.
+    fn fit(self: *const MetadataAsset, host: PrebuiltHost) Fit {
+        if (!self.matchesExceptMinimums(host)) return .other_machine;
+        if (self.min_os) |min_os| {
+            // `matchesExceptMinimums` checked that both parse.
+            const host_v = binary_inspect.parseVersion(host.os_version).?;
+            if (binary_inspect.compareVersion(host_v, binary_inspect.parseVersion(min_os).?) == .lt) return .macos_too_old;
+        }
+        if (self.min_cpu) |min_cpu| {
+            const level = host.x86_level orelse return .other_machine;
+            if (@backingInt(level) < @backingInt(min_cpu)) return .processor_too_old;
+        }
+        return .fits;
     }
 
-    /// Compares the host's macOS version with `min_os`; `matchesExceptOsVersion` checked that both parse.
-    fn compareHostOs(self: *const MetadataAsset, host: PrebuiltHost) std.math.Order {
-        const host_v = binary_inspect.parseVersion(host.os_version).?;
-        return binary_inspect.compareVersion(host_v, binary_inspect.parseVersion(self.min_os.?).?);
-    }
-
-    fn matchesExceptOsVersion(self: *const MetadataAsset, host: PrebuiltHost) bool {
+    fn matchesExceptMinimums(self: *const MetadataAsset, host: PrebuiltHost) bool {
         if (!self.is_prebuilt) return false;
         if (self.has_unknown_constraint) return false;
         const os_s = self.os orelse return false;
@@ -235,6 +261,7 @@ pub const MetadataAsset = struct {
         } else if (self.min_os != null) {
             return false;
         }
+        if (self.min_cpu != null and !std.mem.eql(u8, arch_s, "x86_64")) return false;
 
         // backend: when specified, must match active backend (exact or `<backend>-*` prefix).
         if (self.backend) |want_b| {
@@ -527,13 +554,20 @@ pub const ReleaseMetadata = struct {
         }
         const src = self.findSourceArchive() orelse return null;
         var needed_os: ?[]const u8 = null;
-        for (self.assets.items) |*as| {
-            if (as.needsNewerMacos(host)) needed_os = minVersionStr(needed_os, as.min_os);
-        }
+        var needed_cpu: ?X86Level = null;
+        for (self.assets.items) |*as| switch (as.fit(host)) {
+            .macos_too_old => needed_os = minVersionStr(needed_os, as.min_os),
+            .processor_too_old => if (needed_cpu == null or @backingInt(as.min_cpu.?) < @backingInt(needed_cpu.?)) {
+                needed_cpu = as.min_cpu;
+            },
+            .fits, .other_machine => {},
+        };
         return .{
             .asset = src,
             .selection_note = if (needed_os) |v|
                 try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): using the source archive", .{ v, host.os_version })
+            else if (needed_cpu) |level|
+                try std.fmt.allocPrint(a, "ready-built package needs an {t} processor (this machine has {t}): using the source archive", .{ level, host.x86_level.? })
             else
                 try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
@@ -1682,6 +1716,11 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
                         continue;
                     }
                     ma.min_os = try a.dupe(u8, v.string);
+                } else if (std.mem.eql(u8, k, "min_cpu")) {
+                    ma.min_cpu = parseMinCpu(v) orelse {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    };
                 } else if (std.mem.eql(u8, k, "backend")) {
                     if (v != .string or v.string.len == 0) {
                         ma.has_unknown_constraint = true;
@@ -3977,6 +4016,47 @@ test "a library that no backend needs: release.json" {
         defer choice.deinit(a);
         try std.testing.expectEqual(ready_built, choice.asset.is_prebuilt);
         if (ready_built) try std.testing.expect(choice.asset.library_default);
+    }
+}
+
+test "min_cpu: a computer below the level takes the source, and qpk says why" {
+    const a = std.testing.allocator;
+    const text =
+        \\{{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","assets":[
+        \\  {{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}},
+        \\  {{"name":"demo-0.1.0-linux-{s}.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"linux","arch":"{s}",{s}"binaries":[{{"path":"zig-out/bin/demo","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}}]}}
+        \\]}}
+    ;
+    const v3 = "\"min_cpu\":\"x86_64_v3\",";
+    const ready_built = "ready-built for linux-x86_64";
+    const Case = struct { arch: []const u8 = "x86_64", key: []const u8, level: ?X86Level, note: []const u8 };
+    for ([_]Case{
+        .{ .key = v3, .level = .x86_64, .note = "ready-built package needs an x86_64_v3 processor (this machine has x86_64): using the source archive" },
+        .{ .key = v3, .level = .x86_64_v2, .note = "ready-built package needs an x86_64_v3 processor (this machine has x86_64_v2): using the source archive" },
+        .{ .key = v3, .level = .x86_64_v3, .note = ready_built },
+        .{ .key = v3, .level = .x86_64_v4, .note = ready_built },
+        .{ .key = v3, .level = null, .note = SOURCE_FALLBACK_NO_MATCH_NOTE },
+        .{ .key = "", .level = .x86_64, .note = ready_built },
+        .{ .key = "", .level = null, .note = ready_built },
+        .{ .key = "\"min_cpu\":\"x86_64\",", .level = .x86_64_v4, .note = SOURCE_FALLBACK_NO_MATCH_NOTE },
+        .{ .key = "\"min_cpu\":\"x86_64_v5\",", .level = .x86_64_v4, .note = SOURCE_FALLBACK_NO_MATCH_NOTE },
+        .{ .key = "\"min_cpu\":3,", .level = .x86_64_v4, .note = SOURCE_FALLBACK_NO_MATCH_NOTE },
+        .{ .arch = "arm64", .key = v3, .level = .x86_64_v4, .note = SOURCE_FALLBACK_NO_MATCH_NOTE },
+    }) |case| {
+        const json = try std.fmt.allocPrint(a, text, .{ case.arch, case.arch, case.key });
+        defer a.free(json);
+        var meta = try parseReleaseMetadataJsonAlloc(a, json);
+        defer meta.deinit(a);
+        const host: PrebuiltHost = .{ .os = "linux", .arch = case.arch, .x86_level = case.level, .backend = "cpu", .pkg_kind = .lib };
+        var choice = (try meta.selectArchiveForHost(a, host, false)).?;
+        defer choice.deinit(a);
+        // A replay of the default lock, which names no archive, does the same.
+        var replay = (try meta.selectLockedArchiveForHost(a, null, "demo", host, false)).?;
+        defer replay.deinit(a);
+        for ([_]*const ArchiveChoice{ &choice, &replay }) |taken| {
+            try std.testing.expectEqualStrings(case.note, taken.selection_note);
+            try std.testing.expectEqual(std.mem.eql(u8, case.note, ready_built), taken.asset.is_prebuilt);
+        }
     }
 }
 
