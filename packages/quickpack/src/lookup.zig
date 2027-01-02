@@ -315,7 +315,7 @@ fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
 
     return lock_reader.parseBytes(a, text, .{
         .command = "",
-        .scope = null,
+        .invocation = .{ .scope = null },
         .missing = .refuse,
         .legacy_v1 = .refuse,
         .earlier_v4 = .refuse,
@@ -332,7 +332,7 @@ fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
 fn readLockIfPresent(a: Allocator, proj_dir: *const store.Dir) LookupError!lock_reader.Read {
     return lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
         .command = "",
-        .scope = null,
+        .invocation = .{ .scope = null },
         .missing = .empty,
         .legacy_v1 = .refuse,
         .earlier_v4 = .refuse,
@@ -964,7 +964,7 @@ pub fn checkLock(
 
                 if (sec.resolution == null) return error.ResolutionDrift;
                 for (sec.entries.items) |*e| {
-                    _ = lock_reader.requirePin(e, null) catch return error.LockfileMalformed;
+                    _ = lock_reader.requirePin(e, .{ .scope = null }) catch return error.LockfileMalformed;
                 }
 
                 const match_opt = sec.checkFingerprintInDir(alloc, &m, proj_dir.fd, null) catch |err| switch (err) {

@@ -77,7 +77,7 @@ fn changed(a: Allocator, next: ?Next) ![]const Package {
     };
     const read = try lock_reader.read(a, installed.fd, store.LOCK_NAME, store.STORE_LOCK_DISPLAY_PATH, .{
         .command = "",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,
@@ -191,7 +191,7 @@ test "error-path: changed, findUsers" {
             const a = arena.allocator();
             var fd = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
             defer fd.close();
-            const read = try lock_reader.read(a, fd.fd, store.STORE_LOCK_DISPLAY_PATH, "", .{ .command = "", .scope = process_scope.get(), .missing = .empty, .legacy_v1 = .refuse });
+            const read = try lock_reader.read(a, fd.fd, store.STORE_LOCK_DISPLAY_PATH, "", .{ .command = "", .invocation = process_scope.invocation(), .missing = .empty, .legacy_v1 = .refuse });
             const sec = &read.lock.sections.items[0];
             const entries = sec.entries.items;
             try std.testing.expectEqual(@as(usize, 3), entries.len);

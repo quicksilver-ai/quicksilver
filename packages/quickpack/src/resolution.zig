@@ -101,7 +101,7 @@ pub fn checkFingerprintInDir(
     project_fd: fsopen.Fd,
 ) !FingerprintMatch {
     const a = lf.allocator;
-    try lock_reader.requireCurrentVersion(lf, command, manifest.LOCK_FILE, process_scope.get());
+    try lock_reader.requireCurrentVersion(lf, command, manifest.LOCK_FILE, process_scope.invocation());
 
     const sec = lf.sectionFor(triple) orelse {
         std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f}\n", .{
@@ -125,7 +125,7 @@ pub fn checkFingerprintInDir(
         return error.AddressHoldsLogin;
     }
     for (sec.entries.items) |*e| {
-        _ = try lock_reader.requirePin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.invocation());
     }
 
     if (try sec.checkFingerprintInDir(a, m, project_fd, fixed_builds)) |hit| {
@@ -200,7 +200,7 @@ pub fn fitsProject(a: Allocator, sec: *const manifest.LockSection, m: *manifest.
 pub fn isInstalled(a: Allocator, project_fd: fsopen.Fd,sec: *const manifest.LockSection) !bool {
     var installed = lock_reader.read(a, project_fd, store.STORE_LOCK_DISPLAY_PATH, "", .{
         .command = "",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .empty,
         .legacy_v1 = .refuse,
     }) catch |err| switch (err) {
@@ -763,7 +763,7 @@ pub fn preflightProject(
     project_fd: fsopen.Fd,
 ) !void {
     const a = lf.allocator;
-    try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE, process_scope.get());
+    try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE, process_scope.invocation());
     const locked = sec.resolution orelse {
         std.debug.print("qpk: lock section '{s}' has an incomplete resolution (partial install); run a full {f} to complete it\n", .{ sec.key, process_scope.here(&.{.{ .id = .install }}).bare() });
         return error.IncompleteResolution;
@@ -794,7 +794,7 @@ pub fn preflightProject(
         if (!std.mem.eql(u8, &want_key, &entry_key)) return error.UnboundEdge;
     }
     for (sec.entries.items) |*e| {
-        _ = try lock_reader.requirePin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.invocation());
         for (e.projectPatches()) |patch| {
             const outcome = try patchsrc.verifyLockedPatch(a, project_fd, patch.path, patch.sha256);
             if (outcome != .ok) {

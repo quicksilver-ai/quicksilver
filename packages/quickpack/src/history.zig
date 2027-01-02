@@ -138,7 +138,7 @@ fn damaged(a: Allocator, why: *[]const u8, what: []const u8, err: anyerror) Refu
 /// The lock inside `store`, or null if it has none. With an error other than `OutOfMemory`, `why` is the
 /// reason; the same is true for the functions below.
 fn ownLock(a: Allocator, store: []const u8, why: *[]const u8) Refusal!?lock_reader.Read {
-    const read = lock_reader.read(a, fsopen.CWD, try child(a, store, lock_name), "", lock_reader.policyFor(.rollback, process_scope.get())) catch |err| {
+    const read = lock_reader.read(a, fsopen.CWD, try child(a, store, lock_name), "", lock_reader.policyFor(.rollback, process_scope.invocation())) catch |err| {
         if (err != error.LegacyLockfile and err != error.LockFromEarlierQpk) return damaged(a, why, "its " ++ lock_name ++ " cannot be read", err);
         why.* = "an older qpk wrote its lock";
         return error.PreviousTooOld;

@@ -254,7 +254,7 @@ pub fn buildTargetChoicePlan(
     }
 
     // (a) Project lockfile sections for `backend` (through single-owner `lock_reader`).
-    var lock_res = try lock_reader.read(allocator, project_dir_fd, "quickpack.lock", "quickpack.lock", lock_reader.policyFor(.lock, process_scope.get()));
+    var lock_res = try lock_reader.read(allocator, project_dir_fd, "quickpack.lock", "quickpack.lock", lock_reader.policyFor(.lock, process_scope.invocation()));
     defer lock_res.deinit(allocator);
     if (lock_res.wasPresent()) {
         const secs = try lock_res.lock.sectionsForBackend(allocator, backend);
@@ -616,6 +616,11 @@ pub fn resolveTargetContext(
 
     var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, target_env.home, m_opt);
     errdefer probe.deinit(allocator);
+    // A device on the command line, or a backend that this computer does not have (#2090).
+    const listed = for (probe.endpoints.items) |ep| {
+        if (std.mem.eql(u8, ep, probe.endpoint)) break true;
+    } else false;
+    if (explicit_device != null or (explicit_ep != null and !listed)) process_scope.targetOfAnotherComputer();
 
     const picked: PickedOsArch = if (decl.device == .none)
         .{

@@ -275,7 +275,7 @@ fn runScriptImpl(
     var output_keys: declaration.OutputKeys = .{};
     defer output_keys.deinit(allocator);
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.run, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.run, process_scope.invocation()));
     defer lf.deinit();
     const triple_key = try triple.formatKeyAlloc(allocator);
     defer allocator.free(triple_key);

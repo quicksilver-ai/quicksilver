@@ -29,7 +29,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
         .why => .why,
         .path => .path,
     };
-    const policy = lock_reader.policyFor(cmd, process_scope.get());
+    const policy = lock_reader.policyFor(cmd, process_scope.invocation());
     var lf = try lock_reader.readFromGeneration(a, &gen, policy);
     defer lf.deinit();
 

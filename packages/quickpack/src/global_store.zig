@@ -1093,7 +1093,7 @@ fn collectKeepKeysFromProjectDir(
         var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, lock_path, .{
             .command = "qpk store",
             // The other folder is that of the user's packages.
-            .scope = if (here) process_scope.get() else .user,
+            .invocation = if (here) process_scope.invocation() else process_scope.invocation().forScope(.user),
             .missing = .empty,
             .legacy_v1 = .allow,
             .earlier_v4 = .refuse,

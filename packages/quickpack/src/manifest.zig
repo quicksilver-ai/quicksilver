@@ -4191,8 +4191,8 @@ pub fn requireTreeDigestV2(raw: []const u8) error{ LegacyDigest, UnsupportedDige
 
 /// Where reading `quickpack.lock` stopped, for the message of `lock_reader.zig`.
 pub const LockDiagnostic = struct {
-    /// Whose lock it is, for the commands in a message; null: the caller does not know.
-    scope: ?command_text.Scope,
+    /// Whose lock it is, and the options of the command, for the commands in a message (#2090).
+    invocation: command_text.Invocation,
     /// The line and the key. Line 0: only the entry is known, not the line in it.
     at: qsyaml.Diagnostic = .{},
     /// The first line of the section or the package that was read last.
@@ -4884,7 +4884,7 @@ fn parsePackagesMap(
                 const pp = pm.getString("path", diag) catch return error.InvalidLockfile;
                 const safe = if (schema == .v4 or schema == .v5) isSafeSubdir(pp) else isSafePatchSourcePath(pp);
                 if (!safe) {
-                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run {f}\n", .{ LOCK_FILE, name, command_text.text(lock_diag.scope, &.{.{ .id = .lock }}) });
+                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run {f}\n", .{ LOCK_FILE, name, lock_diag.invocation.textOf(&.{.{ .id = .lock }}) });
                     return error.InvalidPatch;
                 }
                 const ps = pm.getString("sha256", diag) catch return error.InvalidLockfile;
@@ -5783,7 +5783,7 @@ pub const Lockfile = struct {
     }
 
     pub fn decodeForReader(allocator: Allocator, text: []const u8) !Lockfile {
-        var lock_diag: LockDiagnostic = .{ .scope = null };
+        var lock_diag: LockDiagnostic = .{ .invocation = .{ .scope = null } };
         return decodeForReaderPolicy(allocator, text, false, &lock_diag);
     }
 
@@ -5958,7 +5958,7 @@ pub const Lockfile = struct {
     pub fn fileTextAlloc(self: *const Lockfile, allocator: Allocator) ![]u8 {
         const text = self.serialize(allocator) catch |err| return if (err == error.InvalidLockfile) error.LockNotReadBack else err;
         errdefer allocator.free(text);
-        var where: LockDiagnostic = .{ .scope = null };
+        var where: LockDiagnostic = .{ .invocation = .{ .scope = null } };
         var back = decodeForReaderPolicy(allocator, text, false, &where) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             std.debug.print("qpk: {s} is not changed: the new one would not be readable (package '{f}': {s})\n", .{ LOCK_FILE, ScreenText{ .text = where.package() orelse "unknown" }, @errorName(err) });
@@ -6247,7 +6247,7 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
             lf.deinit();
             continue;
         };
-        var where: LockDiagnostic = .{ .scope = null };
+        var where: LockDiagnostic = .{ .invocation = .{ .scope = null } };
         try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReaderPolicy(a, text, false, &where));
         try std.testing.expectEqualStrings(bad, where.at.keyName().?);
         try std.testing.expectEqualStrings("demo", where.package().?);
@@ -6438,7 +6438,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     const bad_algo_lock =
         "version: 4\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n    resolution: null\n    packages:\n      demo:\n        kind: libs\n        source: path\n        resolved: path:upstream\n        base_identity_sha256: \"" ++ base_id ++ "\"\n        install_path: .quickpack/libs/demo\n        sha256: \"sha256-tree-v9:" ++ prepared ++ "\"\n        edges:\n          - from: \"root:app\"\n            want: head\n";
     // The reader knows the file, so only the place comes from here.
-    var where: LockDiagnostic = .{ .scope = null };
+    var where: LockDiagnostic = .{ .invocation = .{ .scope = null } };
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.decodeForReaderPolicy(a, bad_algo_lock, false, &where));
     try std.testing.expectEqualStrings("sha256", where.at.keyName().?);
     try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk", where.at.detail);

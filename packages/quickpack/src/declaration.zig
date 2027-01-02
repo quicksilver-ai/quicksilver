@@ -222,7 +222,7 @@ fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
-fn looksLikeDevicePath(s: []const u8) bool {
+pub fn looksLikeDevicePath(s: []const u8) bool {
     return std.mem.endsWith(u8, s, ".yaml") or
         std.mem.endsWith(u8, s, ".yml") or
         std.mem.indexOfScalar(u8, s, '/') != null;

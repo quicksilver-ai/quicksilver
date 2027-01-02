@@ -49,7 +49,9 @@ pub const Invocation = struct {
     scope: ?Scope,
     /// The options of the running command whose flag has `carry`, in the order of the command line.
     carried: []const Carried = &.{},
-    /// The running command only reads the packages, for a target that is not this computer's. A printed
+    /// The running command only reads the packages: licenses, notices, citations, scan, verify, publish.
+    reads_only: bool = false,
+    /// `reads_only`, for a target that is not this computer's. A printed
     /// install would replace the working store with that target, so the text only locks it.
     guard_store: bool = false,
     /// The folder of the package that `qpk publish` checks, when it is not the current folder.

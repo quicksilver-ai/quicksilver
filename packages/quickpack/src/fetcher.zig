@@ -1279,9 +1279,9 @@ pub const InstallOptions = struct {
     lock_only: bool = false,
     /// When true (`--no-build`), print a notice for each dependency whose build was skipped (#1624 D5).
     report_skipped_builds: bool = false,
-    /// Exact pasteable remedy command printed on `BuildApprovalRequired` (#1624 D4).
-    /// Null: `qpk approve` for the whole project.
-    approval_remedy: ?[]const u8 = null,
+    /// The commands that approve the builds of this command and run it again, printed on
+    /// `BuildApprovalRequired` (#1624 D4). Empty: `qpk approve` for the whole project.
+    approval: []const command_text.Command = &.{},
     /// Explicit user-global directory (when invoked with `-g` or auto-global). Even when null,
     /// `publishGeneration` detects user scope from the working directory (#1624 D2).
     explicit_global_dir: ?[]const u8 = null,
@@ -3620,7 +3620,7 @@ pub fn trustAcceptedNativeFiles(
             .wrong_type => return error.PathEscape,
             .unreadable => return error.IoFailed,
         };
-        _ = try lock_reader.requirePin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.invocation());
         var digest = try verifyLockedDigest(a, pkg, e, section.key, &rec);
         defer digest.deinit(a);
         switch (digest) {
@@ -4225,7 +4225,7 @@ pub fn bindEdge(
             });
             return FetchError.UnboundEdge;
         };
-        _ = try lock_reader.requirePin(mrec.entry, process_scope.get());
+        _ = try lock_reader.requirePin(mrec.entry, process_scope.invocation());
         const commit_l = try lowerHexAlloc(allocator, mrec.entry.commit.?);
         errdefer allocator.free(commit_l);
         const fetch_r = try allocator.dupe(u8, commit_l);
@@ -5085,7 +5085,7 @@ fn validatePublishSection(
         .entries = borrowedEntryList(entries),
     };
     for (entries) |*entry| {
-        _ = lock_reader.requirePin(entry, process_scope.get()) catch return FetchError.UnpinnedDependency;
+        _ = lock_reader.requirePin(entry, process_scope.invocation()) catch return FetchError.UnpinnedDependency;
     }
     for (m.deps.items) |*dep| {
         const entry_opt = view.findEntry(dep.name);
@@ -5145,7 +5145,7 @@ pub fn validatePublishLockSection(
     lf: *const manifest.Lockfile,
     entries: []const manifest.LockEntry,
 ) FetchError!void {
-    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE, process_scope.get()) catch return FetchError.LegacyLockfile;
+    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE, process_scope.invocation()) catch return FetchError.LegacyLockfile;
     const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
     defer allocator.free(root_from);
     try validatePublishSection(allocator, m, entries, root_from);
@@ -5159,7 +5159,7 @@ pub fn validatePublishLock(
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
 ) FetchError!void {
-    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE, process_scope.get()) catch return FetchError.LegacyLockfile;
+    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE, process_scope.invocation()) catch return FetchError.LegacyLockfile;
     const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
     defer allocator.free(root_from);
 
@@ -6699,12 +6699,12 @@ fn requirePermits(allocator: Allocator, io: std.Io, options: *const InstallOptio
         return ioErr(err);
     };
     if (missing == 0) return;
-    if (options.approval_remedy) |remedy| {
-        std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
+    if (options.approval.len > 0) {
+        std.debug.print("qpk: run interactively on a TTY, or run:\n  {f}\n", .{process_scope.here(options.approval).bare()});
         // The remedy names only the packages of this command.
         if (missing > 1) std.debug.print("qpk: for the packages that the project already has, run {f} first\n", .{process_scope.here(&.{.{ .id = .approve }})});
     } else {
-        std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
+        std.debug.print("qpk: run interactively on a TTY, or run {f}\n", .{process_scope.here(&.{.{ .id = .approve }})});
     }
     return FetchError.BuildApprovalRequired;
 }
@@ -8331,7 +8331,7 @@ const GraphResolver = struct {
             .run_builds = false,
             .build_name = build_name,
             .report_skipped_builds = self.options.report_skipped_builds,
-            .approval_remedy = self.options.approval_remedy,
+            .approval = self.options.approval,
             .enforce_approval = self.options.enforce_approval,
             .request = null,
             .target_triple = self.options.target_triple,
@@ -8864,7 +8864,7 @@ const GraphResolver = struct {
                     .run_builds = self.options.run_builds,
                     .reuse_builds = self.options.reuse_builds,
                     .report_skipped_builds = self.options.report_skipped_builds,
-                    .approval_remedy = self.options.approval_remedy,
+                    .approval = self.options.approval,
                     .explicit_allow_builds = self.options.explicit_allow_builds,
                     .any_ran_build = self.options.any_ran_build,
                     .prompt_approval = self.options.prompt_approval,
@@ -10944,7 +10944,7 @@ fn liveStoreMatchesTargetSection(
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return false,
         };
-        _ = try lock_reader.requirePin(e, process_scope.get());
+        _ = try lock_reader.requirePin(e, process_scope.invocation());
         var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -11149,7 +11149,7 @@ pub fn verifySection(
             return err;
         };
         if (@TypeOf(visitor) != void) try visitor.beforeDigest(st, e, pkg);
-        if (check.cmd != null) _ = try lock_reader.requirePin(e, process_scope.get());
+        if (check.cmd != null) _ = try lock_reader.requirePin(e, process_scope.invocation());
         var digest_out = try verifyLockedDigest(a, pkg, e, check.section, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -11209,7 +11209,7 @@ fn reportUnexpectedOnTotalFailure(
 fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void {
     var lf = try lock_reader.parseBytes(a, payload, .{
         .command = "",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .earlier_v4 = .refuse,
@@ -11275,7 +11275,7 @@ pub fn reconcileUserScopeFromLiveStore(
 
     var live_read = lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
         .command = "",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,
@@ -11372,7 +11372,7 @@ pub fn recoverProject(
         defer arena.deinit();
         const aa = arena.allocator();
         if (try gen.lock()) |bytes| {
-            const lf = try lock_reader.parseBytes(aa, bytes, .{ .command = "", .scope = process_scope.get(), .missing = .empty, .legacy_v1 = .allow, .v4 = .allow, .earlier_v4 = .rewrite });
+            const lf = try lock_reader.parseBytes(aa, bytes, .{ .command = "", .invocation = process_scope.invocation(), .missing = .empty, .legacy_v1 = .allow, .v4 = .allow, .earlier_v4 = .rewrite });
             if (installedSection(aa, manifest.STORE_DIR, &lf, false)) |section| {
                 try printLiveNotBuilt(aa, "qpk recover", section.entries);
             } else |err| switch (err) {
@@ -12523,7 +12523,7 @@ pub fn installTransactional(
     ldir.close();
     var old_read = try lock_reader.readFromGenerationWithBytes(a, gen, .{
         .command = "qpk install",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .empty,
         .legacy_v1 = options.legacy_v1,
         .earlier_v4 = options.earlier_v4,
@@ -13102,9 +13102,9 @@ pub fn installTransactional(
             }
         }
         if (lf.earlier_v4_dropped_sections > 0) {
-            lock_reader.printEarlierV4RewriteNotice(lf, section_key, process_scope.get());
+            lock_reader.printEarlierV4RewriteNotice(lf, section_key, process_scope.invocation());
         } else if (old_read.lock.earlier_v4_dropped_sections > 0) {
-            lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.get());
+            lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.invocation());
         }
         return count;
     }
@@ -13156,9 +13156,9 @@ pub fn installTransactional(
         }
     }
     if (lf.earlier_v4_dropped_sections > 0) {
-        lock_reader.printEarlierV4RewriteNotice(lf, section_key, process_scope.get());
+        lock_reader.printEarlierV4RewriteNotice(lf, section_key, process_scope.invocation());
     } else if (old_read.lock.earlier_v4_dropped_sections > 0) {
-        lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.get());
+        lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.invocation());
     }
     return count;
 }
@@ -13493,7 +13493,7 @@ fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lock
 fn reportOtherSections(a: Allocator, before: []const u8, after: *const manifest.Lockfile, installed_key: ?[]const u8) !void {
     const old = lock_reader.parseBytes(a, before, .{
         .command = "",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,

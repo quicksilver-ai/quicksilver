@@ -303,7 +303,7 @@ fn loadStoreLock(
     const prefix = if (mode == .publish) "qpk publish" else "qpk licenses";
     var store_lock = lock_reader.read(allocator, st.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
         .command = "",
-        .scope = process_scope.get(),
+        .invocation = process_scope.invocation(),
         .missing = .refuse,
         .legacy_v1 = if (mode == .report) .allow else .refuse,
         .v4 = if (mode == .report) .allow else .refuse,
@@ -600,7 +600,7 @@ pub fn publishLicenseGate(
                     // an installed dependency while keeping `.quickpack/.qpk-lock` untouched fails
                     // closed in both `qpk publish` and `qpk licenses`.
                     if (!dep_blocked) {
-                        _ = try lock_reader.requirePin(e, process_scope.get());
+                        _ = try lock_reader.requirePin(e, process_scope.invocation());
                         var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key, &rec);
                         defer digest_out.deinit(allocator);
                         switch (digest_out) {

@@ -9675,13 +9675,13 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
     ;
     try std.testing.expectError(
         error.LockFromEarlierQpk,
-        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.verify, null)),
+        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.verify, .{ .scope = null })),
     );
     try std.testing.expectError(
         error.LockFromEarlierQpk,
-        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.install_locked, null)),
+        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.install_locked, .{ .scope = null })),
     );
-    var rw_lf = try lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.lock, null));
+    var rw_lf = try lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.lock, .{ .scope = null }));
     defer rw_lf.deinit();
     try std.testing.expectEqual(@as(usize, 0), rw_lf.sections.items.len);
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_sections);

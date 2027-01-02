@@ -267,7 +267,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const spec: package_arg.Spec = found: switch (package_arg.resolve(if (explicit_name == null) &m else null, spec_str)) {
         .spec => |s| s,
         .unknown => {
-            var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
+            var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.invocation()));
             defer lf.deinit();
             continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null, if (explicit_version == null and explicit_subdir == null) &publishers.known else null);
         },
@@ -349,7 +349,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
     {
-        var existing_lock = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
+        var existing_lock = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.invocation()));
         existing_lock.deinit();
     }
 
@@ -479,7 +479,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 return;
             }
         }
-        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.remove, process_scope.get()));
+        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.remove, process_scope.invocation()));
         defer lf.deinit();
         if (lf.hasPackage(effective_name)) {
             std.debug.print("qpk: '{s}' is here only because another package needs it; it goes when that package is removed\n", .{effective_name});
@@ -490,7 +490,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const proposed = try manifest_edit.proposeAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
-    const lock_policy = lock_reader.policyFor(.remove, process_scope.get());
+    const lock_policy = lock_reader.policyFor(.remove, process_scope.invocation());
     var lock_read = try lock_reader.readFromGenerationWithBytes(allocator, &gen, lock_policy);
     defer lock_read.deinit();
     var lock = &lock_read.lock;
@@ -603,7 +603,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
-    const lock_policy = lock_reader.policyFor(.remove, process_scope.get());
+    const lock_policy = lock_reader.policyFor(.remove, process_scope.invocation());
     var lock_read = try lock_reader.readFromGenerationWithBytes(allocator, &gen, lock_policy);
     defer lock_read.deinit();
     var lock = &lock_read.lock;
@@ -983,7 +983,7 @@ fn runInstallWithGen(
         .update => .update,
         .resolve_add => .add,
     };
-    const lock_policy = lock_reader.policyFor(reader_cmd, process_scope.get());
+    const lock_policy = lock_reader.policyFor(reader_cmd, process_scope.invocation());
     var lf = try lock_reader.readFromGeneration(allocator, gen, lock_policy);
     defer lf.deinit();
 
@@ -1247,27 +1247,31 @@ fn runInstallWithGen(
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
-    var approval_remedy_owned: ?[]u8 = null;
-    defer if (approval_remedy_owned) |r| allocator.free(r);
-    if (mode == .update and filter_names.items.len > 0) {
-        const words = try std.mem.concat(allocator, []const u8, &.{ &.{"--update"}, filter_names.items });
-        defer allocator.free(words);
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = words }, .{ .id = .update, .args = filter_names.items } }).bare()});
-    } else if (opts.source_spec) |sspec| {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
-    } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{inline_specs.items[0].text} }, .{ .id = .install, .args = &.{inline_specs.items[0].text} } }).bare()});
-    }
+    // Approve the builds of this command, and run it again. The carried options go to both.
+    const update_words = try std.mem.concat(allocator, []const u8, &.{ &.{"--update"}, filter_names.items });
+    defer allocator.free(update_words);
+    var spec_word: [1][]const u8 = undefined;
+    var approve_again: [2]command_text.Command = undefined;
+    const approval: []const command_text.Command = found: {
+        if (mode == .update and filter_names.items.len > 0) {
+            approve_again = .{ .{ .id = .approve, .args = update_words }, .{ .id = .update, .args = filter_names.items } };
+            break :found &approve_again;
+        }
+        spec_word = .{opts.source_spec orelse if (inline_specs.items.len == 1 and opts.positionals.len == 1) inline_specs.items[0].text else break :found &.{}};
+        approve_again = .{ .{ .id = .approve, .args = &spec_word }, .{ .id = if (opts.source_spec != null) .add else .install, .args = &spec_word } };
+        break :found &approve_again;
+    };
 
     // A partial run cannot take other files for a package that it keeps, but these steps can.
     const take_signed_files = if (opts.weight_name) |wname|
         try std.fmt.allocPrint(allocator, "To keep the installed files, declare '{s}' in {s} with `rev:` set to that commit, then run the same command again", .{ wname, manifest.MANIFEST_FILE })
     else switch (mode) {
         .update => try std.fmt.allocPrint(allocator, "To take the signed files, run {f} without a name", .{process_scope.here(&.{.{ .id = .update }})}),
-        .resolve_add => if (request != null)
-            try std.fmt.allocPrint(allocator, "To take the signed files, run {f}, then {f} and {f}", .{ process_scope.here(&.{.{ .id = .add, .args = &.{ "--no-install", opts.positionals[0] } }}), process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}) })
-        else
-            try std.fmt.allocPrint(allocator, "To take the signed files, run the same {f} again with `--no-install`, then {f} and {f}", .{ process_scope.here(&.{.{ .id = .add }}), process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}) }),
+        .resolve_add => try std.fmt.allocPrint(allocator, "To take the signed files, run {f}, then {f} and {f}", .{
+            process_scope.here(&.{.{ .id = .add, .args = &.{ "--no-install", opts.source_spec orelse opts.positionals[0] } }}),
+            process_scope.here(&.{.{ .id = .lock }}),
+            process_scope.here(&.{.{ .id = .install }}),
+        }),
         .lock, .install => try std.fmt.allocPrint(allocator, "To take the signed files, run {f} without a name, then {f}", .{ process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}) }),
     };
     defer allocator.free(take_signed_files);
@@ -1289,7 +1293,7 @@ fn runInstallWithGen(
             .report_skipped_builds = no_build and mode != .lock,
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
             .prompt_approval = mode_allows_builds and (request == null) and effective_run_builds and resolved_weight == null,
-            .approval_remedy = approval_remedy_owned,
+            .approval = approval,
             .request = if (request) |*r| r else null,
             .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
             .preserve_section_build_mode = resolved_weight != null,
@@ -1456,7 +1460,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve, process_scope.invocation()));
     defer lf.deinit();
 
     const target_env = ctx.cli_env.targetEnv();
@@ -1792,7 +1796,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
         var gen = try fetcher.openGenerationRead(allocator, io);
         defer gen.deinit();
-        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve, process_scope.get()));
+        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve, process_scope.invocation()));
         defer lf.deinit();
 
         var opened_st = try store.Store.open(allocator, ".", .live);
@@ -2027,7 +2031,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     defer gen.deinit();
 
     const resolution = @import("resolution.zig");
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.verify, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.verify, process_scope.invocation()));
     defer lf.deinit();
 
     if (lf.sections.items.len == 0) {
@@ -2301,7 +2305,7 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
-    _ = try lock_reader.requirePin(e, process_scope.get());
+    _ = try lock_reader.requirePin(e, process_scope.invocation());
     var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
@@ -2391,7 +2395,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     else
         null;
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.licenses, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.licenses, process_scope.invocation()));
     defer lf.deinit();
 
     const sel = try selectTargetLockSection(
@@ -2492,7 +2496,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.notices, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.notices, process_scope.invocation()));
     defer lf.deinit();
 
     const sel = try selectTargetLockSection(
@@ -2577,7 +2581,7 @@ fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.citations, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.citations, process_scope.invocation()));
     defer lf.deinit();
 
     const sel = try selectTargetLockSection(
@@ -3061,7 +3065,7 @@ fn validatePublishPackage(
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish, process_scope.get()));
+    var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish, process_scope.invocation()));
     defer lf.deinit();
     var pub_entries: []const manifest.LockEntry = &.{};
     var pub_section_key: ?[]const u8 = null;
@@ -3281,7 +3285,7 @@ fn validatePublishPackage(
                 const dep_m = try manifest.Manifest.parseFromYaml(a, dep_text);
                 const dep_neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = dep.folder, .kind = dep_m.package_kind orelse .lib, .name = dep_m.name, .deps = dep_m.deps.items };
                 const dep_lock_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep_tree, manifest.LOCK_FILE });
-                const dep_lf = try resolution.loadReader(a, io, dep_lock_path, lock_reader.policyFor(.publish, process_scope.get()));
+                const dep_lf = try resolution.loadReader(a, io, dep_lock_path, lock_reader.policyFor(.publish, process_scope.invocation()));
                 const dep_sel = try selectTargetLockSection(a, io, target_env, &dep_m, explicit_ep, explicit_dev, &dep_lf, "qpk publish", false);
                 var dep_locked = try manifest.Manifest.parseFromYaml(a, dep_text);
                 if (!dep_neighbours.inLock(dep_sel.entries)) dep_neighbours.keepLocked(&dep_locked);
@@ -4134,7 +4138,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     defer rc.deinit(allocator);
     const triple = rc.triple();
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list, process_scope.get()));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list, process_scope.invocation()));
     defer lf.deinit();
 
     if (m.version) |ver| {
@@ -4419,7 +4423,7 @@ fn scanLockedEntries(
                 continue;
             },
         };
-        _ = try lock_reader.requirePin(le, process_scope.get());
+        _ = try lock_reader.requirePin(le, process_scope.invocation());
         var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {
@@ -4484,7 +4488,7 @@ fn buildScanTrust(
         break :blk_v &out.view.?;
     };
 
-    var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan, process_scope.get()));
+    var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan, process_scope.invocation()));
     if (lock_read.bytes != null) {
         out.lockfile = lock_read.lock;
     } else {
@@ -5721,8 +5725,39 @@ fn startUserPackages(ctx: *Ctx, command: cli_args.CommandId, args: []const []con
 
 pub fn main(init: std.process.Init) u8 {
     var command: ?cli_args.CommandId = null;
-    run(init, &command) catch |err| return command_error.report(command, err);
+    // The last message comes after `run` freed the command line, and repeats its options.
+    var invocation_arena: std.heap.ArenaAllocator = .init(init.gpa);
+    defer invocation_arena.deinit();
+    run(init, invocation_arena.allocator(), &command) catch |err| return command_error.report(command, err);
     return 0;
+}
+
+/// What a printed command repeats of this command line (#2090). A relative `--device` file is printed as
+/// the absolute path that this run reads.
+fn invocationOf(a: std.mem.Allocator, parsed: *const cli_args.Parsed, scope: command_text.Scope) !command_text.Invocation {
+    var carried: std.ArrayList(command_text.Carried) = .empty;
+    const cwd = try home_env_mod.currentFolder(a);
+    for (parsed.flags.items) |entry| {
+        const carries = for (parsed.spec.flags) |flag| {
+            if (std.mem.eql(u8, flag.name, entry.name)) break flag.carry;
+        } else false;
+        if (!carries) continue;
+        const raw = entry.value orelse {
+            try carried.append(a, .{ .flag = entry.name });
+            continue;
+        };
+        const device = std.mem.eql(u8, entry.name, "--device") and declaration.looksLikeDevicePath(std.mem.trim(u8, raw, " \t\r\n"));
+        const value = if (device) try declaration.lexicalAbsPath(a, cwd, std.mem.trim(u8, raw, " \t\r\n")) else try a.dupe(u8, raw);
+        try carried.append(a, .{ .flag = entry.name, .value = value });
+    }
+    return .{
+        .scope = scope,
+        .carried = carried.items,
+        .reads_only = switch (parsed.spec.id) {
+            .licenses, .notices, .citations, .scan, .verify, .publish => true,
+            else => false,
+        },
+    };
 }
 
 /// Refuses an address with a login on the command line or in a variable of qpk, before any other code can
@@ -5743,7 +5778,7 @@ fn refuseLogins(raw_args: []const []const u8, cli_env: CliEnv) error{AddressHold
 }
 
 /// `command` becomes the command of the user as soon as it is known.
-fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
+fn run(init: std.process.Init, invocation_memory: std.mem.Allocator, command: *?cli_args.CommandId) !void {
     const gpa = init.gpa;
     const io = init.io;
     var env_diag: qsenv.ParseDiagnostic = .{};
@@ -5813,11 +5848,11 @@ fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
         }
         const gdir_owned = try enterGlobalProjectIfRequested(&ctx, &parsed, &rewritten_specs);
         defer if (gdir_owned) |g| gpa.free(g);
-        try process_scope.setProcessScope(.of(gdir_owned != null, null));
+        try process_scope.setProcessScope(try invocationOf(invocation_memory, &parsed, .of(gdir_owned != null, null)));
         return runCommand(&ctx, &parsed);
     }
 
-    try process_scope.setProcessScope(.project);
+    try process_scope.setProcessScope(.{ .scope = .project });
     // npm-style shorthand: if `cmd` is not a flag and matches a `scripts:` entry in `quickpack.yaml`, run it.
     if (cmd.len > 0 and cmd[0] != '-') {
         const is_script = blk_s: {

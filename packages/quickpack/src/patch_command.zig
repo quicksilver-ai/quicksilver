@@ -25,7 +25,7 @@ fn capture(
     target: []const u8,
     path: []const u8,
 ) !CaptureOutcome {
-    const policy = lock_reader.policyFor(.patch_edit, process_scope.get());
+    const policy = lock_reader.policyFor(.patch_edit, process_scope.invocation());
     var lock = try lock_reader.readFromGeneration(a, gen, policy);
     defer lock.deinit();
     var ot = try target_context.resolveTriple(a, io, target_env, m, null, null);
@@ -77,7 +77,7 @@ fn capture(
         else => return error.ModifiedInstallation,
     };
     defer rec.deinit();
-    _ = try lock_reader.requirePin(entry, process_scope.get());
+    _ = try lock_reader.requirePin(entry, process_scope.invocation());
     var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec);
     defer digest_out.deinit(a);
     switch (digest_out) {
