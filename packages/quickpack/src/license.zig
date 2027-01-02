@@ -2918,6 +2918,36 @@ fn openNoticeDir(st: *const store.Store, e: NoticeEntryInput) !store.Dir {
 /// The largest file of a dependency that is copied into `THIRD_PARTY_NOTICES.md` or `CITATIONS.md`.
 const ATTRIBUTION_TEXT_MAX_BYTES: usize = 128 * 1024;
 
+/// The limit for `THIRD_PARTY_NOTICES.md` and `CITATIONS.md`, for those who make them and those who read them.
+pub const ATTRIBUTION_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Finds the package with the most text in a generated file, to name it if the file is too large.
+const LargestShare = struct {
+    package: []const u8 = "",
+    bytes: usize = 0,
+
+    fn add(self: *LargestShare, package: []const u8, bytes: usize) void {
+        if (bytes > self.bytes) self.* = .{ .package = package, .bytes = bytes };
+    }
+
+    fn checkTotal(self: *const LargestShare, file: []const u8, total: usize) error{FileTooBig}!void {
+        if (total <= ATTRIBUTION_FILE_MAX_BYTES) return;
+        std.debug.print(
+            "qpk: {s} would be larger than {d} MiB, and qpk could not read it again. The largest part is from '{s}' ({d} KiB)\n",
+            .{ file, ATTRIBUTION_FILE_MAX_BYTES / (1024 * 1024), self.package, self.bytes / 1024 },
+        );
+        return error.FileTooBig;
+    }
+};
+
+test "a generated attribution file over the limit is refused (#2362)" {
+    var largest: LargestShare = .{};
+    for ([_]struct { []const u8, usize }{ .{ "one", 10 }, .{ "two", 30 }, .{ "three", 20 } }) |part| largest.add(part[0], part[1]);
+    try std.testing.expectEqualStrings("two", largest.package);
+    try largest.checkTotal(NOTICES_FILE, ATTRIBUTION_FILE_MAX_BYTES);
+    try std.testing.expectError(error.FileTooBig, largest.checkTotal(NOTICES_FILE, ATTRIBUTION_FILE_MAX_BYTES + 1));
+}
+
 /// Reads a licence, notice or citation file of `package`, and names both if the file is too large.
 fn readAttributionText(dir: *const store.Dir, package: []const u8, fname: []const u8, max_bytes: usize) store.ReadError![]u8 {
     return dir.readRegular(fname, max_bytes) catch |err| {
@@ -3033,8 +3063,11 @@ pub fn generateNotices(
 
     try w.writeAll("\n---\n");
 
+    var largest: LargestShare = .{};
     for (order) |idx| {
         const e = entries[idx];
+        const start = aw.written().len;
+        defer largest.add(e.name, aw.written().len - start);
         var d = try openNoticeDir(st, e);
         defer d.close();
         var live_lic_owned: ?[]u8 = null;
@@ -3112,6 +3145,7 @@ pub fn generateNotices(
         }
     }
 
+    try largest.checkTotal(NOTICES_FILE, aw.written().len);
     return aw.toOwnedSlice();
 }
 
@@ -3588,9 +3622,12 @@ pub fn generateCitations(
 
     try w.writeAll("\n---\n");
 
+    var largest: LargestShare = .{};
     for (order, 0..) |idx, pos| {
         const e = entries[idx];
         const b = &bundles[pos];
+        const start = aw.written().len;
+        defer largest.add(e.name, aw.written().len - start);
 
         try w.print("\n## {s}\n\n", .{e.name});
         try w.print("- Kind: `{s}` ({s})\n", .{ e.kind, if (e.transitive) "transitive" else "direct" });
@@ -3637,6 +3674,7 @@ pub fn generateCitations(
         }
     }
 
+    try largest.checkTotal(CITATIONS_FILE, aw.written().len);
     return aw.toOwnedSlice();
 }
 

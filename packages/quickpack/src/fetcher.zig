@@ -2405,7 +2405,7 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     if (path[0] != '/') {
         return fsopen.readOptional(allocator, fsopen.CWD, path, .{
             .source = .project,
-            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+            .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
         });
     }
     var segs = std.mem.splitScalar(u8, path[1..], '/');
@@ -2421,7 +2421,7 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     defer pdir.close();
     return fsopen.readOptional(allocator, pdir.fd, leaf, .{
         .source = .project,
-        .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        .max_bytes = license.ATTRIBUTION_FILE_MAX_BYTES,
     });
 }
 
@@ -3041,6 +3041,7 @@ pub fn writeClosureManifest(
     errdefer adapted.deinit(allocator);
     adapter.writeAdaptedManifest(allocator, io, tree, &adapted) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
+        error.ManifestNotReadBack => return FetchError.InvalidAdapter,
         else => return FetchError.IoFailed,
     };
     return adapted;
@@ -6189,7 +6190,7 @@ pub fn installDepWithOptions(
         }
 
         if (adapted.kind != .native_quickpack) {
-            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return ioErr(err);
+            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return if (err == error.ManifestNotReadBack) FetchError.InvalidAdapter else ioErr(err);
             wrote_adapter_files = true;
             resolved_adapter = adapted.kind.asString();
         }
@@ -16722,6 +16723,14 @@ test "error-path: readNoticesFileOptional, joinProjectRootFileAlloc, syncProject
     const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
     defer gpa.free(out_file);
 
+    // Larger than any single licence file that qpk reads (#2362).
+    const long = try gpa.alloc(u8, license.LICENSE_FILE_MAX_BYTES + 1);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try writeNoticesFile(gpa, out_file, long);
+    const long_back = (try readNoticesFileOptional(gpa, out_file)).?;
+    defer gpa.free(long_back);
+    try std.testing.expect(std.mem.eql(u8, long, long_back));
     try writeNoticesFile(gpa, out_file, "updated\n");
     const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
     defer gpa.free(read_back);

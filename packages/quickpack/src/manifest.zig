@@ -2437,22 +2437,29 @@ pub const Manifest = struct {
     pub fn fileTextAlloc(self: *const Manifest, allocator: Allocator) ![]u8 {
         const text = try self.serializeFor(allocator, .file, true);
         errdefer allocator.free(text);
-        var back = parseFromYaml(allocator, text) catch |err| {
+        const problem = try readBackProblemAlloc(allocator, text, .file) orelse return text;
+        defer allocator.free(problem);
+        std.debug.print("qpk: nothing changed: the new {s} would not {s}\n", .{ MANIFEST_FILE, problem });
+        return error.ManifestNotReadBack;
+    }
+
+    /// Null if the reader for `use` reads `text` back as the same manifest. Else what it would not do.
+    fn readBackProblemAlloc(a: Allocator, text: []const u8, use: TextUse) !?[]u8 {
+        const read = if (use == .generated) parseGenerated(a, text) else parseFromYaml(a, text);
+        var back = read catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s})\n", .{ MANIFEST_FILE, @errorName(err) });
-            return error.ManifestNotReadBack;
+            return try std.fmt.allocPrint(a, "be readable ({s})", .{@errorName(err)});
         };
         defer back.deinit();
-        const again = try back.serializeFor(allocator, .file, true);
-        defer allocator.free(again);
-        if (std.mem.eql(u8, text, again)) return text;
+        const again = try back.serializeFor(a, use, true);
+        defer a.free(again);
+        if (std.mem.eql(u8, text, again)) return null;
         var want = std.mem.splitScalar(u8, text, '\n');
         var got = std.mem.splitScalar(u8, again, '\n');
         const line = while (want.next()) |line| {
             if (!std.mem.eql(u8, line, got.next() orelse "")) break line;
         } else "";
-        std.debug.print("qpk: nothing changed: the new {s} would not mean the same (at '{f}')\n", .{ MANIFEST_FILE, ScreenText{ .text = std.mem.trim(u8, line, " ") } });
-        return error.ManifestNotReadBack;
+        return try std.fmt.allocPrint(a, "mean the same (at '{f}')", .{ScreenText{ .text = std.mem.trim(u8, line, " ") }});
     }
 
     /// The project text that a lock's resolution digest covers. A package field that does not
@@ -2769,6 +2776,19 @@ pub const Manifest = struct {
         }
 
         return aw.toOwnedSlice();
+    }
+};
+
+/// The check of `fsopen.replaceVerifiedFile` for text from `Manifest.serialize`, which the reader of
+/// `ADAPTED_MANIFEST_FILE` must read back as the same manifest.
+pub const GeneratedCheck = struct {
+    package: []const u8,
+
+    pub fn verify(self: GeneratedCheck, a: Allocator, text: []const u8) !void {
+        const problem = try Manifest.readBackProblemAlloc(a, text, .generated) orelse return;
+        defer a.free(problem);
+        std.debug.print("qpk: the manifest that qpk makes for '{s}' would not {s}; correct its `adapter:` entry, or what it and the packages in its folder ask for\n", .{ self.package, problem });
+        return error.ManifestNotReadBack;
     }
 };
 
@@ -6694,7 +6714,7 @@ test "error-path: Manifest.parseFromYaml, Manifest.parseFromYamlAt, Manifest.par
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Manifest.fileTextAlloc, closeBlock" {
+test "error-path: Manifest.fileTextAlloc, Manifest.readBackProblemAlloc, GeneratedCheck.verify, closeBlock" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     // A manifest that no file can hold, for each of the two checks.
@@ -6734,6 +6754,11 @@ test "error-path: Manifest.fileTextAlloc, closeBlock" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, one: *const Manifest) !void {
             a.free(try Manifest.fileTextAlloc(one, a));
+            const generated = try one.serialize(a);
+            defer a.free(generated);
+            try GeneratedCheck.verify(.{ .package = "app" }, a, generated);
+            a.free((try Manifest.readBackProblemAlloc(a, "package: {name: app}\n", .generated)).?);
+            a.free((try Manifest.readBackProblemAlloc(a, "package: {}\nlibs: []\n", .generated)).?);
             var aw: std.Io.Writer.Allocating = .init(a);
             defer aw.deinit();
             try aw.writer.writeAll("key:\n");
