@@ -10681,6 +10681,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
 const activation = @import("activation.zig");
 const history = HISTORY_DIR;
 const history_mod = @import("history.zig");
+const replaced_mod = @import("replaced.zig");
 
 pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_fd = fsopen.CWD,
@@ -13109,7 +13110,8 @@ pub fn installTransactional(
         sec.entries.items
     else
         &.{};
-    try publishStage(a, io, gen, &slot, &retain, .older_version, lock, old, keep_lock, active_entries, .{
+    const active_key = if (lf.sectionFor(triple)) |sec| sec.key else section_key;
+    try publishStage(a, io, gen, &slot, &retain, .{ .older_version = active_key }, lock, old, keep_lock, active_entries, .{
         .home_env = options.home_env,
         .explicit_global_dir = options.explicit_global_dir,
         .no_modify_path = options.no_modify_path,
@@ -13170,7 +13172,8 @@ fn publishStage(
     gen: *activation.Generation,
     slot: *[:0]u8,
     retain: *bool,
-    replaced: enum { older_version, same_files },
+    /// `older_version` has the key of the section that `entries` is from.
+    replaced: union(enum) { older_version: ?[]const u8, same_files },
     lock: []const u8,
     old: ?[]const u8,
     keep_lock: bool,
@@ -13187,11 +13190,16 @@ fn publishStage(
     }
     try checkpoint("crash:slot-written");
     slot.* = try gen.finishTemp(a, slot.*);
+    const stage = try childPath(a, slot.*, "store");
+    const users: replaced_mod.Users = switch (replaced) {
+        .older_version => |key| try replaced_mod.findUsers(a, io, .{ .root = stage, .section_key = key, .entries = entries }),
+        .same_files => .{},
+    };
     _ = try publishGeneration(
         a,
         io,
         gen,
-        try childPath(a, slot.*, "store"),
+        stage,
         if (keep_lock) .{ .keep = lock } else .{ .replace = .{
             .bytes = lock,
             .prior_payload_path = if (old != null) try childPath(a, slot.*, "lock") else null,
@@ -13203,6 +13211,7 @@ fn publishStage(
         links.no_modify_path,
         retain,
     );
+    users.print();
     const removed = switch (replaced) {
         .older_version => discardUnusedSlot(a, slot.*),
         .same_files => history_mod.discard(a, slot.*),
@@ -13288,7 +13297,7 @@ test "error-path: publishStage, publishSameFiles, refreshStoreLock" {
             var slot = try gen.makeTemp(arena.allocator());
             defer if (!retain) gen.discardTemp(arena.allocator(), slot);
             try cwd.createDirPath(h, try childPath(arena.allocator(), slot, "store"));
-            try publishStage(arena.allocator(), h, &gen, &slot, &retain, .older_version, text, text, true, &.{}, links);
+            try publishStage(arena.allocator(), h, &gen, &slot, &retain, .{ .older_version = null }, text, text, true, &.{}, links);
             try expectLock(h, text);
         }
     }.body, .{ io, &lf.sections.items[0], lock });
@@ -13378,6 +13387,7 @@ pub fn rollback(
 
     const bin_links = @import("bin_links.zig");
     const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, section.entries);
+    const users = try replaced_mod.findUsers(a, io, .{ .root = stage, .section_key = section.key, .entries = section.entries });
     _ = try publishGeneration(
         allocator,
         io,
@@ -13391,6 +13401,7 @@ pub fn rollback(
         true,
         null,
     );
+    users.print();
     try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", process_scope.here(&.{.{ .id = .verify }}));
     try afterCommit(unsealAfterRollback(a, &gen, &restored.lock), "rolled back, but could not compare the lock with quickpack.yaml", process_scope.here(&.{.{ .id = .install }}));
 }

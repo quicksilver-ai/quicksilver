@@ -4913,7 +4913,11 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             else => return err,
         };
     }
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const users = try @import("replaced.zig").findUsers(arena.allocator(), ctx.io, null);
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.writeJournalCfg(ctx.cli_env.homeEnv()));
+    users.print();
     if (user_scope_gdir) |gdir| {
         if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", command_text.text(.user, &.{.{ .id = .clean }}));
         try activation.checkpoint("pause:clean-before-links");

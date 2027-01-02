@@ -10835,6 +10835,8 @@ test {
     _ = @import("publish_gate.zig");
     _ = @import("publish_odb.zig");
     _ = @import("security_policy.zig");
+    _ = @import("replaced.zig");
+    _ = @import("running.zig");
 }
 
 comptime {
