@@ -52,7 +52,7 @@ pub const GateOptions = struct {
     /// every locked dependency strictly. Ignored in `.publish` mode.
     skip_project_root: bool = false,
     /// The folder of the package, if it is one of an official repository. Then its files, its
-    /// `package.license` and its NOTICE must agree (`license.checkOwnPackage`).
+    /// `package.license` and its NOTICE must agree (`license.checkOwnPackage`). Its path lies in `project_dir`.
     own_dir: ?*const store.Dir = null,
 };
 
@@ -447,7 +447,7 @@ pub fn publishLicenseGate(
         gate.blocked_count += 1;
     }
     if (opts.own_dir) |dir| {
-        gate.own_report = try license.checkOwnPackage(allocator, dir, opts.project_name, opts.policy);
+        gate.own_report = try license.checkOwnPackage(allocator, dir, opts.project_name, &gate.project_report);
         if (gate.own_report.?.problems.items.len > 0) gate.blocked_count += 1;
     }
 

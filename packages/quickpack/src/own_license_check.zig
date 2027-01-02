@@ -19,7 +19,7 @@ fn checkPackage(a: Allocator, root: []const u8, rel: []const u8) !usize {
     defer a.free(path);
     var dir = try store.Dir.openPath(a, path);
     defer dir.close();
-    var got = try license.checkOwnPackage(a, &dir, std.fs.path.basename(rel), null);
+    var got = try license.checkOwnFolder(a, &dir, std.fs.path.basename(rel));
     defer got.deinit();
     for (got.problems.items) |problem| std.debug.print("qpk-own-license-check: {s}: {s}\n", .{ rel, problem });
     return got.problems.items.len;

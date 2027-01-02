@@ -2540,24 +2540,23 @@ fn addProvenance(out: *OwnReport, text: []const u8, has: *[OWN_LICENSES.len]?[]c
     }
 }
 
-/// The one owner of the license rule for our own packages. `dir` is the folder of one package, with exactly the
-/// files that it ships. The licenses of its files must be the ones in `package.license`, and the package must
-/// have the text of each one that is not Apache-2.0, in a NOTICE or LICENSE file that a fetch by Zig keeps.
+/// The one owner of the license rule for our own packages. The licenses of the files of a package must be the
+/// ones in `package.license`, and the package must have the text of each one that is not Apache-2.0, in a NOTICE
+/// or LICENSE file that a fetch by Zig keeps.
 ///
 /// A file counts with its SPDX line, with a license text in a NOTICE or LICENSE file, and with its row in
 /// PROVENANCE.tsv. Code of somebody else that says nothing about it cannot be found here.
+///
+/// `tree` is the report on the files that ship. They can hold other packages too, as the source archive of qpk
+/// does, so only the findings below `dir.path` count. `dir` is open on the same files of the package.
 pub fn checkOwnPackage(
     a: Allocator,
     dir: *const store.Dir,
     package_name: []const u8,
-    policy_opt: ?*const LicensePolicy,
-) (DeclaredError || error{ LicenseAccountingMismatch, InvalidAdapter })!OwnReport {
+    tree: *const LicenseReport,
+) (DeclaredError || error{InvalidAdapter})!OwnReport {
     var out: OwnReport = .{ .allocator = a };
     errdefer out.deinit();
-
-    var tree = try checkPackageTree(a, dir, policy_opt, .{ .package_name = package_name });
-    defer tree.deinit();
-    if (tree.blocked) try out.add("{s}: {s}", .{ tree.block_path.?, tree.block_reason.? });
 
     const provenance = try readOwnFile(a, dir, PROVENANCE_FILE, MANIFEST_MAX_BYTES);
     defer if (provenance) |text| a.free(text);
@@ -2578,7 +2577,8 @@ pub fn checkOwnPackage(
     var has: [OWN_LICENSES.len]?[]const u8 = @splat(null);
     for (tree.findings.items) |f| {
         if (f.waived) continue;
-        const rel = f.path[@min(dir.path.len + 1, f.path.len)..];
+        if (!std.mem.startsWith(u8, f.path, dir.path) or f.path.len <= dir.path.len or f.path[dir.path.len] != '/') continue;
+        const rel = f.path[dir.path.len + 1 ..];
         const set = ownLicenses(f.spdx) orelse {
             try out.add("{s} has the license '{s}', which our packages may not have", .{ rel, f.spdx });
             continue;
@@ -2615,6 +2615,60 @@ pub fn checkOwnPackage(
             try out.add("no NOTICE or LICENSE file has the text of {s} with its copyright line", .{lic.spdx});
     }
     return out;
+}
+
+/// The rule for a folder that holds one package and nothing else. What the general check refuses is a problem too.
+pub fn checkOwnFolder(
+    a: Allocator,
+    dir: *const store.Dir,
+    package_name: []const u8,
+) (DeclaredError || error{ LicenseAccountingMismatch, InvalidAdapter })!OwnReport {
+    var tree = try checkPackageTree(a, dir, null, .{ .package_name = package_name });
+    defer tree.deinit();
+    var out = try checkOwnPackage(a, dir, package_name, &tree);
+    errdefer out.deinit();
+    if (tree.blocked) try out.add("{s}: {s}", .{ tree.block_path.?, tree.block_reason.? });
+    return out;
+}
+
+test "#2459: in an archive with other packages, only the files of the package count, with its waivers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture = "// " ++ MARKER_ASCII ++ " GPL-3.0-only\n";
+    try tmp.dir.createDirPath(io, "packages/demo");
+    try tmp.dir.createDirPath(io, "packages/demo-more");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/quickpack.yaml", .data = "package:\n  name: demo\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo/fixture.zig", .data = fixture });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/demo-more/lib.zig", .data = "// " ++ MARKER_ASCII ++ " MIT\n" });
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const own = try std.fmt.allocPrint(a, "{s}/packages/demo", .{root});
+    defer a.free(own);
+    var archive = try store.Dir.openPath(a, root);
+    defer archive.close();
+    var dir = try store.Dir.openPath(a, own);
+    defer dir.close();
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture, &digest, .{});
+    var policy: LicensePolicy = .{};
+    defer policy.deinit(a);
+    // A waiver names the file from the top of the archive.
+    try policy.waive.append(a, .{
+        .package = try a.dupe(u8, "demo"),
+        .path = try a.dupe(u8, "packages/demo/fixture.zig"),
+        .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
+        .reason = try a.dupe(u8, "fixture"),
+    });
+    for ([_]?*const LicensePolicy{ &policy, null }, [_]usize{ 0, 1 }) |p, problems| {
+        var tree = try checkPackageTree(a, &archive, p, .{ .package_name = "demo" });
+        defer tree.deinit();
+        var got = try checkOwnPackage(a, &dir, "demo", &tree);
+        defer got.deinit();
+        try std.testing.expectEqual(problems, got.problems.items.len);
+    }
 }
 
 test "#2459: checkOwnPackage compares the files, package.license and the NOTICE" {
@@ -2727,7 +2781,7 @@ test "#2459: checkOwnPackage compares the files, package.license and the NOTICE"
         defer a.free(root);
         var dir = try store.Dir.openPath(a, root);
         defer dir.close();
-        var got = try checkOwnPackage(a, &dir, "demo", null);
+        var got = try checkOwnFolder(a, &dir, "demo");
         defer got.deinit();
         errdefer for (got.problems.items) |p| std.debug.print("got: {s}\n", .{p});
         try std.testing.expectEqual(case.want.len, got.problems.items.len);
@@ -2744,7 +2798,7 @@ test "#2459: isOwnDeclaration takes only Apache-2.0, alone or joined with our ot
         try std.testing.expect(!isOwnDeclaration(bad));
 }
 
-test "error-path: checkOwnPackage, readOwnFile, addProvenance" {
+test "error-path: checkOwnPackage, checkOwnFolder, readOwnFile, addProvenance" {
     const qsgate = @import("qsgate");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2761,9 +2815,14 @@ test "error-path: checkOwnPackage, readOwnFile, addProvenance" {
     defer dir.close();
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, d: *const store.Dir) !void {
-            var got = try checkOwnPackage(a, d, "demo", null);
+            var got = try checkOwnFolder(a, d, "demo");
             defer got.deinit();
             try std.testing.expectEqual(@as(usize, 4), got.problems.items.len);
+            var tree = try checkPackageTree(a, d, null, .{ .package_name = "demo" });
+            defer tree.deinit();
+            var same = try checkOwnPackage(a, d, "demo", &tree);
+            defer same.deinit();
+            try std.testing.expectEqual(@as(usize, 4), same.problems.items.len);
 
             const text = (try readOwnFile(a, d, PROVENANCE_FILE, MANIFEST_MAX_BYTES)).?;
             defer a.free(text);
@@ -2778,13 +2837,13 @@ test "error-path: checkOwnPackage, readOwnFile, addProvenance" {
 
     // A build.zig.zon that does not parse is an error: without it nobody knows what a fetch by Zig keeps.
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = " });
-    try std.testing.expectError(error.InvalidAdapter, checkOwnPackage(std.testing.allocator, &dir, "demo", null));
+    try std.testing.expectError(error.InvalidAdapter, checkOwnFolder(std.testing.allocator, &dir, "demo"));
     try tmp.dir.deleteFile(io, "build.zig.zon");
 
     // A folder in the place of the file is an error, not "no file".
     try tmp.dir.deleteFile(io, PROVENANCE_FILE);
     try tmp.dir.createDirPath(io, PROVENANCE_FILE);
-    try std.testing.expectError(error.UnreadableRootLicense, checkOwnPackage(std.testing.allocator, &dir, "demo", null));
+    try std.testing.expectError(error.UnreadableRootLicense, checkOwnFolder(std.testing.allocator, &dir, "demo"));
 }
 
 // ── Declared-License Reader (root-only, never blocks, fails on unreadable root) ──
