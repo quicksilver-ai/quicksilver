@@ -86,5 +86,6 @@ qpk publish --apply --tag-only
 
 - **Security scan**: `qpk publish` refuses files that a package may not have (symlinks, undeclared native binaries, pickle weights, spoofed weights). Suspicious words in a file are only warnings, so `security.waive:` in `quickpack.yaml` has no effect; do not add it.
 - **Signing & publisher trust**: configure publisher signing with `qpk key generate <name>`, `qpk key select <name>` and `qpk config set publish.sign true`, and verify third-party publisher fingerprints out-of-band before `qpk trust add`.
+- **Keys of dependencies**: a GitHub dependency of another publisher with a `version:` needs `publisher_key: ssh-ed25519 AAAA...` in its entry and `schema: 2` at the top of the file, or `qpk publish` stops. `qpk add` writes both if the user trusts the publisher. Never copy the key from the release alone ([rules](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#name-the-keys-of-your-dependencies)).
 
 Related: `qpk-simple`, `quickpack`, `quickengine-authoring`, `quickbackend-authoring`, `quicksilver-dev`.

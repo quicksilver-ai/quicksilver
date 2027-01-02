@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single owner of the small settings files that `qpk` keeps for a user: `config.yaml`,
-//! `qpk-config.yaml` and `allowed_signers`.
+//! `qpk-config.yaml`, `allowed_signers` and `revoked_keys`.
 //!
 //! Two commands can change one file at the same time. So a write exists only on `Update`, which
 //! holds an exclusive lock from before the read until after the write. The lock file is

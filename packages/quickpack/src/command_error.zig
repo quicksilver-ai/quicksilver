@@ -495,6 +495,21 @@ const rows = [_]Row{
         .tip = "then remove a publisher that you do not need",
     },
     .{
+        .names = &.{"InvalidRevokedKeys"},
+        .what = "the file with the keys that you revoked is not valid",
+        .tip = "correct the line that is named above",
+    },
+    .{
+        .names = &.{"RevokedKeysFull"},
+        .what = "the file with the keys that you revoked has no room for another key",
+        .tip = "remove notes that you do not need from `revoked_keys`, beside `allowed_signers`",
+    },
+    .{
+        .names = &.{ "RevokedKey", "KeyNotAllowed" },
+        .what = "a release is signed with a key that is not allowed here",
+        .next = &.{.{ .id = .trust_list }},
+    },
+    .{
         .names = &.{ "InvalidPublisherName", "InvalidTrustOverride", "OfficialPublisherReserved", "TrustedKeyNotFound" },
         .what = "this publisher or key cannot be used here",
         .next = &.{.{ .id = .trust_list }},
@@ -661,6 +676,11 @@ const rows = [_]Row{
         .names = &.{"DependencyNotReady"},
         .what = "the package needs another one of its repository that nobody could install as it is",
         .tip = "correct its version, the range or `publish:`, or publish that one first",
+    },
+    .{
+        .names = &.{"PublisherKeyMissing"},
+        .what = "the package needs one of another publisher, and does not say which key signs it",
+        .tip = "add `publisher_key:` to the entry of that dependency",
     },
     .{
         .names = &.{"ConfirmationRequired"},
