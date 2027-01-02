@@ -46,6 +46,8 @@ class User:
 
     def __init__(self, work, name, version="", path="", env=None, zig=""):
         self.name, self.mark = name, work / name / "compiler-was-called"
+        # qpk starts each build with an empty cache. With six test groups side by side on a small machine of GitHub, two builds took 530 s.
+        self.seconds = 1800 if zig else 600
         home, traps, self.project = work / name / "home", work / name / "traps", work / name / "project"
         for folder in (home, traps, self.project):
             folder.mkdir(parents=True)
@@ -61,7 +63,7 @@ class User:
 
     def run(self, command):
         print(f"{time.monotonic() - start:7.1f}s [{self.name}] $ {command}", flush=True)
-        r = subprocess.run(["/bin/bash", "-o", "pipefail", "-c", command], cwd=self.project, env=self.env, timeout=600,
+        r = subprocess.run(["/bin/bash", "-o", "pipefail", "-c", command], cwd=self.project, env=self.env, timeout=self.seconds,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         for line in r.stdout.splitlines()[-100:]:
             print("          | " + line[:400], flush=True)
