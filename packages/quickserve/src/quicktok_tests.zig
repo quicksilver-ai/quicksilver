@@ -808,6 +808,9 @@ const ThinkEngineState = struct {
     saw_tool_gate: bool = false,
     last_tool_gate_opener: ?[]u32 = null,
     last_tool_gate_think_end: u32 = qe.no_token,
+    caps_grammar: bool = false,
+    /// The grammar of the last request. `text` is a copy.
+    last_grammar: ?struct { kind: qe.GrammarKind, text: []u8, after: u32 } = null,
     cancelled: std.atomic.Value(bool) = .init(false),
     /// Wait before each batch. The tokens then come from a thread of their own, after `submit` returned.
     batch_delay_ms: u32 = 0,
@@ -819,6 +822,7 @@ const ThinkEngineState = struct {
         if (self.emitter) |t| t.join();
         if (self.last_prompt) |p| self.gpa.free(p);
         if (self.last_tool_gate_opener) |op| self.gpa.free(op);
+        if (self.last_grammar) |g| self.gpa.free(g.text);
     }
 };
 
@@ -832,7 +836,7 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
     info.* = .{
         .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qwen4-test"),
         .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
-        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate, .prefix_cache = st.caps_prefix_cache },
+        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate, .grammar = st.caps_grammar, .prefix_cache = st.caps_prefix_cache },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
@@ -864,6 +868,11 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
         st.last_tool_gate_opener = st.gpa.dupe(u32, qe.items(u32, tg.opener)) catch null;
         st.last_tool_gate_think_end = tg.think_end;
     }
+    if (st.last_grammar) |prev| st.gpa.free(prev.text);
+    st.last_grammar = if (req.grammar) |g|
+        (if (st.gpa.dupe(u8, g.text.slice())) |text| .{ .kind = g.kind, .text = text, .after = g.after } else |_| null)
+    else
+        null;
     st.mu.unlock(st.io);
 
     const prompt_len: u32 = @intCast(prompt.len);
@@ -3818,6 +3827,99 @@ test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished 
     }
 }
 
+test "quickserve+quicktok (#2414): response_format reaches the engine, and what it cannot enforce is a 400 by name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qwen_tpl = try qt.Template.open(gpa, QWEN_XML_TOOL_TEMPLATE, null);
+    defer qwen_tpl.deinit();
+    const answer = try qt_tok.encodeAlloc(gpa, "</think>\n{}", .{ .add_special_tokens = false, .encode_special_tokens = false });
+    defer gpa.free(answer);
+    const batches = try singleTokenBatchesAlloc(gpa, answer);
+    defer gpa.free(batches);
+
+    const Want = union(enum) { none, grammar: struct { kind: qe.GrammarKind, text: []const u8 }, refused: []const u8 };
+    const schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"a\"],\"additionalProperties\":false}";
+    const tool = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],";
+    const cases = [_]struct { caps: bool = true, extra: []const u8 = "", format: []const u8, want: Want }{
+        .{ .format = "null", .want = .none },
+        .{ .format = "{\"type\":\"text\"}", .want = .none },
+        .{ .format = "{\"type\":\"json_object\"}", .want = .{ .grammar = .{ .kind = .json_object, .text = "" } } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"strict\":true,\"schema\":" ++ schema ++ "}}", .want = .{ .grammar = .{ .kind = .json_schema, .text = schema } } },
+        .{ .caps = false, .format = "{\"type\":\"json_object\"}", .want = .{ .refused = "unsupported_capability" } },
+        .{ .extra = tool, .format = "{\"type\":\"json_object\"}", .want = .{ .refused = "together with 'tools'" } },
+        .{ .format = "\"json_object\"", .want = .{ .refused = "must be an object" } },
+        .{ .format = "{}", .want = .{ .refused = "missing 'type'" } },
+        .{ .format = "{\"type\":1}", .want = .{ .refused = "must be a string" } },
+        .{ .format = "{\"type\":\"xml\"}", .want = .{ .refused = "must be 'text', 'json_object' or 'json_schema'" } },
+        .{ .format = "{\"type\":\"json_schema\"}", .want = .{ .refused = "missing 'json_schema'" } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":[]}", .want = .{ .refused = "'response_format.json_schema' must be an object" } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\"}}", .want = .{ .refused = "missing 'schema'" } },
+        .{ .format = "{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"string\",\"pattern\":\"a\"}}}", .want = .{ .refused = "'pattern' is not supported" } },
+    };
+    for ([_]bool{ true, false }) |caps| {
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = batches, .caps_grammar = caps };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{ .model_dir = "m", .served_model_name = "qwen4-test" }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&qwen_tpl, null);
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        for (cases) |case| {
+            if (case.caps != caps) continue;
+            errdefer std.debug.print("response_format {s}\n", .{case.format});
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}\"response_format\":{s}}}",
+                .{ case.extra, case.format },
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            switch (case.want) {
+                .refused => |text| {
+                    try std.testing.expectEqual(@as(u16, 400), r.status);
+                    try std.testing.expect(std.mem.indexOf(u8, r.body, text) != null);
+                },
+                .none => {
+                    try std.testing.expectEqual(@as(u16, 200), r.status);
+                    st.mu.lockUncancelable(io);
+                    defer st.mu.unlock(io);
+                    try std.testing.expect(st.last_grammar == null);
+                },
+                .grammar => |want| {
+                    try std.testing.expectEqual(@as(u16, 200), r.status);
+                    st.mu.lockUncancelable(io);
+                    defer st.mu.unlock(io);
+                    const got = st.last_grammar orelse return error.NoGrammar;
+                    try std.testing.expectEqual(want.kind, got.kind);
+                    try std.testing.expectEqualStrings(want.text, got.text);
+                    try std.testing.expectEqual(@as(u32, 4), got.after);
+                },
+            }
+        }
+    }
+}
+
 test "quickserve+quicktok (#1668): tool_choice required and named function fail-closed without Caps.tool_gate, forward Request.tool_gate when supported, and allow auto everywhere" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -5617,6 +5719,9 @@ const VisionMockState = struct {
     captured_prompt: []u32 = &.{},
     captured_media: std.ArrayList(VisionCapturedMedia) = .empty,
     captured_cache: qe.CacheHint = .{},
+    /// Whether the engine declares `Caps.grammar`, and the schema of the last request.
+    grammar: bool = false,
+    captured_schema: std.ArrayList(u8) = .empty,
 
     fn reset(self: *VisionMockState) void {
         self.mu.lockUncancelable(self.io);
@@ -5631,6 +5736,7 @@ const VisionMockState = struct {
     fn deinit(self: *VisionMockState) void {
         self.reset();
         self.captured_media.deinit(self.gpa);
+        self.captured_schema.deinit(self.gpa);
     }
 };
 
@@ -5639,7 +5745,7 @@ var g_vision_state: ?*VisionMockState = null;
 fn visionOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
     info.* = .{
         .vocab_size = 32,
-        .caps = .{ .images = true, .prefix_cache = true },
+        .caps = .{ .images = true, .prefix_cache = true, .grammar = g_vision_state.?.grammar },
         .context_window = 512,
         .max_concurrent = 4,
     };
@@ -5672,6 +5778,8 @@ fn visionSubmit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink)
         }) catch {};
     }
     st.captured_cache = req.cache;
+    st.captured_schema.clearRetainingCapacity();
+    if (req.grammar) |g| st.captured_schema.appendSlice(st.gpa, g.text.slice()) catch {};
     st.mu.unlock(st.io);
 
     const prompt_len: u32 = @intCast(req.prompt.len);
@@ -5913,6 +6021,54 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             try std.testing.expect(std.mem.indexOf(u8, r.body, "server_busy") != null);
             try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
         }
+    }
+
+    // 3d. An image and a JSON schema in one request (#2414): both reach an engine that has both capabilities, and an
+    // engine without `grammar` gives a 400 that names `response_format`.
+    for ([_]bool{ true, false }) |has_grammar| {
+        st.reset();
+        st.grammar = has_grammar;
+        defer st.grammar = false;
+        var host_js = try qs.EngineHost.open(gpa, &vision_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "vlm-json",
+        }, 1700000000, null);
+        defer host_js.close();
+        var srv_js = try qs.HttpServer.bind(gpa, io, &host_js, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port_js = srv_js.boundPort();
+        const th_js = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv_js});
+        defer {
+            srv_js.stop();
+            th_js.join();
+            srv_js.deinit();
+        }
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"vlm-json\",\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"n\",\"schema\":{{\"type\":\"boolean\"}}}}}}," ++
+                "\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+            .{png_1x1_red},
+        );
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port_js, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        errdefer std.debug.print("grammar={} -> {d} {s}\n", .{ has_grammar, r.status, r.body });
+        if (has_grammar) {
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+            try std.testing.expectEqual(@as(usize, 1), st.captured_media.items.len);
+            try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, st.captured_media.items[0].rgb);
+            try std.testing.expectEqualStrings("{\"type\":\"boolean\"}", st.captured_schema.items);
+        } else {
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "response_format") != null);
+            try std.testing.expectEqual(@as(usize, 0), st.captured_media.items.len);
+        }
+        try std.testing.expectEqual(@as(usize, 0), srv_js.request_budget.currentTotalUsed());
     }
 
     // 4. Engine declaring Caps.images without media_rows hook fails closed with 400 unsupported_capability.

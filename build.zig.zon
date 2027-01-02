@@ -54,6 +54,7 @@
         "packages/quicksilver-core",
         "packages/quickstream",
         "packages/quickterm",
+        "packages/quickgrammar",
         "packages/quicktok",
         "packages/quickweights",
         "scripts",

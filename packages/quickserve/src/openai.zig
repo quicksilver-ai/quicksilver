@@ -619,6 +619,8 @@ pub fn capabilityRefusal(caps: qe.Caps, req: *const qe.Request) ?ErrorResponse {
         .{ .param = "echo", .message = "the loaded model does not support logprobs of the prompt; leave out echo or logprobs" }
     else if (std.mem.eql(u8, name, "tool_gate"))
         .{ .param = "tool_choice", .message = "the loaded model does not support a forced tool call; leave out tool_choice or set it to \"auto\"" }
+    else if (std.mem.eql(u8, name, "grammar"))
+        .{ .param = "response_format", .message = "the loaded model does not support JSON output; leave out response_format or set its type to \"text\"" }
     else
         .{ .param = null, .message = "the loaded model does not support a feature that this request needs" };
     return .{
@@ -1334,10 +1336,11 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
+        return startConstrained(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, null, &.{}, diag_ctx);
     }
 
-    pub fn startWithToolGate(
+    /// A chat request: its answer may have to begin with a tool call or be JSON, and its prompt may have images.
+    pub fn startConstrained(
         io: std.Io,
         gpa: Allocator,
         arena: Allocator,
@@ -1349,27 +1352,11 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
-        diag_ctx: DiagContext,
-    ) StartResult {
-        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, &.{}, diag_ctx);
-    }
-
-    pub fn startWithToolGateAndMedia(
-        io: std.Io,
-        gpa: Allocator,
-        arena: Allocator,
-        host: *engine_host.EngineHost,
-        tracker: ?InflightTracker,
-        prompt_tokens: []const u32,
-        max_tokens: u32,
-        sampling: SamplingParams,
-        req_logprobs: u8,
-        cache: qe.CacheHint,
-        tool_gate: ?*const qe.ToolGate,
+        grammar: ?*const qe.Grammar,
         media: []const qe.Media,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, media, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, grammar, media, diag_ctx);
     }
 
     pub fn startWithCache(
@@ -1385,7 +1372,7 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, &.{}, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, null, &.{}, diag_ctx);
     }
 
     pub fn startWithCacheAndPromptLogprobs(
@@ -1402,7 +1389,7 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, &.{}, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, null, &.{}, diag_ctx);
     }
 
     fn startFull(
@@ -1418,6 +1405,7 @@ pub const ActiveGeneration = struct {
         prompt_logprobs: bool,
         cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
+        grammar: ?*const qe.Grammar,
         media: []const qe.Media,
         diag_ctx: DiagContext,
     ) StartResult {
@@ -1441,6 +1429,7 @@ pub const ActiveGeneration = struct {
             .eos = qe.span(u32, host.info.eosSlice()),
             .logprobs = req_logprobs,
             .tool_gate = tool_gate,
+            .grammar = grammar,
             .cache = cache,
             .prompt_logprobs = prompt_logprobs,
         };

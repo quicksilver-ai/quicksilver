@@ -12,7 +12,7 @@ Use it to serve a model on your own machine. You need two things:
 Do not use it in these cases:
 
 - You have a weight pack but no engine for it. `qsrv` contains no model code of its own.
-- You need several models in one process, images, audio, or output that must follow a JSON schema.
+- You need several models in one process, images or audio.
 
 `qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
 
@@ -131,6 +131,19 @@ A `/v1/completions` request with `"echo": true` and `"logprobs"` of 1 or more li
 
 A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides. A request that names no effort gets the template's default, also with `"enable_thinking": true`. For Qwen3.8 and Muse 1.5 this is their highest effort, and `"reasoning_effort"` shortens it.
 
+### JSON output
+
+A chat request can ask for JSON with `response_format`, as in the OpenAI API. This needs an engine with the capability `grammar`: the start line of `qsrv` then has `grammar` in `caps=`. Another engine gives status 400.
+
+- `{"type":"json_object"}`: the answer is any JSON object.
+- `{"type":"json_schema","json_schema":{"name":"…","schema":{…}}}`: the answer follows the schema. `qsrv` always enforces it, also with `"strict": false`.
+
+Describe the format in your prompt too. `qsrv` does not show the schema to the model, it only stops the model from leaving it.
+
+`qsrv` never ignores a part of the schema that it cannot enforce. It answers with status 400 and names the part. Today these are, for example, `pattern`, `format`, `minimum`, `maximum`, `allOf`, and a union of two objects. A value that can also be `null` works. The [quickgrammar README](../quickgrammar/README.md#which-schemas-work) has the whole list.
+
+The thinking of the model is free text, and the JSON starts after it. If the answer reaches `max_tokens`, the JSON is cut off and `finish_reason` is `length`. One of your `stop` strings can cut it off too. `tools` together with JSON output is refused.
+
 ### Compare two models
 
 `qsrv kl-eval` is a quick check for authors of engines, kernels and weight packs. It runs a reference and then a candidate on the same short prompt and compares their next-token probabilities at every position.
@@ -208,7 +221,7 @@ When a request fails, the body contains an `error` object with a message:
 
 | Status | Cause |
 | --- | --- |
-| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body, or a body that ends before its `Content-Length`. For these HTTP faults, `qsrv` closes the connection. |
+| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the engine or `qsrv` cannot do the `response_format` of a chat (see [JSON output](#json-output)), or the request has more tokens than the context holds. Also a malformed request line, header or chunked body, or a body that ends before its `Content-Length`. For these HTTP faults, `qsrv` closes the connection. |
 | 401 | The API key is missing or wrong. |
 | 403 | Without a key (`--api-key-file` or `--api-key`): the request's `Origin` or `Host` is not allowed. See `--allow-origin`. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |

@@ -17,6 +17,7 @@
         .qsgate = .{ .path = "../qsgate" },
         .quickdevice = .{ .path = "../quickdevice" },
         .quickengine = .{ .path = "../quickengine" },
+        .quickgrammar = .{ .path = "../quickgrammar" },
         .quickpack = .{ .path = "../quickpack" },
         .quickstream = .{ .path = "../quickstream" },
         .quickterm = .{ .path = "../quickterm" },

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qe = @import("quickengine");
+const quickgrammar = @import("quickgrammar");
 const quicktok = @import("quicktok");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
@@ -38,13 +39,79 @@ pub const ChatRequest = struct {
     logprobs: bool = false,
     top_logprobs: u8 = 0,
     sampling: openai.SamplingParams = .{},
+    /// What the answer must be; null for plain text. Its text lives as long as the prepare-phase memory.
+    json: ?JsonOutput = null,
     slices: quicktok.ChatRawSlices = .{},
+};
+
+/// The engine reads `text` with the same `quickgrammar.Schema.parse` that checked it here.
+pub const JsonOutput = struct {
+    kind: qe.GrammarKind,
+    text: []const u8 = "",
 };
 
 pub const ParseChatResult = union(enum) {
     ok: ChatRequest,
     err: openai.ErrorResponse,
 };
+
+const ParseFormatResult = union(enum) {
+    ok: ?JsonOutput,
+    err: openai.ErrorResponse,
+};
+
+fn badResponseFormat(message: []const u8) openai.ErrorResponse {
+    return .{
+        .status = .bad_request,
+        .message = message,
+        .err_type = "invalid_request_error",
+        .param = "response_format",
+    };
+}
+
+fn parseResponseFormat(arena: Allocator, value: std.json.Value) Allocator.Error!ParseFormatResult {
+    if (value == .null) return .{ .ok = null };
+    if (value != .object) return .{ .err = badResponseFormat("'response_format' must be an object") };
+    const kind = value.object.get("type") orelse return .{ .err = badResponseFormat("'response_format' missing 'type'") };
+    if (kind != .string) return .{ .err = badResponseFormat("'response_format.type' must be a string") };
+    if (std.mem.eql(u8, kind.string, "text")) return .{ .ok = null };
+    if (std.mem.eql(u8, kind.string, "json_object")) return .{ .ok = .{ .kind = .json_object } };
+    if (!std.mem.eql(u8, kind.string, "json_schema"))
+        return .{ .err = badResponseFormat("'response_format.type' must be 'text', 'json_object' or 'json_schema'") };
+
+    const format = value.object.get("json_schema") orelse return .{ .err = badResponseFormat("'response_format' missing 'json_schema'") };
+    if (format != .object) return .{ .err = badResponseFormat("'response_format.json_schema' must be an object") };
+    const schema = format.object.get("schema") orelse return .{ .err = badResponseFormat("'response_format.json_schema' missing 'schema'") };
+    const text = try std.json.Stringify.valueAlloc(arena, schema, .{});
+
+    var detail: quickgrammar.Detail = .{};
+    var parsed = quickgrammar.Schema.parse(arena, text, &detail) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SchemaRefused => return .{ .err = badResponseFormat(
+            try std.fmt.allocPrint(arena, "'response_format.json_schema.schema': {s}", .{detail.text()}),
+        ) },
+    };
+    parsed.deinit();
+    return .{ .ok = .{ .kind = .json_schema, .text = text } };
+}
+
+test "error-path: parseResponseFormat" {
+    const qsgate = @import("qsgate");
+    const formats = try @import("qsyaml").json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"type":"json_schema","json_schema":{"schema":{"type":"array","items":{"type":["string","null"]}}}},
+        \\ {"type":"json_schema","json_schema":{"schema":{"type":"integer","minimum":1}}}]
+    , .{});
+    defer formats.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, values: []const std.json.Value) !void {
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            try std.testing.expect(try parseResponseFormat(arena.allocator(), values[0]) == .ok);
+            try std.testing.expect(try parseResponseFormat(arena.allocator(), values[1]) == .err);
+        }
+    }.body, .{formats.value.array.items});
+    try std.testing.expect(runs >= 2);
+}
 
 const CHAT_KNOWN_KEYS = [_][]const u8{
     "model",
@@ -303,34 +370,12 @@ pub fn parseChatRequestWithWork(
         out.tools_json = tools_raw;
     }
 
-    // response_format (fail closed in v1 unless {"type":"text"})
     if (root.get("response_format")) |rf| {
-        switch (rf) {
-            .null => {},
-            .object => |obj| {
-                const tv = obj.get("type") orelse return .{ .err = .{
-                    .status = .bad_request,
-                    .message = "'response_format' missing 'type'",
-                    .err_type = "invalid_request_error",
-                    .param = "response_format",
-                } };
-                if (tv != .string or !std.mem.eql(u8, tv.string, "text")) {
-                    return .{ .err = .{
-                        .status = .bad_request,
-                        .message = "structured 'response_format' is not supported in v1",
-                        .err_type = "invalid_request_error",
-                        .param = "response_format",
-                        .code = "unsupported_capability",
-                    } };
-                }
-            },
-            else => return .{ .err = .{
-                .status = .bad_request,
-                .message = "'response_format' must be an object",
-                .err_type = "invalid_request_error",
-                .param = "response_format",
-            } },
+        switch (try parseResponseFormat(out_arena, rf)) {
+            .ok => |json| out.json = json,
+            .err => |e| return .{ .err = e },
         }
+        if (out.json != null and out.has_tools) return .{ .err = badResponseFormat("JSON output together with 'tools' is not supported") };
     }
 
     // max_tokens / max_completion_tokens (`max_completion_tokens` takes precedence)
@@ -1185,7 +1230,7 @@ pub fn handleChatCompletions(
 
 /// Handle `POST /v1/chat/completions` with two-phase memory accounting: all prepare-phase memory
 /// (`body_owned`, `prep_arena`, and decoded `prepared_media`, all backed by `req_alloc`) is freed
-/// immediately after `ActiveGeneration.startWithToolGateAndMedia` returns, before waiting or
+/// immediately after `ActiveGeneration.startConstrained` returns, before waiting or
 /// streaming.
 pub fn handleChatCompletionsWithBudget(
     req: *std.http.Server.Request,
@@ -1240,6 +1285,13 @@ pub fn handleChatCompletionsWithBudget(
     // engine without `tool_gate`. Fail closed with 400 `unsupported_capability` whenever the active
     // chat template has no known tool-call opener, the opener cannot be encoded, or the loaded
     // engine does not advertise `Caps.tool_gate`.
+    // `no_token` when thinking is disabled or `</think>` is already closed in the prompt: the forced opener or the
+    // JSON then starts at token 0.
+    const think_end: u32 = if (think_split) |ts|
+        (if (ts.prompt_opened_think) ts.pair.close_id else qe.no_token)
+    else
+        qe.no_token;
+    const grammar: ?qe.Grammar = if (prep_req.json) |json| .{ .kind = json.kind, .text = .of(json.text), .after = think_end } else null;
     var tool_gate_val: qe.ToolGate = undefined;
     var tool_gate_ptr: ?*const qe.ToolGate = null;
     if (prep_req.forced_tool) |ft| {
@@ -1319,12 +1371,6 @@ pub fn handleChatCompletionsWithBudget(
             });
             return;
         }
-        // Host passes `no_token` whenever thinking is disabled or `</think>` is already closed
-        // in the prompt (`!ts.prompt_opened_think`), so the engine forces the opener at token 0.
-        const think_end: u32 = if (think_split) |ts|
-            (if (ts.prompt_opened_think) ts.pair.close_id else qe.no_token)
-        else
-            qe.no_token;
         tool_gate_val = .{
             .opener = qe.span(u32, opener_ids),
             .names = .{},
@@ -1387,7 +1433,7 @@ pub fn handleChatCompletionsWithBudget(
         .{ .history_len = 0, .keep = false, .cold = true }
     else
         .{ .history_len = prepared.history_len };
-    const start_res = openai.ActiveGeneration.startWithToolGateAndMedia(
+    const start_res = openai.ActiveGeneration.startConstrained(
         io,
         gpa,
         resp_arena,
@@ -1399,10 +1445,11 @@ pub fn handleChatCompletionsWithBudget(
         req_logprobs,
         req_cache,
         tool_gate_ptr,
+        if (grammar) |*g| g else null,
         prepared.prepared_media.media,
         req_diag,
     );
-    // Engine deep-copies prompt tokens, tool gate, and media during `submit`; release all
+    // Engine deep-copies prompt tokens, tool gate, grammar, and media during `submit`; release all
     // prepare-phase memory (media buffers, parse/render/tokenize arena, and raw body) now.
     prepared.prepared_media.deinit(work_alloc);
     media_released = true;
