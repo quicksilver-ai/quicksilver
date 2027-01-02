@@ -1529,6 +1529,8 @@ pub const RenderOptions = struct {
     /// Accept `image_url` / `image` content parts during D10 normalization and populate
     /// `RenderedSpans.image_urls`.
     allow_images: bool = false,
+    /// Rewrite message role `"developer"` to `"system"` during normalization.
+    developer_as_system: bool = false,
 };
 
 fn isAllAsciiWhitespace(bytes: []const u8) bool {
@@ -2801,8 +2803,10 @@ pub const Template = struct {
         var req_obj = try normalize.normalizeChatSlicesInto(
             aa,
             slices,
-            self.source_bytes,
-            .{ .allow_images = options.allow_images },
+            .{
+                .allow_images = options.allow_images,
+                .developer_as_system = options.developer_as_system,
+            },
             &image_urls_aa,
         );
         return self.renderNormalizedObjectAlloc(aa, out_alloc, &req_obj, image_urls_aa.items, now_unix_secs, options);
@@ -2846,8 +2850,10 @@ pub const Template = struct {
         var req_obj = try normalize.normalizeChatObjectInto(
             aa,
             parsed.object,
-            null,
-            .{ .allow_images = options.allow_images },
+            .{
+                .allow_images = options.allow_images,
+                .developer_as_system = options.developer_as_system,
+            },
             &image_urls_aa,
         );
         return self.renderNormalizedObjectAlloc(aa, allocator, &req_obj, image_urls_aa.items, now_unix_secs, options);
@@ -3061,15 +3067,12 @@ test "error-path: Template.renderSlicesOptionsAlloc, Template.renderNormalizedOb
     var tpl = try Template.open(std.testing.allocator, tpl_src, null);
     defer tpl.deinit();
 
-    const full_req =
-        \\{"model":"m","unknown_top":{"huge":[1,2,3]},"messages":[{"role":"developer","content":"sys"},{"role":"assistant","content":"ok","reasoning_content":"thought","custom_nested":"keep"},{"role":"user","content":"hi"}],"add_generation_prompt":true}
-    ;
     const slices: ChatRawSlices = .{
         .messages = "[{\"role\":\"developer\",\"content\":\"sys\"},{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"thought\",\"custom_nested\":\"keep\"},{\"role\":\"user\",\"content\":\"hi\"}]",
         .add_generation_prompt = "true",
     };
 
-    // Verify before/after rendered text & span parity with `renderSpansOptionsAlloc`.
+    // Verify rendered text and span parity with `renderSpansOptionsAlloc` when `developer_as_system` is set.
     var ref_sp = try tpl.renderSpansOptionsAlloc(
         std.testing.allocator,
         "{\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"thought\",\"custom_nested\":\"keep\"},{\"role\":\"user\",\"content\":\"hi\"}],\"add_generation_prompt\":true}",
@@ -3080,20 +3083,23 @@ test "error-path: Template.renderSlicesOptionsAlloc, Template.renderNormalizedOb
 
     const runs = try qsgate.run(struct {
         fn go(a: Allocator, t: *const Template, sl: ChatRawSlices, expected_bytes: []const u8, expected_gen_at: usize) !void {
-            var sp = try t.renderSlicesOptionsAlloc(a, a, sl, 1700000000, .{ .find_generation_prompt = true });
+            var sp = try t.renderSlicesOptionsAlloc(a, a, sl, 1700000000, .{ .find_generation_prompt = true, .developer_as_system = true });
             defer sp.deinit(a);
             try std.testing.expectEqualStrings(expected_bytes, sp.bytes);
             try std.testing.expectEqual(expected_gen_at, sp.generation_prompt_at);
 
+            var sp_keep = try t.renderSlicesOptionsAlloc(a, a, sl, 1700000000, .{ .find_generation_prompt = true, .developer_as_system = false });
+            defer sp_keep.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, sp_keep.bytes, "<|im_start|>developer\nsys") != null);
+
             var tmp = std.heap.ArenaAllocator.init(a);
             defer tmp.deinit();
             var imgs: std.ArrayList([]const u8) = .empty;
-            var norm = try normalize.normalizeChatSlicesInto(tmp.allocator(), sl, t.sourceBytes(), .{}, &imgs);
+            var norm = try normalize.normalizeChatSlicesInto(tmp.allocator(), sl, .{ .developer_as_system = true }, &imgs);
             var sp2 = try t.renderNormalizedObjectAlloc(tmp.allocator(), a, &norm, imgs.items, 1700000000, .{ .find_generation_prompt = true });
             defer sp2.deinit(a);
             try std.testing.expectEqualStrings(expected_bytes, sp2.bytes);
         }
     }.go, .{ &tpl, slices, ref_sp.bytes, ref_sp.generation_prompt_at });
     try std.testing.expect(runs >= 2);
-    _ = full_req;
 }

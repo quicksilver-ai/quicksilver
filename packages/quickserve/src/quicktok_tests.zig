@@ -5969,7 +5969,7 @@ const GatedChatToolState = struct {
         };
         out_info.* = .{
             .caps = .{ .tool_gate = true, .batches = true },
-            .context_window = 2_000_000,
+            .context_window = 8_000_000,
             .vocab_size = 256,
             .max_concurrent = 4,
         };
@@ -6112,13 +6112,13 @@ test "quicktok-http: chat render parity with unknown keys, post-submit free with
     defer qt_tpl.deinit();
     const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
 
-    // 1. Before/after equivalence: unknown top-level keys skipped with 0 value alloc,
-    // unknown nested fields inside messages/tools/kwargs preserved, developer -> system rewrite
-    // matches renderSpansAlloc byte-for-byte, and duplicate top-level keys are refused identically.
+    // 1. Unknown top-level keys are skipped without building value trees, nested fields inside
+    // messages/tools/kwargs are preserved, developer role handling follows template references,
+    // and duplicate top-level keys are refused.
     {
         const rich_req =
             \\{"model":"qt-mem-test",
-            \\"ignored_top_obj":{"a":[1,2,3,4,5],"nested":{"x":"big"}},
+            \\"ignored_top_obj":{"a":[1,2,3,4,5],"nested":{"x":"extra"}},
             \\"messages":[
             \\  {"role":"developer","content":"be brief"},
             \\  {"role":"assistant","content":"hi","reasoning_content":"plan","custom_tag":"keep"},
@@ -6135,6 +6135,7 @@ test "quicktok-http: chat render parity with unknown keys, post-submit free with
         try std.testing.expectEqualStrings("qt-mem-test", parsed.ok.model);
         try std.testing.expect(parsed.ok.has_tools);
 
+        // Template without `'developer'` rewrites role `developer` -> `system`.
         const new_rendered = try chat_tpl.renderSlicesAlloc(gpa, prep_arena.allocator(), parsed.ok.slices, rich_req, 1700000000, true, .{ .find_generation_prompt = true });
         const ref_rendered = try chat_tpl.renderSpansAlloc(prep_arena.allocator(), rich_req, 1700000000, true, .{ .find_generation_prompt = true });
 
@@ -6144,11 +6145,28 @@ test "quicktok-http: chat render parity with unknown keys, post-submit free with
         try std.testing.expect(std.mem.indexOf(u8, new_rendered.spans.bytes, "<think>plan</think>[keep]") != null);
         try std.testing.expect(std.mem.indexOf(u8, new_rendered.spans.bytes, "<|im_start|>system\nbe brief") != null);
 
+        // Template naming `'developer'` keeps role `developer` intact.
+        const dev_tpl_src =
+            \\{% for m in messages %}{% if m.role == 'developer' %}<|im_start|>developer
+            \\{{ m.content }}<|im_end|>
+            \\{% else %}<|im_start|>{{ m.role }}
+            \\{{ m.content }}<|im_end|>
+            \\{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+            \\{% endif %}
+        ;
+        var dev_qt_tpl = try qt.Template.open(gpa, dev_tpl_src, null);
+        defer dev_qt_tpl.deinit();
+        const dev_chat_tpl = qs.ChatTemplate.initQuicktok(&dev_qt_tpl, null);
+        const dev_rendered = try dev_chat_tpl.renderSlicesAlloc(gpa, prep_arena.allocator(), parsed.ok.slices, rich_req, 1700000000, false, .{});
+        const dev_ref = try dev_chat_tpl.renderSpansAlloc(prep_arena.allocator(), rich_req, 1700000000, false, .{});
+        try std.testing.expectEqualStrings(dev_ref.spans.bytes, dev_rendered.spans.bytes);
+        try std.testing.expect(std.mem.indexOf(u8, dev_rendered.spans.bytes, "<|im_start|>developer\nbe brief") != null);
+
         const new_ids = try tok.encodeChatAlloc(prep_arena.allocator(), &new_rendered);
         const ref_ids = try tok.encodeChatAlloc(prep_arena.allocator(), &ref_rendered);
         try std.testing.expectEqualSlices(u32, ref_ids, new_ids);
 
-        // Duplicate top-level keys (known or unknown) are refused with 400 identically to before.
+        // Duplicate top-level keys (known or unknown) are refused with 400.
         const dup_known = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), "{\"model\":\"a\",\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qt-mem-test", 256, .{});
         try std.testing.expect(dup_known == .err);
         try std.testing.expectEqual(std.http.Status.bad_request, dup_known.err.status);
@@ -6270,7 +6288,7 @@ test "quicktok-http: chat render parity with unknown keys, post-submit free with
     }
 }
 
-test "quicktok: real 1M-token chat request with tools and 1M-token completion array fit under default request memory limits" {
+test "quicktok: large requests and dense minimal messages/tools fit under default limits" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -6300,18 +6318,16 @@ test "quicktok: real 1M-token chat request with tools and 1M-token completion ar
     }, 1700000000, null);
     defer host.close();
 
-    // Default limits: 128 MiB per-request, 256 MiB total.
     const default_limits = qs.request_memory.resolveLimits(null, null, qs.http_server.DEFAULT_MAX_BODY_BYTES);
     try std.testing.expectEqual(qs.request_memory.DEFAULT_PER_REQUEST_LIMIT_BYTES, default_limits.per_request_bytes);
 
-    // 1. Real 1,000,000-token chat request with tools.
+    // 1. Long chat request with tools.
     {
         var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
         var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
         defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
         const wa = req_alloc.allocator();
 
-        // Build body under `req_alloc` so body + parse + template render + tokenization all count.
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(wa);
         try body.appendSlice(wa, "{\"model\":\"qt-mem-test\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search documents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"");
@@ -6340,15 +6356,16 @@ test "quicktok: real 1M-token chat request with tools and 1M-token completion ar
             .ok => |p| {
                 try std.testing.expect(p.prompt_tokens.len >= 1_000_000);
                 try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes);
+                std.debug.print("request-memory peak (long chat): {d} bytes (limit={d})\n", .{ req_alloc.peak_used, default_limits.per_request_bytes });
             },
             .err => |e| {
-                std.debug.print("1M-token chat request failed unexpectedly: {s}\n", .{e.message});
+                std.debug.print("long chat request failed unexpectedly: {s}\n", .{e.message});
                 return error.TestUnexpectedResult;
             },
         }
     }
 
-    // 2. Real 1,000,000-token ID array completion request.
+    // 2. Long token-ID array completion request.
     {
         var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
         var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
@@ -6370,5 +6387,116 @@ test "quicktok: real 1M-token chat request with tools and 1M-token completion ar
         try std.testing.expect(parsed == .ok);
         try std.testing.expectEqual(@as(usize, 1_000_000), parsed.ok.prompt.tokens.len);
         try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes);
+        std.debug.print("request-memory peak (token-id array): {d} bytes (limit={d})\n", .{ req_alloc.peak_used, default_limits.per_request_bytes });
     }
+
+    var dense_failed = false;
+
+    // 3. Dense minimal `messages` body just under DEFAULT_MAX_BODY_BYTES at default limits.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        const prefix = "{\"model\":\"qt-mem-test\",\"messages\":[";
+        const elem = "{\"role\":\"user\",\"content\":\"a\"}";
+        const suffix = "]}";
+        const target_max = qs.http_server.DEFAULT_MAX_BODY_BYTES - 64;
+        const count = (target_max - prefix.len - suffix.len) / (elem.len + 1);
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.ensureTotalCapacity(wa, target_max);
+        body.appendSliceAssumeCapacity(prefix);
+        for (0..count) |i| {
+            if (i > 0) body.appendAssumeCapacity(',');
+            body.appendSliceAssumeCapacity(elem);
+        }
+        body.appendSliceAssumeCapacity(suffix);
+        try std.testing.expect(body.items.len <= qs.http_server.DEFAULT_MAX_BODY_BYTES);
+        try std.testing.expect(body.items.len > qs.http_server.DEFAULT_MAX_BODY_BYTES - 1024);
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        var err_arena = std.heap.ArenaAllocator.init(gpa);
+        defer err_arena.deinit();
+
+        const res = qs.chat_completions.prepareChatWithBudget(
+            io,
+            prep_arena.allocator(),
+            err_arena.allocator(),
+            wa,
+            &req_alloc,
+            &host,
+            &tok,
+            &chat_tpl,
+            body.items,
+            .{},
+            qs.diag.Clock.monotonic(),
+        );
+        std.debug.print("request-memory peak (dense minimal messages, count={d}, body={d}): {d} bytes (limit={d})\n", .{ count, body.items.len, req_alloc.peak_used, default_limits.per_request_bytes });
+        switch (res) {
+            .ok => try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes),
+            .err => |e| {
+                std.debug.print("dense minimal messages failed: status={d} msg={s}\n", .{ @backingInt(e.status), e.message });
+                dense_failed = true;
+            },
+        }
+    }
+
+    // 4. Dense minimal `tools` body just under DEFAULT_MAX_BODY_BYTES at default limits.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        const prefix = "{\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[";
+        const elem = "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}";
+        const suffix = "]}";
+        const target_max = qs.http_server.DEFAULT_MAX_BODY_BYTES - 64;
+        const count = (target_max - prefix.len - suffix.len) / (elem.len + 1);
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.ensureTotalCapacity(wa, target_max);
+        body.appendSliceAssumeCapacity(prefix);
+        for (0..count) |i| {
+            if (i > 0) body.appendAssumeCapacity(',');
+            body.appendSliceAssumeCapacity(elem);
+        }
+        body.appendSliceAssumeCapacity(suffix);
+        try std.testing.expect(body.items.len <= qs.http_server.DEFAULT_MAX_BODY_BYTES);
+        try std.testing.expect(body.items.len > qs.http_server.DEFAULT_MAX_BODY_BYTES - 1024);
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        var err_arena = std.heap.ArenaAllocator.init(gpa);
+        defer err_arena.deinit();
+
+        const res = qs.chat_completions.prepareChatWithBudget(
+            io,
+            prep_arena.allocator(),
+            err_arena.allocator(),
+            wa,
+            &req_alloc,
+            &host,
+            &tok,
+            &chat_tpl,
+            body.items,
+            .{},
+            qs.diag.Clock.monotonic(),
+        );
+        std.debug.print("request-memory peak (dense minimal tools, count={d}, body={d}): {d} bytes (limit={d})\n", .{ count, body.items.len, req_alloc.peak_used, default_limits.per_request_bytes });
+        switch (res) {
+            .ok => try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes),
+            .err => |e| {
+                std.debug.print("dense minimal tools failed: status={d} msg={s}\n", .{ @backingInt(e.status), e.message });
+                dense_failed = true;
+            },
+        }
+    }
+
+    try std.testing.expect(!dense_failed);
 }

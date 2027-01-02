@@ -402,14 +402,19 @@ pub const RenderedChat = union(enum) {
     }
 };
 
+/// Single owner for the `qsrv` policy mapping role `developer` to `system` when a template
+/// does not reference `developer` (#1880).
+pub fn shouldRewriteDeveloperRole(template_source: []const u8) bool {
+    return std.mem.indexOf(u8, template_source, "'developer'") == null and
+        std.mem.indexOf(u8, template_source, "\"developer\"") == null;
+}
+
 /// The request with the role `developer` as `system`, for a template that does not name `developer`: it would drop the
 /// message or refuse the request (#1880). `arena` keeps the result. A request that is not valid stays as it is, and the
 /// render step reports it.
 fn requestForTemplateAlloc(arena: Allocator, raw_req_json: []const u8, template_source: []const u8) Allocator.Error![]const u8 {
     if (std.mem.indexOf(u8, raw_req_json, "developer") == null) return raw_req_json;
-    for ([_][]const u8{ "'developer'", "\"developer\"" }) |name| {
-        if (std.mem.indexOf(u8, template_source, name) != null) return raw_req_json;
-    }
+    if (!shouldRewriteDeveloperRole(template_source)) return raw_req_json;
     var root = qt.json.parseFromSliceLeaky(std.json.Value, arena, raw_req_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return raw_req_json,
@@ -456,7 +461,9 @@ pub const ChatTemplate = union(enum) {
         return switch (self.*) {
             .quicktok => |set| blk: {
                 const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
-                const sp = tpl.renderSlicesOptionsAlloc(work_alloc, out_alloc, slices, now_unix_secs, options) catch |err| return switch (err) {
+                var eff_options = options;
+                eff_options.developer_as_system = shouldRewriteDeveloperRole(tpl.sourceBytes());
+                const sp = tpl.renderSlicesOptionsAlloc(work_alloc, out_alloc, slices, now_unix_secs, eff_options) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.InvalidArg => error.InvalidArg,
                     error.InvalidUtf8 => error.InvalidUtf8,

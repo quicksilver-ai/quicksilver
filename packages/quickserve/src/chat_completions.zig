@@ -1303,15 +1303,15 @@ pub fn handleChatCompletionsWithBudget(
             return;
         }
         if (opener_ids.len > max_tokens) {
-            const message = std.fmt.allocPrint(arena, "'max_tokens' is {d}, but the tool call that 'tool_choice' requires takes {d} tokens to open; raise max_tokens", .{ max_tokens, opener_ids.len }) catch {
-                openai.respondError(req, arena, .{
+            const message = std.fmt.allocPrint(resp_arena, "'max_tokens' is {d}, but the tool call that 'tool_choice' requires takes {d} tokens to open; raise max_tokens", .{ max_tokens, opener_ids.len }) catch {
+                openai.respondError(req, resp_arena, .{
                     .status = .internal_server_error,
                     .message = "out of memory describing the max_tokens refusal",
                     .err_type = "server_error",
                 });
                 return;
             };
-            openai.respondError(req, arena, .{
+            openai.respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = message,
                 .err_type = "invalid_request_error",

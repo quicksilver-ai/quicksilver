@@ -113,7 +113,7 @@ pub const ServerConfig = struct {
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     request_memory_per_mb: ?u64 = null,
     request_memory_total_mb: ?u64 = null,
-    /// Exact byte overrides used by tests to exercise tight limits without allocating gigabytes.
+    /// Exact byte overrides used by tests to exercise tight limits cleanly.
     request_memory_per_bytes: ?usize = null,
     request_memory_total_bytes: ?usize = null,
     head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,

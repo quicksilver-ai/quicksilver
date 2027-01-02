@@ -112,7 +112,7 @@ pub const ExtractError = error{
 ///   and refuses non-object roots (`error.NotJsonObject`).
 /// - Refuses duplicate top-level keys (both known and unknown), matching Zig's default
 ///   `std.json.parseFromSlice(..., .{})` `.duplicate_field_behavior = .@"error"`.
-/// - Skips unknown top-level values with zero value allocations.
+/// - Skips unknown top-level values without building value trees.
 /// - Records exact raw JSON value slices `raw_json[start..end]` for keys in `known_keys`.
 pub fn extractTopLevelRawValues(
     scratch: Allocator,

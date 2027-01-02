@@ -214,9 +214,9 @@ When a request fails, the body contains an `error` object with a message:
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
-| 413 | The body is larger than `--max-body-bytes` (default 4 MiB), or the request exceeds the per-request memory limit (`--request-memory-mb`, default 128 MiB). |
+| 413 | The body is larger than `--max-body-bytes` (default 4 MiB), or the request exceeds the per-request memory limit (`--request-memory-mb`, default 512 MiB). |
 | 417 | The `Expect` header has a value other than `100-continue`. |
-| 429 | The queue of the engine is full, or waiting requests have reached the total request memory limit (`--request-memory-total-mb`, default 256 MiB; half of that is reserved for requests still sending their body). Each engine sets its own queue limit. The response includes `Retry-After: 1`; send the request again later. There is no server-side time limit for waiting in the queue. |
+| 429 | The queue of the engine is full, or waiting requests have reached the total request memory limit (`--request-memory-total-mb`, default 1024 MiB; half of that is reserved for requests still sending their body). Each engine sets its own queue limit. The response includes `Retry-After: 1`; send the request again later. There is no server-side time limit for waiting in the queue. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |

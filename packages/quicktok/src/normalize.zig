@@ -41,6 +41,10 @@ pub const NormalizeOptions = struct {
     /// arrays as `{"type":"text","text":...}` / `{"type":"image"}` for VLM templates, and
     /// return the extracted image URIs in message order.
     allow_images: bool = false,
+    /// When `true`, rewrite message role `"developer"` to `"system"` (`canonicalRole`).
+    /// Disabled by default so `quicktok` preserves `"developer"` as transformers does;
+    /// callers such as `quickserve` enable it when a template does not name `"developer"`.
+    developer_as_system: bool = false,
 };
 
 pub const NormalizedChatRequest = struct {
@@ -473,19 +477,13 @@ pub const ChatRawSlices = struct {
     reasoning_effort: ?[]const u8 = null,
 };
 
-fn templateNamesDeveloper(template_source: []const u8) bool {
-    return std.mem.indexOf(u8, template_source, "'developer'") != null or
-        std.mem.indexOf(u8, template_source, "\"developer\"") != null;
-}
-
 /// Normalizes a parsed top-level chat request object directly inside `aa` (without stringifying
-/// and re-parsing), optionally rewriting `role: "developer"` -> `"system"` when `template_source`
-/// does not reference `"developer"` (#1880). Unknown fields inside `messages`, `tools`, and
+/// and re-parsing), optionally rewriting `role: "developer"` -> `"system"` when
+/// `options.developer_as_system` is set. Unknown fields inside `messages`, `tools`, and
 /// `chat_template_kwargs` are preserved intact.
 pub fn normalizeChatObjectInto(
     aa: Allocator,
     root: std.json.ObjectMap,
-    template_source: ?[]const u8,
     options: NormalizeOptions,
     image_urls_aa: *std.ArrayList([]const u8),
 ) NormalizeError!std.json.ObjectMap {
@@ -521,7 +519,7 @@ pub fn normalizeChatObjectInto(
         return error.InvalidArg;
     }
 
-    const rewrite_developer = if (template_source) |src| !templateNamesDeveloper(src) else false;
+    const rewrite_developer = options.developer_as_system;
     var norm_msgs = std.json.Array.init(aa);
     try norm_msgs.ensureTotalCapacity(msgs_val.array.items.len + 1);
     for (msgs_val.array.items) |m| {
@@ -634,7 +632,6 @@ fn parseSliceIntoRoot(aa: Allocator, root: *std.json.ObjectMap, key: []const u8,
 pub fn normalizeChatSlicesInto(
     aa: Allocator,
     slices: ChatRawSlices,
-    template_source: ?[]const u8,
     options: NormalizeOptions,
     image_urls_aa: *std.ArrayList([]const u8),
 ) NormalizeError!std.json.ObjectMap {
@@ -649,7 +646,7 @@ pub fn normalizeChatSlicesInto(
     try parseSliceIntoRoot(aa, &root, "add_generation_prompt", slices.add_generation_prompt);
     try parseSliceIntoRoot(aa, &root, "enable_thinking", slices.enable_thinking);
     try parseSliceIntoRoot(aa, &root, "reasoning_effort", slices.reasoning_effort);
-    return normalizeChatObjectInto(aa, root, template_source, options, image_urls_aa);
+    return normalizeChatObjectInto(aa, root, options, image_urls_aa);
 }
 
 pub fn normalizeChatRequestWithOptionsAlloc(
@@ -682,7 +679,7 @@ pub fn normalizeChatRequestWithOptionsAlloc(
         return error.InvalidArg;
     }
     var image_urls_aa: std.ArrayList([]const u8) = .empty;
-    const out = try normalizeChatObjectInto(aa, parsed.object, null, options, &image_urls_aa);
+    const out = try normalizeChatObjectInto(aa, parsed.object, options, &image_urls_aa);
 
     const out_json = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = out }, .{});
     errdefer allocator.free(out_json);
@@ -807,15 +804,22 @@ test "error-path: parseSliceIntoRoot, normalizeChatSlicesInto" {
             try std.testing.expect(raw_root.get("k") != null);
 
             var imgs: std.ArrayList([]const u8) = .empty;
-            const obj = try normalizeChatSlicesInto(aa, .{
+            const kept_obj = try normalizeChatSlicesInto(aa, .{
                 .messages = "[{\"role\":\"developer\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\",\"extra_nested\":1}]",
                 .tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{}}}]",
                 .chat_template_kwargs = "{\"custom_flag\":true}",
                 .add_generation_prompt = "true",
-            }, "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}", .{}, &imgs);
-            const msgs = obj.get("messages").?.array.items;
-            try std.testing.expectEqualStrings("system", msgs[0].object.get("role").?.string);
-            try std.testing.expect(msgs[1].object.get("extra_nested") != null);
+            }, .{}, &imgs);
+            const kept_msgs = kept_obj.get("messages").?.array.items;
+            try std.testing.expectEqualStrings("developer", kept_msgs[0].object.get("role").?.string);
+            try std.testing.expect(kept_msgs[1].object.get("extra_nested") != null);
+
+            const rewritten_obj = try normalizeChatSlicesInto(aa, .{
+                .messages = "[{\"role\":\"developer\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\"}]",
+                .add_generation_prompt = "true",
+            }, .{ .developer_as_system = true }, &imgs);
+            const rewritten_msgs = rewritten_obj.get("messages").?.array.items;
+            try std.testing.expectEqualStrings("system", rewritten_msgs[0].object.get("role").?.string);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

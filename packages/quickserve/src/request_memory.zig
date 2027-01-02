@@ -19,8 +19,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const MIB: usize = 1024 * 1024;
-pub const DEFAULT_PER_REQUEST_LIMIT_MB: u64 = 128;
-pub const DEFAULT_TOTAL_LIMIT_MB: u64 = 256;
+pub const DEFAULT_PER_REQUEST_LIMIT_MB: u64 = 512;
+pub const DEFAULT_TOTAL_LIMIT_MB: u64 = 1024;
+pub const DEFAULT_BODY_MULTIPLIER: usize = 128;
 pub const DEFAULT_PER_REQUEST_LIMIT_BYTES: usize = DEFAULT_PER_REQUEST_LIMIT_MB * MIB;
 pub const DEFAULT_TOTAL_LIMIT_BYTES: usize = DEFAULT_TOTAL_LIMIT_MB * MIB;
 
@@ -47,7 +48,7 @@ pub const Limits = struct {
 pub fn resolveLimits(per_request_mb: ?u64, total_mb: ?u64, max_body_bytes: usize) Limits {
     const scaled_per: usize = @max(
         DEFAULT_PER_REQUEST_LIMIT_BYTES,
-        std.math.mul(usize, max_body_bytes, 8) catch std.math.maxInt(usize),
+        std.math.mul(usize, max_body_bytes, DEFAULT_BODY_MULTIPLIER) catch std.math.maxInt(usize),
     );
     const total_explicit: ?usize = if (total_mb) |mb|
         @max(@as(usize, 1), std.math.mul(usize, @intCast(@min(mb, std.math.maxInt(usize) / MIB)), MIB) catch std.math.maxInt(usize))

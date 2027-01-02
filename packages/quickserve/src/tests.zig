@@ -11072,9 +11072,9 @@ test "cli & diag: --request-memory-mb / --request-memory-total-mb validation and
     try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--request-memory-total-mb", "128", "--request-memory-total-mb", "128" }));
 
     const def_lim = qs.request_memory.resolveLimits(null, null, qs.http_server.DEFAULT_MAX_BODY_BYTES);
-    try std.testing.expectEqual(@as(u64, 128), def_lim.perRequestMb());
-    try std.testing.expectEqual(@as(u64, 256), def_lim.totalMb());
-    try std.testing.expectEqual(@as(u64, 128), def_lim.bodyMb());
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_PER_REQUEST_LIMIT_MB, def_lim.perRequestMb());
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_TOTAL_LIMIT_MB, def_lim.totalMb());
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_TOTAL_LIMIT_MB / 2, def_lim.bodyMb());
 
     const tot_only = qs.request_memory.resolveLimits(null, 64, qs.http_server.DEFAULT_MAX_BODY_BYTES);
     try std.testing.expectEqual(@as(u64, 64), tot_only.perRequestMb());
@@ -11099,7 +11099,7 @@ test "cli & diag: --request-memory-mb / --request-memory-total-mb validation and
         .load_s = 0.10,
         .footprint_bytes = 1024,
     });
-    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start request_memory=128MiB/req total=256MiB body=128MiB\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start request_memory=512MiB/req total=1024MiB body=512MiB\n") != null);
 }
 
 const GatedMemEngineState = struct {
