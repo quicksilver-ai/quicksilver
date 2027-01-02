@@ -4,6 +4,9 @@
 # The rule is `checkOwnPackage` in packages/quickpack/src/license.zig. This script only gives it the files.
 #
 # Usage: scripts/check-license.sh [repository]
+# A quickpack.yaml at the top of the repository gets only a check of its `license:` line and of LICENSE, because
+# here the top holds all the packages. So for a repository that is one package itself, this does not show what
+# `qpk publish --check` refuses.
 # Needs Zig 0.17.1.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"

@@ -3133,6 +3133,8 @@ fn validatePublishPackage(
         .path = @constCast(validate_dir),
     };
     const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    // The commit, also with --source-archive: `verifySuppliedSourceArchive` has compared the two, and the archive
+    // also holds other packages, which have their own `package.license`.
     const own_dir_view: store.Dir = .{ .allocator = allocator, .fd = pkg_dir_h.fd, .path = @constCast(validate_dir) };
     var gate = try publish_gate.publishLicenseGate(allocator, io, .{
         .project_name = m.name,
