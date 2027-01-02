@@ -2944,16 +2944,19 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     defer gpa.free(proj_dir);
 
     // 0 packages (missing .quickpack/) — off TTY and on TTY both fail closed naming the exact qpk command.
-    {
+    // After `qpk clean` the lock still has the packs, so `qpk install` alone comes first.
+    for ([_]struct { qpl.Scope, []const u8 }{
+        .{ .project, "no --model specified and no '.quickpack/' store found; run `qpk install` if quickpack.lock has your models (`qpk clean` removes the store), run `qpk add hf://<org>/<repo> && qpk install` for a new one, or pass --model <dir>" },
+        .{ .user, "no --model specified and no '.quickpack/' store found; run `qpk install -g` if quickpack.lock has your models (`qpk clean -g` removes the store), run `qpk add -g hf://<org>/<repo> && qpk install -g` for a new one, or pass --model <dir>" },
+    }) |case| {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
-            .scope = .project,
+            .scope = case[0],
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
         }, &diag));
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk add hf://") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install") != null);
+        try std.testing.expectEqualStrings(case[1], diag.message());
     }
     {
         var r = std.Io.Reader.fixed("");

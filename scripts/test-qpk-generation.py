@@ -1369,6 +1369,28 @@ def program_from_source(p: Project) -> None:
     assert p.file("dep", "out/tool").exists(), "a failed install changed the project"
 
 
+def update_of_all_runs_no_build(p: Project) -> None:
+    """An update of all the user's packages runs no builds. A command that its build makes names the step that builds it."""
+    work_on_the_users_packages(p)
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: out/tool\nscripts:\n  build: mkdir -p out && cp data out/tool && chmod 755 out/tool\n")
+    p.ok("approve", "dep")
+    p.ok("install")
+    command = p.root / "home/.local/bin/tool"
+    assert command.read_text() == "v1\n", "the command was not linked"
+    (dep / "data").write_text("v2\n")
+    manifest.write_text(manifest.read_text().replace("version: 0.1.0", "version: 0.2.0"))
+    r = p.run("update")
+    step = "qpk: dep is not built, and this command runs no builds; run `qpk update -g dep`, which builds it\n"
+    assert r.returncode != 0 and step in r.stderr and r.stderr.strip().endswith("error: CommandNotBuilt"), messages(r)
+    assert "tell its author" not in r.stderr, messages(r)
+    assert command.read_text() == "v1\n", "a failed update changed the command"
+    p.ok("approve", "--update", "dep")
+    p.ok("update", "dep")
+    assert command.read_text() == "v2\n", "the step did not build the new version"
+
+
 def compiled_program_from_source(p: Project) -> None:
     """A build may make the native programs of `bin:`, and no other native file. The running qpk is the program here."""
     if sys.platform == "linux":
@@ -2174,6 +2196,7 @@ CASES = (
     program_only_where_its_command_is_linked,
     old_project_lock_that_builds_a_program,
     program_from_source,
+    update_of_all_runs_no_build,
     compiled_program_from_source,
     source_only_is_not_built,
     partial_runs_keep_the_rule_of_source_only,
