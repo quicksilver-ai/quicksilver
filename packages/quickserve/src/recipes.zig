@@ -280,12 +280,32 @@ pub const ResolvedServe = struct {
     /// For a model that does not fit: what set the budget, and what helps. `formatStartupLine` names the recipe.
     pub fn memoryBudgetHint(self: *const ResolvedServe) []const u8 {
         const smaller = "a smaller model, a smaller --context, or a lower --max-concurrent.";
+        return switch (self.budgetSetBy()) {
+            .machine => "This is the most that this machine can give a model. Use " ++ smaller,
+            .flag => "--memory-budget-mb set this limit. Raise it, or use " ++ smaller,
+            .env => "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller,
+            .recipe => "The recipe set this limit. Use " ++ smaller,
+        };
+    }
+
+    /// For a recipe without a weight pack that fits. The offer compares only the packs with the budget, so no context and
+    /// no number of requests changes it.
+    pub fn weightOfferHint(self: *const ResolvedServe) []const u8 {
+        const other = "pass --model <dir> to use another pack.";
+        return switch (self.budgetSetBy()) {
+            .machine => "This is the most that this machine can give a model, and --memory-budget-mb cannot raise it. You can " ++ other,
+            .flag => "--memory-budget-mb set this limit. Raise it, or " ++ other,
+            .env => "QSRV_MEMORY_BUDGET_MB set this limit. Raise it with --memory-budget-mb, or " ++ other,
+            .recipe => "The recipe set this limit. Raise it with --memory-budget-mb, or " ++ other,
+        };
+    }
+
+    fn budgetSetBy(self: *const ResolvedServe) enum { machine, flag, env, recipe } {
         const src = self.memory_budget_source;
-        if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling"))
-            return "This is the most that this machine can give a model. Use " ++ smaller;
-        if (std.mem.eql(u8, src, "flag")) return "--memory-budget-mb set this limit. Raise it, or use " ++ smaller;
-        if (std.mem.eql(u8, src, "env")) return "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller;
-        return "The recipe set this limit. Use " ++ smaller;
+        if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling")) return .machine;
+        if (std.mem.eql(u8, src, "flag")) return .flag;
+        if (std.mem.eql(u8, src, "env")) return .env;
+        return .recipe;
     }
 };
 
@@ -2718,8 +2738,8 @@ pub const ResolveProjectModelOptions = struct {
     /// Active memory budget in bytes (`ResolvedServe.memoryBudgetBytes()`, 0 = unbounded), checked
     /// exclusively via `quickplan` (`MemoryPlan` + `fits` / `overBudget`).
     memory_budget_bytes: u64 = 0,
-    /// Optional budget-source hint (`ResolvedServe.memoryBudgetHint()`) appended when no candidate fits.
-    memory_budget_hint: []const u8 = "",
+    /// `ResolvedServe.weightOfferHint()`, appended when no candidate fits.
+    weight_offer_hint: []const u8 = "",
     /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@variant"`).
     recipe_label: ?[]const u8 = null,
     /// Optional owning engine package directory (e.g. `.quickpack/models/<engine>`) for optional-weight lookup.
@@ -4054,8 +4074,8 @@ fn resolveProjectModelCore(
                     if (smallest_name) |sname| {
                         var qmsg: quickplan.MessageBuffer = undefined;
                         const over = quickplan.overBudget(.before_open, smallest_bytes, b, &qmsg) orelse "model does not fit the memory budget";
-                        if (opts.memory_budget_hint.len > 0) {
-                            setDiag(diag, "no weight pack offered by this recipe fits (smallest is '{s}': {s}). {s}", .{ sname, over, opts.memory_budget_hint });
+                        if (opts.weight_offer_hint.len > 0) {
+                            setDiag(diag, "no weight pack offered by this recipe fits (smallest is '{s}': {s}). {s}", .{ sname, over, opts.weight_offer_hint });
                         } else {
                             setDiag(diag, "no weight pack offered by this recipe fits (smallest is '{s}': {s})", .{ sname, over });
                         }

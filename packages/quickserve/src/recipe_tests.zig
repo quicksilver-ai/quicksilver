@@ -2912,14 +2912,31 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
     }
 
-    // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps.
+    // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps. The hint
+    // of the weight offer names only --memory-budget-mb and --model: nothing else changes the offer.
     const machine = "This is the most that this machine can give a model. Use a smaller model, a smaller --context, or a lower --max-concurrent.";
-    for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8 }{
-        .{ .set = &empty_set, .hint = machine },
-        .{ .set = &rset, .flag_mb = 500000, .hint = machine },
-        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model, a smaller --context, or a lower --max-concurrent." },
-        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model, a smaller --context, or a lower --max-concurrent." },
-        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model, a smaller --context, or a lower --max-concurrent." },
+    const machine_offer = "This is the most that this machine can give a model, and --memory-budget-mb cannot raise it. You can pass --model <dir> to use another pack.";
+    for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8, offer: []const u8 }{
+        .{ .set = &empty_set, .hint = machine, .offer = machine_offer },
+        .{ .set = &rset, .flag_mb = 500000, .hint = machine, .offer = machine_offer },
+        .{
+            .set = &rset,
+            .env_mb = 32768,
+            .flag_mb = 16384,
+            .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model, a smaller --context, or a lower --max-concurrent.",
+            .offer = "--memory-budget-mb set this limit. Raise it, or pass --model <dir> to use another pack.",
+        },
+        .{
+            .set = &rset,
+            .env_mb = 32768,
+            .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model, a smaller --context, or a lower --max-concurrent.",
+            .offer = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it with --memory-budget-mb, or pass --model <dir> to use another pack.",
+        },
+        .{
+            .set = &rset,
+            .hint = "The recipe set this limit. Use a smaller model, a smaller --context, or a lower --max-concurrent.",
+            .offer = "The recipe set this limit. Raise it with --memory-budget-mb, or pass --model <dir> to use another pack.",
+        },
     }) |case| {
         var res = try qs.recipes.resolveServeConfig(gpa, .{
             .device = &mac512,
@@ -2930,6 +2947,7 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqualStrings(case.hint, res.memoryBudgetHint());
+        try std.testing.expectEqualStrings(case.offer, res.weightOfferHint());
     }
 }
 
@@ -4089,7 +4107,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .project_dir = proj_dir,
             .recipe_weight_candidates = &cands,
             .memory_budget_bytes = 20 * gib,
-            .memory_budget_hint = "This is the most that this machine can give a model.",
+            .weight_offer_hint = "Raise the limit.",
             .recipe_label = "metal/apple10",
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -4099,6 +4117,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-HINT4-E2-P4") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "20.00 GiB") != null);
+        try std.testing.expect(std.mem.endsWith(u8, diag.message(), "). Raise the limit."));
     }
 
     // Interactive TTY accepts HINT8-E4-P4 on a 64 GiB Mac, installs it, and a second start opens it with zero prompts.
