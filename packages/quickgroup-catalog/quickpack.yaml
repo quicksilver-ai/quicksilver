@@ -1,6 +1,6 @@
 package:
   name: quickgroup-catalog
-  version: 0.1.0
+  version: 0.1.1
   kind: lib
   license: Apache-2.0 AND MIT
   language: zig
@@ -67,7 +67,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-ops
-    version: "^0.1.0"
+    version: "^0.1.1"
   quickgroup-rdna-attn:
     source: github
     repo: quicksilver-ai/quicksilver
@@ -102,4 +102,4 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quicksilver-core
-    version: "^0.1.0"
+    version: "^0.1.3"

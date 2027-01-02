@@ -25,7 +25,7 @@ const metal_units = @import("metal_units");
 const metal_verify_record = @import("metal_verify_record");
 
 const IDENTITY_FORMAT = "qs-aot-identity-v1";
-const PROBE_FORMAT = "qs-aot-probe-v2";
+const PROBE_FORMAT = "qs-aot-probe-v3";
 const UNIT_DUMP_FORMAT = "qs-aot-unit-dump-v1";
 
 const MathFlagKind = enum {
@@ -70,23 +70,17 @@ const IdentityRecord = struct {
 
 const ProbeRecord = struct {
     math_flag_kind: MathFlagKind,
-    metal32_needs_min_os: bool,
     has_metal4: bool,
-    metal4_needs_min_os: bool,
     probe_metal32_base: []const u8,
-    probe_metal32_minos: []const u8,
     probe_math_fmetal: []const u8,
     probe_math_fmath: []const u8,
     probe_metal4_base: []const u8,
-    probe_metal4_minos: []const u8,
 
     fn deinit(self: ProbeRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.probe_metal32_base);
-        allocator.free(self.probe_metal32_minos);
         allocator.free(self.probe_math_fmetal);
         allocator.free(self.probe_math_fmath);
         allocator.free(self.probe_metal4_base);
-        allocator.free(self.probe_metal4_minos);
     }
 };
 
@@ -1253,26 +1247,18 @@ fn serializeProbeRecord(allocator: std.mem.Allocator, pr: ProbeRecord) ![]u8 {
         allocator,
         "format=" ++ PROBE_FORMAT ++ "\n" ++
             "math_flag_kind={s}\n" ++
-            "metal32_needs_min_os={d}\n" ++
             "has_metal4={d}\n" ++
-            "metal4_needs_min_os={d}\n" ++
             "probe_metal32_base={s}\n" ++
-            "probe_metal32_minos={s}\n" ++
             "probe_math_fmetal={s}\n" ++
             "probe_math_fmath={s}\n" ++
-            "probe_metal4_base={s}\n" ++
-            "probe_metal4_minos={s}\n",
+            "probe_metal4_base={s}\n",
         .{
             @tagName(pr.math_flag_kind),
-            @intFromBool(pr.metal32_needs_min_os),
             @intFromBool(pr.has_metal4),
-            @intFromBool(pr.metal4_needs_min_os),
             pr.probe_metal32_base,
-            pr.probe_metal32_minos,
             pr.probe_math_fmetal,
             pr.probe_math_fmath,
             pr.probe_metal4_base,
-            pr.probe_metal4_minos,
         },
     );
 }
@@ -1280,15 +1266,11 @@ fn serializeProbeRecord(allocator: std.mem.Allocator, pr: ProbeRecord) ![]u8 {
 fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRecord {
     var format_ok = false;
     var math_flag_kind: ?MathFlagKind = null;
-    var metal32_needs_min_os: ?bool = null;
     var has_metal4: ?bool = null;
-    var metal4_needs_min_os: ?bool = null;
     var probe_metal32_base: ?[]const u8 = null;
-    var probe_metal32_minos: ?[]const u8 = null;
     var probe_math_fmetal: ?[]const u8 = null;
     var probe_math_fmath: ?[]const u8 = null;
     var probe_metal4_base: ?[]const u8 = null;
-    var probe_metal4_minos: ?[]const u8 = null;
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
@@ -1303,24 +1285,16 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
             format_ok = true;
         } else if (std.mem.eql(u8, key, "math_flag_kind")) {
             math_flag_kind = try parseMathFlagKind(val);
-        } else if (std.mem.eql(u8, key, "metal32_needs_min_os")) {
-            metal32_needs_min_os = try parseBool01(val);
         } else if (std.mem.eql(u8, key, "has_metal4")) {
             has_metal4 = try parseBool01(val);
-        } else if (std.mem.eql(u8, key, "metal4_needs_min_os")) {
-            metal4_needs_min_os = try parseBool01(val);
         } else if (std.mem.eql(u8, key, "probe_metal32_base")) {
             probe_metal32_base = val;
-        } else if (std.mem.eql(u8, key, "probe_metal32_minos")) {
-            probe_metal32_minos = val;
         } else if (std.mem.eql(u8, key, "probe_math_fmetal")) {
             probe_math_fmetal = val;
         } else if (std.mem.eql(u8, key, "probe_math_fmath")) {
             probe_math_fmath = val;
         } else if (std.mem.eql(u8, key, "probe_metal4_base")) {
             probe_metal4_base = val;
-        } else if (std.mem.eql(u8, key, "probe_metal4_minos")) {
-            probe_metal4_minos = val;
         } else {
             return error.InvalidProbeRecord;
         }
@@ -1329,27 +1303,20 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
     if (!format_ok) return error.InvalidProbeRecord;
     const p32b = try allocator.dupe(u8, probe_metal32_base orelse return error.InvalidProbeRecord);
     errdefer allocator.free(p32b);
-    const p32m = try allocator.dupe(u8, probe_metal32_minos orelse return error.InvalidProbeRecord);
-    errdefer allocator.free(p32m);
     const pfm = try allocator.dupe(u8, probe_math_fmetal orelse return error.InvalidProbeRecord);
     errdefer allocator.free(pfm);
     const pfa = try allocator.dupe(u8, probe_math_fmath orelse return error.InvalidProbeRecord);
     errdefer allocator.free(pfa);
     const p4b = try allocator.dupe(u8, probe_metal4_base orelse return error.InvalidProbeRecord);
     errdefer allocator.free(p4b);
-    const p4m = try allocator.dupe(u8, probe_metal4_minos orelse return error.InvalidProbeRecord);
 
     return .{
         .math_flag_kind = math_flag_kind orelse return error.InvalidProbeRecord,
-        .metal32_needs_min_os = metal32_needs_min_os orelse return error.InvalidProbeRecord,
         .has_metal4 = has_metal4 orelse return error.InvalidProbeRecord,
-        .metal4_needs_min_os = metal4_needs_min_os orelse return error.InvalidProbeRecord,
         .probe_metal32_base = p32b,
-        .probe_metal32_minos = p32m,
         .probe_math_fmetal = pfm,
         .probe_math_fmath = pfa,
         .probe_metal4_base = p4b,
-        .probe_metal4_minos = p4m,
     };
 }
 
@@ -1416,68 +1383,28 @@ fn runProbeMode(
     const p32_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe32.metallib" });
     defer gpa.free(p32_lib);
 
-    const ProbeLinkCtx = struct {
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        clean_env: *const std.process.Environ.Map,
-        metallib_bin: []const u8,
-        probe_name: []const u8,
-        air_path: []const u8,
-        lib_path: []const u8,
-
-        fn link(c: @This()) bool {
-            const r2 = runProcess(c.allocator, c.io, &.{ c.metallib_bin, c.air_path, "-o", c.lib_path }, c.clean_env) catch |err| {
-                std.debug.print("[qs-aot] ERROR: probe '{s}' failed to spawn metallib '{s}': {}\n", .{ c.probe_name, c.metallib_bin, err });
-                return false;
-            };
-            defer c.allocator.free(r2.stdout);
-            defer c.allocator.free(r2.stderr);
-            const link_ok = switch (r2.term) {
-                .exited => |lc| lc == 0,
-                else => false,
-            };
-            if (!link_ok) {
-                std.debug.print("[qs-aot] ERROR: probe '{s}' metallib link failed:\n{s}\n", .{ c.probe_name, r2.stderr });
-                return false;
-            }
-            return true;
-        }
-    };
-
-    // Probe 1: metal3.2 via single-owner `metal_cli.probeMinOsFlagWithHook`.
-    const m32_probe = metal_verify_record.cli.probeMinOsFlagWithHook(gpa, io, .{
-        .metal_bin = id.metal_bin,
-        .sdk_path = id.sdk_path,
-        .std_flag = m32_std,
-        .fallback_min_os_flag = m32_min_os,
-        .developer_dir = id.developer_dir,
-        .tmp_dir = tmp_abs,
-        .src_path = p32_src,
-        .out_path = p32_air,
-        .admitted_rejects = rejects.items,
-    }, ProbeLinkCtx{
-        .allocator = gpa,
-        .io = io,
-        .clean_env = &clean_env,
-        .metallib_bin = id.metallib_bin,
-        .probe_name = "metal32",
-        .air_path = p32_air,
-        .lib_path = p32_lib,
-    }, ProbeLinkCtx.link) catch |err| {
-        std.debug.print("[qs-aot] ERROR: Metal 3.2 min-OS probe failed ({s})\n", .{@errorName(err)});
+    // Probe 1: metal3.2 for the oldest supported macOS.
+    const r_metal32 = try runClassifiedProbe(
+        gpa,
+        io,
+        &clean_env,
+        id,
+        rejects.items,
+        "metal32",
+        p32_src,
+        p32_air,
+        p32_lib,
+        &.{ m32_std, m32_min_os },
+    );
+    defer gpa.free(r_metal32.tag);
+    if (!r_metal32.accepted) {
+        std.debug.print("[qs-aot] ERROR: '{s}' rejected {s} {s} ({s})\n", .{ id.metal_bin, m32_std, m32_min_os, r_metal32.tag });
         return error.ReportedFailure;
-    };
-    defer m32_probe.deinit(gpa);
-    const p32_base_tag: []const u8 = m32_probe.bare_tag;
-    const p32_minos_tag: []const u8 = m32_probe.minos_tag;
-    const metal32_needs_min_os = (m32_probe.min_os_flag != null);
+    }
 
     // Probe 2: math mode + fp32-functions flags from `math_mode.zig` (-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -> -fmath-mode=safe -> -fno-fast-math)
     const prec_opts = metal_units.compileOptions(.precise, .metal3_2);
-    const m32_fmetal: []const []const u8 = if (metal32_needs_min_os)
-        &.{ m32_std, m32_min_os, "-O2", prec_opts.metal_math_mode_flag, prec_opts.metal_fp32_functions_flag }
-    else
-        &.{ m32_std, "-O2", prec_opts.metal_math_mode_flag, prec_opts.metal_fp32_functions_flag };
+    const m32_fmetal: []const []const u8 = &.{ m32_std, m32_min_os, "-O2", prec_opts.metal_math_mode_flag, prec_opts.metal_fp32_functions_flag };
     const r_fmetal = try runClassifiedProbe(
         gpa,
         io,
@@ -1497,10 +1424,7 @@ fn runProbeMode(
     defer gpa.free(r_fmath_tag);
 
     if (!r_fmetal.accepted) {
-        const m32_fmath: []const []const u8 = if (metal32_needs_min_os)
-            &.{ m32_std, m32_min_os, "-O2", prec_opts.legacy_math_mode_flag }
-        else
-            &.{ m32_std, "-O2", prec_opts.legacy_math_mode_flag };
+        const m32_fmath: []const []const u8 = &.{ m32_std, m32_min_os, "-O2", prec_opts.legacy_math_mode_flag };
         const r_fmath = try runClassifiedProbe(
             gpa,
             io,
@@ -1519,10 +1443,7 @@ fn runProbeMode(
         if (r_fmath.accepted) {
             math_flag_kind = .fmath_mode;
         } else {
-            const m32_legacy: []const []const u8 = if (metal32_needs_min_os)
-                &.{ m32_std, m32_min_os, "-O2", prec_opts.fallback_fast_math_flag }
-            else
-                &.{ m32_std, "-O2", prec_opts.fallback_fast_math_flag };
+            const m32_legacy: []const []const u8 = &.{ m32_std, m32_min_os, "-O2", prec_opts.fallback_fast_math_flag };
             const r_legacy = try runClassifiedProbe(
                 gpa,
                 io,
@@ -1544,13 +1465,10 @@ fn runProbeMode(
         }
     }
 
-    // Probe 3 & 4: declared metal4.0 std (no silent 4.1 override, no silent Metal 3.2 fallback).
+    // Probe 3: declared metal4.0 std (no silent 4.1 override, no silent Metal 3.2 fallback).
     var has_metal4 = false;
-    var metal4_needs_min_os = false;
     var p4_base_tag: []u8 = try gpa.dupe(u8, "skipped");
     defer gpa.free(p4_base_tag);
-    var p4_minos_tag: []u8 = try gpa.dupe(u8, "skipped");
-    defer gpa.free(p4_minos_tag);
 
     if (need_metal4) {
         {
@@ -1565,53 +1483,37 @@ fn runProbeMode(
         const p40_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe40.metallib" });
         defer gpa.free(p40_lib);
 
-        // Probe 3 & 4: metal4.0 via single-owner `metal_cli.probeMinOsFlagWithHook`
-        // (no silent 4.1 override, no silent Metal 3.2 fallback, no silent min-OS downgrade).
-        const m40_probe = metal_verify_record.cli.probeMinOsFlagWithHook(gpa, io, .{
-            .metal_bin = id.metal_bin,
-            .sdk_path = id.sdk_path,
-            .std_flag = m40_std,
-            .fallback_min_os_flag = m40_min_os,
-            .developer_dir = id.developer_dir,
-            .tmp_dir = tmp_abs,
-            .src_path = p40_src,
-            .out_path = p40_air,
-            .admitted_rejects = rejects.items,
-        }, ProbeLinkCtx{
-            .allocator = gpa,
-            .io = io,
-            .clean_env = &clean_env,
-            .metallib_bin = id.metallib_bin,
-            .probe_name = "metal40",
-            .air_path = p40_air,
-            .lib_path = p40_lib,
-        }, ProbeLinkCtx.link) catch |err| {
+        const r_metal40 = try runClassifiedProbe(
+            gpa,
+            io,
+            &clean_env,
+            id,
+            rejects.items,
+            "metal40",
+            p40_src,
+            p40_air,
+            p40_lib,
+            &.{ m40_std, m40_min_os },
+        );
+        gpa.free(p4_base_tag);
+        p4_base_tag = r_metal40.tag;
+        if (!r_metal40.accepted) {
             std.debug.print(
-                "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected {s} ({s}; refusing silent Metal 3.2 fallback)\n",
-                .{ id.metal_bin, m40_std, @errorName(err) },
+                "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected {s} {s} ({s}; refusing silent Metal 3.2 fallback)\n",
+                .{ id.metal_bin, m40_std, m40_min_os, r_metal40.tag },
             );
             return error.ReportedFailure;
-        };
-        defer m40_probe.deinit(gpa);
+        }
         has_metal4 = true;
-        metal4_needs_min_os = (m40_probe.min_os_flag != null);
-        gpa.free(p4_base_tag);
-        p4_base_tag = try gpa.dupe(u8, m40_probe.bare_tag);
-        gpa.free(p4_minos_tag);
-        p4_minos_tag = try gpa.dupe(u8, m40_probe.minos_tag);
     }
 
     const pr: ProbeRecord = .{
         .math_flag_kind = math_flag_kind,
-        .metal32_needs_min_os = metal32_needs_min_os,
         .has_metal4 = has_metal4,
-        .metal4_needs_min_os = metal4_needs_min_os,
-        .probe_metal32_base = p32_base_tag,
-        .probe_metal32_minos = p32_minos_tag,
+        .probe_metal32_base = r_metal32.tag,
         .probe_math_fmetal = r_fmetal.tag,
         .probe_math_fmath = r_fmath_tag,
         .probe_metal4_base = p4_base_tag,
-        .probe_metal4_minos = p4_minos_tag,
     };
     const pr_bytes = try serializeProbeRecord(gpa, pr);
     defer gpa.free(pr_bytes);
@@ -1696,14 +1598,9 @@ fn buildMetalCompileFlags(
     opts: metal_units.CompileOptions,
     unit_name: []const u8,
     mode: metal_units.MathMode,
-    metal_std: metal_units.MetalStd,
     out_flags: *std.ArrayListUnmanaged([]const u8),
     err_msg_out: *?[]const u8,
 ) bool {
-    const min_os_flag = metal_verify_record.cli.resolveMinOsFlag(switch (metal_std) {
-        .metal3_2 => probe.metal32_needs_min_os,
-        .metal4_0 => probe.metal4_needs_min_os,
-    }, opts.min_os_flag);
     var math_buf: [2][]const u8 = undefined;
     var math_len: usize = 0;
     switch (probe.math_flag_kind) {
@@ -1731,7 +1628,7 @@ fn buildMetalCompileFlags(
     metal_verify_record.cli.appendMetalCompileFlags(allocator, out_flags, .{
         .sdk_path = id.sdk_path,
         .std_flag = opts.std_flag,
-        .min_os_flag = min_os_flag,
+        .min_os_flag = opts.min_os_flag,
         .opt_flag = "-O2",
         .math_flags = math_buf[0..math_len],
         .extra_flags = opts.macros,
@@ -2061,19 +1958,9 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         opts,
         job.name,
         job.mode,
-        job.metal_std,
         &compile_flags,
         &job.err_msg,
     )) return;
-
-    const min_os_flag_opt = metal_verify_record.cli.resolveMinOsFlag(switch (job.metal_std) {
-        .metal3_2 => ctx.probe.metal32_needs_min_os,
-        .metal4_0 => ctx.probe.metal4_needs_min_os,
-    }, opts.min_os_flag);
-    const expected_min_ver: []const u8 = if (min_os_flag_opt) |mf|
-        mf["-mmacosx-version-min=".len..]
-    else
-        ctx.id.sdk_version;
 
     var cache_key_opt: ?[32]u8 = null;
     if (ctx.cache_dir) |cdir| {
@@ -2093,7 +1980,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         switch (readVerifiedCacheEntry(ctx.allocator, ctx.io, cdir, key)) {
             .hit => |payload| {
                 defer ctx.allocator.free(payload);
-                if (metal_verify_record.cli.verifyMetallibInOsRange(payload, expected_min_ver, ctx.id.sdk_version)) |_| {
+                if (metal_verify_record.cli.verifyMetallibInOsRange(payload, metal_units.MIN_MACOS, metal_units.MIN_MACOS)) |_| {
                     var out_f = ctx.out_dir.createFile(ctx.io, job.lib_filename, .{}) catch {
                         job.err_msg = "failed to write cached metallib output";
                         return;
@@ -2212,12 +2099,12 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         return;
     };
     defer ctx.allocator.free(fresh_bytes);
-    _ = metal_verify_record.cli.verifyMetallibInOsRange(fresh_bytes, expected_min_ver, ctx.id.sdk_version) catch |err| {
+    _ = metal_verify_record.cli.verifyMetallibInOsRange(fresh_bytes, metal_units.MIN_MACOS, metal_units.MIN_MACOS) catch |err| {
         job.err_msg = std.fmt.allocPrint(
             ctx.allocator,
-            "linked metallib failed MTLB SDK version check against '{s}'..'{s}' ({s})",
-            .{ expected_min_ver, ctx.id.sdk_version, @errorName(err) },
-        ) catch "linked metallib failed MTLB SDK version check";
+            "linked metallib is not for macOS {s} ({s})",
+            .{ metal_units.MIN_MACOS, @errorName(err) },
+        ) catch "linked metallib is not for the oldest supported macOS";
         return;
     };
 
@@ -3089,8 +2976,8 @@ test "qs_aot cache: key covers toolchain identity, shader, header, math mode, la
     const id_a = "format=qs-aot-identity-v1\nsdk_build_version=26B118\ntoolchain_include_manifest_sha256=" ++ hex_a ++ "\n";
     const id_b = "format=qs-aot-identity-v1\nsdk_build_version=26B999\ntoolchain_include_manifest_sha256=" ++ hex_a ++ "\n";
     const id_inc_b = "format=qs-aot-identity-v1\nsdk_build_version=26B118\ntoolchain_include_manifest_sha256=" ++ hex_b ++ "\n";
-    const pr_a = "format=qs-aot-probe-v2\nmath_flag_kind=fmetal_math_mode\nmetal32_needs_min_os=0\n";
-    const pr_b = "format=qs-aot-probe-v2\nmath_flag_kind=fmetal_math_mode\nmetal32_needs_min_os=1\n";
+    const pr_a = "format=qs-aot-probe-v3\nmath_flag_kind=fmetal_math_mode\nhas_metal4=0\n";
+    const pr_b = "format=qs-aot-probe-v3\nmath_flag_kind=fmetal_math_mode\nhas_metal4=1\n";
 
     const hdrs_a = [_]metal_units.HeaderInput{
         .{ .path = "packages/quickgroup-common/include/qs_kernel.h", .source = "#define QS_V 1\n" },
@@ -3102,8 +2989,8 @@ test "qs_aot cache: key covers toolchain identity, shader, header, math mode, la
         .{ .path = "packages/quickgroup-common/include/qs_other.h", .source = "#define QS_V 1\n" },
     };
 
-    const flags_a = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };
-    const flags_b = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-mmacosx-version-min=15.0", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };
+    const flags_a = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-mmacosx-version-min=27.0", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };
+    const flags_b = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-mmacosx-version-min=27.2", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };
 
     const src_a = "kernel void k(device int* p [[buffer(0)]]) { p[0] = 1; }\n";
     const src_b = "kernel void k(device int* p [[buffer(0)]]) { p[0] = 2; }\n";

@@ -8884,6 +8884,11 @@ test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reas
 
 // ── The life of a connection (#1969) ────────────────────────────────────────
 
+/// The memory of each `ConnServer` and of the 256 client threads. The run under TSan does not look for leaks, the normal run
+/// of the same tests does: threads that wait for memory in `std.testing.allocator` try again without a pause, and with 256
+/// connections under TSan that takes all processors for minutes (#2458).
+const conn_gpa =if (builtin.sanitize_thread) std.heap.c_allocator else std.testing.allocator;
+
 /// A server with the fake engine, for tests of slow, stopped and normal clients.
 const ConnServer = struct {
     fake: FakeEngineState,
@@ -8898,7 +8903,7 @@ const ConnServer = struct {
 
     /// Every event of a stream repeats the model name, so a long name makes a large stream.
     fn startNamed(self: *ConnServer, model_name: []const u8, mode: FakeEngineMode, config: qs.ServerConfig) !void {
-        const gpa = std.testing.allocator;
+        const gpa = conn_gpa;
         const io = std.testing.io;
         self.fake = .{ .gpa = gpa, .io = io, .initial_mode = mode };
         g_fake_state = &self.fake;
@@ -9012,9 +9017,10 @@ const ConnClient = struct {
         timed_out: []u8,
     };
 
-    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors.
+    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors. The caller frees the
+    /// text with `conn_gpa`.
     fn readAllDetailed(self: ConnClient, timeout_ms: i32) !ReadOutcome {
-        const gpa = std.testing.allocator;
+        const gpa = conn_gpa;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         var buf: [2048]u8 = undefined;
@@ -10214,14 +10220,14 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
             const raw = switch (outcome) {
                 .eof => |buf| buf,
                 .timed_out => |buf| {
-                    defer std.testing.allocator.free(buf);
+                    defer conn_gpa.free(buf);
                     _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
                     _ = s.read_timeouts.fetchAdd(1, .acq_rel);
                     s.recordUnexpected(Shared.firstLine(buf, "<timed out, 0 bytes>"));
                     return;
                 },
             };
-            defer std.testing.allocator.free(raw);
+            defer conn_gpa.free(raw);
             _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
             if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
                 _ = s.ok_count.fetchAdd(1, .acq_rel);
@@ -10256,11 +10262,35 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     shared.gate_cond.broadcast(io);
     shared.gate_mu.unlock(io);
 
+    // What was done at the end of each 10 s, for a failure: it shows how far the requests came (#2458). A count that
+    // stands still is not enough to say that a wake-up was lost, threads that hold each other up look the same.
+    const Progress = struct { submitted: u32 = 0, finished: u32 = 0, answered: usize = 0 };
+    var progress: [ANSWER_LIMIT_MS / 10_000 + 1]Progress = @splat(.{});
+    var progress_len: usize = 0;
+    const burst_start_ms = testNowMs();
+    while (true) : (testSleepMs(50)) {
+        const answered = shared.ok_count.load(.acquire) + shared.status_503.load(.acquire) + shared.other_status.load(.acquire) +
+            shared.send_errors.load(.acquire) + shared.read_errors.load(.acquire) + shared.read_timeouts.load(.acquire);
+        const slot: usize = @intCast(@divFloor(testNowMs() - burst_start_ms, 10_000));
+        if (slot < progress.len) {
+            progress[slot] = .{
+                .submitted = server.fake.submit_count.load(.acquire),
+                .finished = server.fake.finished_count.load(.acquire),
+                .answered = answered,
+            };
+            progress_len = slot + 1;
+        }
+        if (answered == N) break;
+    }
+
     for (threads[0..spawned]) |t| t.join();
     spawned = 0;
     for (clients[0..opened]) |c| c.close();
     opened = 0;
 
+    errdefer for (progress[0..progress_len], 1..) |p, i| {
+        std.debug.print("  after {d} s: {d} sent to the engine, {d} finished in the engine, {d} clients done\n", .{ i * 10, p.submitted, p.finished, p.answered });
+    };
     errdefer std.debug.print(
         "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} timeouts={d} submits={d} slowest={d} ms first_unexpected=\"{s}\"\n",
         .{

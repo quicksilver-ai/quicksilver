@@ -1,6 +1,6 @@
 .{
     .name = .quickserve,
-    .version = "0.1.7",
+    .version = "0.1.8",
     .fingerprint = 0xf6be788ceb8a3b12,
     .minimum_zig_version = "0.17.1",
     .paths = .{

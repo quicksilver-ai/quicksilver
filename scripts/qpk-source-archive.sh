@@ -2,7 +2,8 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single owner of the source-archive path list of the Quickpack (qpk) release. `qpk publish` packs every other package.
+# Single owner of the archive that install-qpk.sh --from-source builds: qpk with the packages that it needs, for a
+# computer without qpk. It is not the source archive of the package: `qpk publish` packs that for every package.
 # Called by .github/workflows/release-qpk.yml and scripts/test-qpk-installer.sh
 # (--prefix, --print-packages, --check-workflow) so every release archive,
 # workflow trigger filter, and isolation check uses the exact same package closure.

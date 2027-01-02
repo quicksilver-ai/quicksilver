@@ -257,8 +257,8 @@ pub const TEMPLATES = [_]Template{
 /// The quicksilver archive that the templates build with. A commit cannot name its own hash, so this is an older
 /// commit. `scripts/test-qpk-init-template.py` builds each template with it, and requires that it contains the
 /// previous qpk release. So the pull request with a new qpk version moves it.
-const TEMPLATE_QUICKSILVER_COMMIT = "eb2743a312e2ec2810b316c4dfa6d5f5de1739b1";
-const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMw3rnANuE-6sRHVll3aI3XeRBvAhSy2fx3PJ5Hpi";
+const TEMPLATE_QUICKSILVER_COMMIT = "b908046dbd17ddd331d8dfcf0c6abdf7997a1457";
+const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMyE8qQPGrRcvWy3pMzBrIJEyfby8eRZPqzhEdR5d";
 
 pub fn findTemplate(name: []const u8) ?*const Template {
     for (&TEMPLATES) |*t| {
@@ -511,7 +511,7 @@ pub fn mergeExistingGitignoreAlloc(allocator: Allocator, existing: []const u8) A
 }
 
 /// Reads `.gitignore` and merges the missing entries, without a write. Refuses symlinks, non-regular
-/// files, and more than `GITIGNORE_MAX_BYTES`.
+/// files, and more than `GITIGNORE_MAX_BYTES`, before or after the merge.
 pub fn prepareGitignore(allocator: Allocator, dir_fd: fsopen.Fd) fsopen.Error!GitignorePlan {
     const st_opt = try fsopen.statOptional(allocator, dir_fd, GITIGNORE_FILE, .{
         .source = .project,
@@ -528,6 +528,10 @@ pub fn prepareGitignore(allocator: Allocator, dir_fd: fsopen.Fd) fsopen.Error!Gi
 
     const merged_opt = try mergeExistingGitignoreAlloc(allocator, existing);
     if (merged_opt) |merged| {
+        if (merged.len > GITIGNORE_MAX_BYTES) {
+            allocator.free(merged);
+            return error.TooLarge;
+        }
         return .{ .action = .updated, .bytes_to_write = merged };
     }
     return .{ .action = .unchanged };
@@ -705,9 +709,9 @@ test "project_init: prepareGitignore and commitGitignore preserve mode, fail on 
         try fsopen.chmodAtZ(dir.fd, GITIGNORE_FILE, 0o644);
     }
 
-    // 4. Oversized .gitignore (> 512 KiB) fails closed during prepareGitignore before any write.
-    {
-        const big = try a.alloc(u8, GITIGNORE_MAX_BYTES + 16);
+    // 4. A .gitignore that is too large, or would be after the merge (#2362), fails closed before any write.
+    for ([_]usize{ GITIGNORE_MAX_BYTES + 16, GITIGNORE_MAX_BYTES }) |size| {
+        const big = try a.alloc(u8, size);
         defer a.free(big);
         @memset(big, 'a');
         try fsopen.replaceFile(a, dir.fd, GITIGNORE_FILE, big, .{ .source = .project, .max_bytes = 0 });

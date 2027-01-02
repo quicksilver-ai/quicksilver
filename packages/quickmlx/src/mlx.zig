@@ -29784,10 +29784,7 @@ pub fn mlx_fft_rfftfreq(res: *mlx_array, n: c_int, d: f64, s: mlx_stream) callco
 
 // ── Fast NN Ops: RMSNorm, LayerNorm, RoPE, RoPE Dynamic, SDPA ───────────────
 
-pub const StockNormPlan = struct {
-    kernel: [:0]const u8,
-    tg_size: u32,
-};
+pub const StockNormPlan = ops_mlx_abi.ops.StockNormPlan;
 
 fn stockRmsNormKernelName(dt: ext.DType, axis_size: u32) ext.Error![:0]const u8 {
     const looped = axis_size > 4096; // RMS_LOOPED_LIMIT
@@ -29816,32 +29813,9 @@ pub fn chooseStockRmsNorm(dt: ext.DType, axis_size: u32, max_tg_threads: u32) ex
     return .{ .kernel = kernel, .tg_size = tg_size };
 }
 
-fn stockLayerNormKernelName(dt: ext.DType, axis_size: u32) ext.Error![:0]const u8 {
-    const looped = axis_size > 6656;
-    return switch (dt) {
-        .float32 => if (looped) "layer_norm_loopedfloat32" else "layer_normfloat32",
-        .float16 => if (looped) "layer_norm_loopedfloat16" else "layer_normfloat16",
-        .bfloat16 => if (looped) "layer_norm_loopedbfloat16" else "layer_normbfloat16",
-        else => ext.Error.InvalidDType,
-    };
-}
-
 /// Stock MLX 0.33.0 `mlx/backend/metal/normalization.cpp:278-310` (`LayerNorm::eval_gpu`).
-pub fn chooseStockLayerNorm(dt: ext.DType, axis_size: u32, max_tg_threads: u32) ext.Error!StockNormPlan {
-    const simd_size: u32 = 32;
-    const n_reads: u32 = 8;
-    const looped_limit: u32 = 6656;
-    if (axis_size == 0 or max_tg_threads < simd_size) return ext.Error.InvalidShape;
-    const kernel = try stockLayerNormKernelName(dt, axis_size);
-    const tg_size: u32 = if (axis_size <= looped_limit) blk: {
-        const tg_needed = ceilDiv(axis_size, n_reads);
-        const simds_needed = ceilDiv(tg_needed, simd_size);
-        const tg = simd_size * simds_needed;
-        if (tg > max_tg_threads) return ext.Error.InvalidShape;
-        break :blk tg;
-    } else max_tg_threads;
-    return .{ .kernel = kernel, .tg_size = tg_size };
-}
+/// Delegated to single-owner `quickgroup-ops-host` (`ops.chooseStockLayerNorm`).
+pub const chooseStockLayerNorm = ops_mlx_abi.ops.chooseStockLayerNorm;
 
 const PreparedNormParam = struct {
     box: *ArrayBox,
@@ -29857,27 +29831,6 @@ fn prepareStockNormParam(raw: *ArrayBox, dt: ext.DType) ext.Error!PreparedNormPa
     defer casted.release();
     const dense = try ensureContiguousBox(casted);
     return .{ .box = dense, .stride = 1 };
-}
-
-fn bindStockNormParam(enc: *ext.Encoder, tensor_opt: ?ext.Tensor, dt: ext.DType, comptime is_one: bool, slot: u32) ext.Error!void {
-    if (tensor_opt) |t| {
-        return enc.setTensorReadOnly(t, slot);
-    }
-    switch (dt) {
-        .float32 => {
-            const v: u32 = if (is_one) 0x3F80_0000 else 0;
-            return enc.setValue(u32, &v, slot);
-        },
-        .float16 => {
-            const v = [2]u16{ if (is_one) 0x3C00 else 0, 0 };
-            return enc.setValue([2]u16, &v, slot);
-        },
-        .bfloat16 => {
-            const v = [2]u16{ if (is_one) 0x3F80 else 0, 0 };
-            return enc.setValue([2]u16, &v, slot);
-        },
-        else => return ext.Error.InvalidDType,
-    }
 }
 
 /// Stock MLX `Simd<float, 8>` horizontal sum (`accelerate_simd.h` + `reduce.cpp:95-102`) for CPU
@@ -30078,7 +30031,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
             var slices: stock_kernel.RowSlices = .{ .n_rows = rows, .group_size = plan.tg_size };
             while (slices.next()) |sl| {
                 const row_off = std.math.mul(usize, sl.start, row_bytes) catch return ext.Error.InvalidShape;
-                try bindStockNormParam(enc, in_w, out_dt, true, 1);
+                try ops_mlx_abi.ops.bindStockNormParam(enc, in_w, out_dt, true, 1);
                 try enc.setValue(f32, &e, 3);
                 try enc.setValue(u32, &ax, 4);
                 try enc.setValue(u32, &ws, 5);
@@ -31297,73 +31250,73 @@ pub fn testRunBlockedSdpaD512(
 }
 
 /// Stock MLX `sdpa_full_self_attention_metal` D=72/80 NAX pad-to-96 path
-/// (`scaled_dot_product_attention.cpp:474-534`): zero-pads Q/K/V last dim from D to 96,
-/// runs `steel_attention_<dt>_bq64_bk32_bd96_bv96_wm4_wn1_mask<dt>` with caller `scale`,
-/// and slices the output back to `[B, HQ, SQ, D]`.
+/// (`scaled_dot_product_attention.cpp:474-534`): delegates to single-owner
+/// `mlx_sdpa_stock.dispatchFused(.full_nax_pad96)` with scratch from `scratchForPad96`.
 fn runSdpaPad96NaxMlx(
     res: *mlx_array,
-    qb: *ArrayBox,
-    kb: *ArrayBox,
-    vb: *ArrayBox,
+    qb_in: *ArrayBox,
+    kb_in: *ArrayBox,
+    vb_in: *ArrayBox,
     work_dt: ext.DType,
     B: u32,
     HQ: u32,
+    HKV: u32,
     SQ: u32,
+    SK: u32,
     D: u32,
     scale: f32,
     window_size: c_int,
+    p96: ops_mlx_abi.mlx_sdpa_stock.FullNaxPad96Params,
 ) c_int {
     const stock = ops_mlx_abi.mlx_sdpa_stock;
-    const s = mlx_default_gpu_stream_new();
-    const pad_to: u32 = 96;
-    if (D >= pad_to) return failErr("mlx_fast_sdpa: pad96 requires D < 96");
-    const pad_hi: c_int = @intCast(pad_to - D);
-    const pad_axis = [_]c_int{3};
-    const pad_lo = [_]c_int{0};
-    const pad_hi_arr = [_]c_int{pad_hi};
+    const retainOrContig = struct {
+        fn get(box: *ArrayBox) ext.Error!*ArrayBox {
+            const m = box.meta();
+            if (m.ndim == 4 and (m.isRowContiguous() or stock.isHeadInnerTransposed4D(m.shape[0..4].*, m.strides[0..4].*))) {
+                box.retain();
+                return box;
+            }
+            return ensureContiguousBox(box);
+        }
+    }.get;
+    const qb = retainOrContig(qb_in) catch return failErr("mlx_fast_sdpa: failed to prepare queries");
+    defer qb.release();
+    const kb = retainOrContig(kb_in) catch return failErr("mlx_fast_sdpa: failed to prepare keys");
+    defer kb.release();
+    const vb = retainOrContig(vb_in) catch return failErr("mlx_fast_sdpa: failed to prepare values");
+    defer vb.release();
 
-    const zero_arr = makeSdpaScalarArray(work_dt, 0.0);
-    if (zero_arr.ctx == null) return failErr("mlx_fast_sdpa: pad96 zero scalar allocation failed");
-    defer _ = mlx_array_free(zero_arr);
-
-    var qp_arr = mlx_array_new();
-    defer _ = mlx_array_free(qp_arr);
-    var kp_arr = mlx_array_new();
-    defer _ = mlx_array_free(kp_arr);
-    var vp_arr = mlx_array_new();
-    defer _ = mlx_array_free(vp_arr);
-    if (mlx_pad(&qp_arr, arrFromBox(qb), &pad_axis, 1, &pad_lo, 1, &pad_hi_arr, 1, zero_arr, "constant", s) != 0) return failOpInner("runSdpaPad96NaxMlx", &.{});
-    if (mlx_pad(&kp_arr, arrFromBox(kb), &pad_axis, 1, &pad_lo, 1, &pad_hi_arr, 1, zero_arr, "constant", s) != 0) return failOpInner("runSdpaPad96NaxMlx", &.{});
-    if (mlx_pad(&vp_arr, arrFromBox(vb), &pad_axis, 1, &pad_lo, 1, &pad_hi_arr, 1, zero_arr, "constant", s) != 0) return failOpInner("runSdpaPad96NaxMlx", &.{});
-
-    const qp_box = deviceBoxFromArr("sdpa_pad96_q", qp_arr) orelse return failDeviceBox("runSdpaPad96NaxMlx", qp_arr);
-    const kp_box = deviceBoxFromArr("sdpa_pad96_k", kp_arr) orelse return failDeviceBox("runSdpaPad96NaxMlx", kp_arr);
-    const vp_box = deviceBoxFromArr("sdpa_pad96_v", vp_arr) orelse return failDeviceBox("runSdpaPad96NaxMlx", vp_arr);
-
-    const op_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(pad_to) };
+    const scr = stock.scratchForPad96(work_dt, B, HQ, HKV, SQ, SK) catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{});
+    const out_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) };
     const RunnerPad96 = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32, win: i32) ext.Error!void {
-            return stock.dispatchFull(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, null, .{ 0, 0, 0 }, null, outs[0].outputTensor(), sc, false, win, true, 64, 32, 4, 1, .mlx_abi);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32, win: i32, plan_p96: stock.FullNaxPad96Params) ext.Error!void {
+            return stock.dispatchFused(ctx.dev, &ctx.pipelines, enc, .{ .full_nax_pad96 = plan_p96 }, q_t, k_t, v_t, outs[4].outputTensor(), sc, .{
+                .pad96_scratch = .{ outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor() },
+                .window_size = win,
+                .caller = .mlx_abi,
+            });
         }
     };
-    const op_box = encodeOpAlloc1(&.{ qp_box, kp_box, vp_box }, .{ .dims = &op_dims, .dt = work_dt }, RunnerPad96.run, .{
-        (qp_box.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
-        (kp_box.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
-        (vp_box.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
+    const outs = encodeOpAllocN(5, &.{ qb, kb, vb }, .{
+        .{ .dims = scr[0].shape(), .dt = scr[0].dtype },
+        .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
+        .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
+        .{ .dims = scr[3].shape(), .dt = scr[3].dtype },
+        .{ .dims = &out_dims, .dt = work_dt },
+    }, RunnerPad96.run, .{
+        (qb.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
+        (kb.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
+        (vb.gpuTensor() catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{})),
         scale,
         @as(i32, @intCast(window_size)),
+        p96,
     }) catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{});
-    defer op_box.release();
-
-    const sl_start = [_]c_int{ 0, 0, 0, 0 };
-    const sl_stop = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) };
-    const sl_step = [_]c_int{ 1, 1, 1, 1 };
-    var sliced_arr = mlx_array_new();
-    defer _ = mlx_array_free(sliced_arr);
-    if (mlx_slice(&sliced_arr, arrFromBox(op_box), &sl_start, 4, &sl_stop, 4, &sl_step, 4, s) != 0) return failOpInner("runSdpaPad96NaxMlx", &.{});
-    const sl_box = deviceBoxFromArr("sdpa_pad96_sl", sliced_arr) orelse return failDeviceBox("runSdpaPad96NaxMlx", sliced_arr);
-    const out_contig = ensureContiguousBox(sl_box) catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{});
-    assignResult(res, out_contig);
+    outs[0].release();
+    outs[1].release();
+    outs[2].release();
+    outs[3].release();
+    defer outs[4].release();
+    assignRetained(res, outs[4]);
     return 0;
 }
 
@@ -31431,8 +31384,8 @@ fn runStockSdpaF16F32(
         .full_blocked_d512 => {
             return runBlockedSdpaD512Mlx(res, qb_cast, kb_cast, vb_cast, scale);
         },
-        .full_nax_pad96 => {
-            return runSdpaPad96NaxMlx(res, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, SQ, D, scale, window_size);
+        .full_nax_pad96 => |p96| {
+            return runSdpaPad96NaxMlx(res, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, HKV, SQ, SK, D, scale, window_size, p96);
         },
         .unavailable => |ch| {
             stock.recordSdpaStockUnavailable(ch);
@@ -34621,7 +34574,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
             bs: u32,
             rows: usize,
         ) ext.Error!void {
-            const kernel = try stockLayerNormKernelName(out_dt, ax);
+            const kernel = try ops_mlx_abi.ops.stockLayerNormKernelName(out_dt, ax);
             const pso = try catalog.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
@@ -34638,8 +34591,8 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
             var slices: stock_kernel.RowSlices = .{ .n_rows = rows, .group_size = plan.tg_size };
             while (slices.next()) |sl| {
                 const row_off = std.math.mul(usize, sl.start, row_bytes) catch return ext.Error.InvalidShape;
-                try bindStockNormParam(enc, in_w, out_dt, true, 1);
-                try bindStockNormParam(enc, in_b, out_dt, false, 2);
+                try ops_mlx_abi.ops.bindStockNormParam(enc, in_w, out_dt, true, 1);
+                try ops_mlx_abi.ops.bindStockNormParam(enc, in_b, out_dt, false, 2);
                 try enc.setValue(f32, &e, 4);
                 try enc.setValue(u32, &ax, 5);
                 try enc.setValue(u32, &ws, 6);

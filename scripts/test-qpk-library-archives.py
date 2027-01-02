@@ -200,7 +200,7 @@ def main():
             return slug, {
                 "QPK_GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf", "GIT_CONFIG_VALUE_0": f"https://github.com/{slug}.git",
-                # One cache for all users, because an empty one costs more than a minute for each build.
+                # One cache for the `zig build` of all users, because an empty one costs more than a minute. A build that qpk runs does not see it.
                 "ZIG_GLOBAL_CACHE_DIR": str(work / "zig-cache"),
             }
 

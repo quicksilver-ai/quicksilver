@@ -316,9 +316,9 @@ package:
   license: MIT
 YAML
 git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "non-apache"
-expect_validation_refused "T06d official quicksilver-ai/* non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must be Apache-2.0 for official quicksilver-ai/* packages"
+expect_validation_refused "T06d official quicksilver-ai/* non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must have Apache-2.0, the license of our own code"
 
-# A package with code from MLX says so, and may be published.
+# A package with code under MIT says so and has its text, and may be published. Without the text it may not.
 cat > "$R_M1/packages/pkg-a/quickpack.yaml" <<'YAML'
 package:
   name: pkg-a
@@ -326,6 +326,13 @@ package:
   license: Apache-2.0 AND MIT
 YAML
 git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "apache and mit"
+expect_validation_refused "T06d 'Apache-2.0 AND MIT' without the text of MIT refused" "$R_M1" "no NOTICE or LICENSE file has the text of MIT"
+cat > "$R_M1/packages/pkg-a/NOTICE" <<'TXT'
+Copyright (c) 2026 Example
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software, to deal in the Software without restriction.
+TXT
+git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "the text of mit"
 rc_m1=0; out_m1="$(cd "$R_M1" && "$QPK_BIN" publish --check 2>&1)" || rc_m1=$?
 if [ "$rc_m1" -eq 0 ]; then
   pass "T06d an official package may declare 'Apache-2.0 AND MIT'"

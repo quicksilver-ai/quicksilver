@@ -7,10 +7,10 @@
 # `rehearse-publish` in `.github/workflows/release-qpk.yml` calls it, rehearses the publish with the
 # files and uploads them. `scripts/publish-qpk-release.sh` signs and publishes those same files.
 #
-# --publish-args gets the arguments for `qpk publish`, one per line: the package, the source archive
-# of quickpack and every asset. `qpk publish` packs the source of quickserve itself: the folder without
-# the packages that it names. The qpk that publishes is the one in the qpk archives of the same run: they are in
-# --dist for quickpack and in --qpk-dist for quickserve.
+# --publish-args gets the arguments for `qpk publish`, one per line: the package and every asset.
+# `qpk publish` packs the source of each package itself: the folder without the packages that it names.
+# The qpk that publishes is the one in the qpk archives of the same run: they are in --dist for quickpack
+# and in --qpk-dist for quickserve.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -135,12 +135,13 @@ device_ver=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpac
 
 release_keys=$(qs_release_keys prepare-qpk-release)
 
-source_archive="$package-$version-source.tar.gz"
+# qpk with the packages that it needs, for install-qpk.sh --from-source on a computer without qpk.
+bootstrap_archive="quickpack-$version-bootstrap.tar.gz"
 archives=("$prefix-$version-darwin-arm64.tar.gz" "$prefix-$version-linux-arm64.tar.gz" "$prefix-$version-linux-x86_64.tar.gz")
 # Nothing else may be in the folder, above all no archive of another package.
 own_files=("${archives[@]}" provenance.json)
 if [[ "$package" == quickpack ]]; then
-  own_files+=("$source_archive" install-qpk.sh)
+  own_files+=("$bootstrap_archive" install-qpk.sh)
 else
   own_files+=("${archives[@]/%/.meta.json}")
 fi
@@ -154,8 +155,8 @@ done
 other_assets=(provenance.json)
 expected_tarballs=("${archives[@]}")
 if [[ "$package" == quickpack ]]; then
-  scripts/qpk-source-archive.sh "$dist/$source_archive"
-  expected_tarballs+=("$source_archive")
+  scripts/qpk-source-archive.sh "$dist/$bootstrap_archive"
+  expected_tarballs+=("$bootstrap_archive")
   git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
   chmod 0755 "$dist/install-qpk.sh"
   other_assets+=(install-qpk.sh)
@@ -239,8 +240,7 @@ summary_assets=("${expected_tarballs[@]}" "${other_assets[@]}")
 if [[ -n "$publish_args_file" ]]; then
   {
     printf '%s\n' --package "$package"
-    if [[ "$package" == quickpack ]]; then printf '%s\n' --source-archive "$dist/$source_archive"; fi
-    for name in "${archives[@]}" "${other_assets[@]}"; do printf '%s\n' --asset "$dist/$name"; done
+    for name in "${summary_assets[@]}"; do printf '%s\n' --asset "$dist/$name"; done
   } > "$publish_args_file"
 fi
 

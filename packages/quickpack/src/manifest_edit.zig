@@ -40,7 +40,9 @@ pub fn editAlloc(a: Allocator, current: []const u8, read: []const u8, target: *c
         if (pinned and same(dep.rev, now.rev)) dep.rev = null;
     }
 
-    var made: Edits = .{ .s = s, .text = current, .read = try .init(s, read), .after = try .init(s, after_text) };
+    // First, because the parser refuses a file that has a new key under the old schema.
+    const raised = if (after.neededSchema() > base.neededSchema()) try withSchemaAlloc(s, current, after.neededSchema()) else current;
+    var made: Edits = .{ .s = s, .text = raised, .read = try .init(s, read), .after = try .init(s, after_text) };
     for (before.deps.items) |*dep| {
         if (after.findDepConst(dep.name) == null) made.text = try step(&made, dep, null);
     }
@@ -50,6 +52,35 @@ pub fn editAlloc(a: Allocator, current: []const u8, read: []const u8, target: *c
         made.text = try step(&made, old, dep);
     }
     return a.dupe(u8, made.text);
+}
+
+/// `bytes` with at least the schema `schema`. A file without one gets it above its first key. `s` is an arena.
+fn withSchemaAlloc(s: Allocator, bytes: []const u8, schema: i64) ![]const u8 {
+    const file = try Text.init(s, bytes);
+    // `step` says why a file on one line stays as it is.
+    if (file.root.flow or file.root.count() == 0) return bytes;
+    const line = try std.fmt.allocPrint(s, "schema: {d}", .{schema});
+    const span = spanOf(file.root, "schema") orelse {
+        const first = file.root.keySpanAt(0).line;
+        return file.lines.splice(s, first, first, try std.mem.concat(s, u8, &.{ line, "\n" }));
+    };
+    if ((try file.root.getOptionalInt(i64, "schema", null) orelse 1) >= schema) return bytes;
+    const old = bytes[file.lines.at(span.line)..file.lines.at(span.end_line + 1)];
+    // What follows the number, such as a comment, stays.
+    const value = std.mem.indexOfAny(u8, old, "0123456789") orelse return bytes;
+    const rest = std.mem.trimEnd(u8, std.mem.trimStart(u8, old[value..], "0123456789"), "\r\n");
+    return file.lines.splice(s, span.line, span.end_line + 1, try std.mem.concat(s, u8, &.{ line, rest, "\n" }));
+}
+
+test "error-path: withSchemaAlloc" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            try std.testing.expectEqualStrings("schema: 2 # one\na: b\n", try withSchemaAlloc(arena.allocator(), "schema: 1 # one\na: b\n", 2));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 /// The new text for the manifest that `gen` has read, for the changes that made `m` of it.
@@ -589,6 +620,41 @@ const TEST_FILE =
     \\
 ;
 
+const TEST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+
+test "the key of a publisher raises the schema of the file, and nothing else changes" {
+    const a = std.testing.allocator;
+    const entry = "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^1.0.0\n";
+    const more = "    publisher_key:\n      - " ++ TEST_KEY ++ "\n";
+    for ([_][2][]const u8{
+        .{ "# mine\npackage:\n  name: app\n" ++ entry, "# mine\nschema: 2\npackage:\n  name: app\n" ++ entry ++ more },
+        .{ "schema: 1   # the old one\npackage:\n  name: app\n" ++ entry, "schema: 2   # the old one\npackage:\n  name: app\n" ++ entry ++ more },
+        .{ "schema: 2\npackage:\n  name: app\n" ++ entry, "schema: 2\npackage:\n  name: app\n" ++ entry ++ more },
+    }) |row| {
+        const got = try editedBy(a, row[0], struct {
+            fn change(m: *Manifest) !void {
+                const key = try m.allocator.dupe(u8, TEST_KEY);
+                errdefer m.allocator.free(key);
+                try m.deps.items[0].publisher_keys.append(m.allocator, key);
+            }
+        }.change);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(row[1], got);
+        // A later change of the same entry keeps both.
+        const later = try editedBy(a, got, struct {
+            fn change(m: *Manifest) !void {
+                const text = try m.allocator.dupe(u8, "^2.0.0");
+                m.allocator.free(m.deps.items[0].version.?);
+                m.deps.items[0].version = text;
+            }
+        }.change);
+        defer a.free(later);
+        const want = try std.mem.replaceOwned(u8, a, row[1], "^1.0.0", "^2.0.0");
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, later);
+    }
+}
+
 /// Runs `change` on the manifest of `text` and returns the new text.
 fn editedBy(a: Allocator, text: []const u8, change: *const fn (*Manifest) anyerror!void) ![]u8 {
     var target = try Manifest.parseFromYaml(a, text);
@@ -896,6 +962,7 @@ test "the checksums of pinned files stay only for the same version" {
 
 /// A value for every field of `Manifest` and `DepSpec` that a project's file can set.
 const FULL_FILE =
+    \\schema: 2
     \\package:
     \\  name: app
     \\  version: 0.1.0
@@ -958,6 +1025,11 @@ const FULL_FILE =
     \\    files: [a.txt, b.txt]
     \\    entrypoints: {cpu: {library: l.so, build: {linux: make}}}
     \\  two: {source: path, path: ../two, rev: v1, adapter: two.yaml}
+    \\  three:
+    \\    source: github
+    \\    repo: acme/three
+    \\    version: ^1.0.0
+    \\    publisher_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f
     \\weights:
     \\  w:
     \\    source: hf

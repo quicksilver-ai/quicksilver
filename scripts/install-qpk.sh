@@ -1174,8 +1174,11 @@ with stage_dir() as tmp:
         raise SystemExit('release provenance mismatch')
     name = f'qpk-{version}-{target}.tar.gz'
     if args.from_source:
-        # The signed list names the source archive: quickpack-<version>-... from 0.7.0 on, qpk-<version>-... before.
-        sources = [n for n in (f'quickpack-{version}-source.tar.gz', f'qpk-{version}-source.tar.gz') if n in hashes]
+        # The signed list names the archive that also has the packages which qpk needs. Up to 0.7.7 it is the
+        # source archive: quickpack-<version>-... from 0.7.0 on, qpk-<version>-... before.
+        bootstrap = f'quickpack-{version}-bootstrap.tar.gz'
+        sources = [bootstrap] if bootstrap in hashes else [
+            n for n in (f'quickpack-{version}-source.tar.gz', f'qpk-{version}-source.tar.gz') if n in hashes]
         if len(sources) != 1:
             raise SystemExit(f'expected one source archive in the release, found {len(sources)}')
         name = sources[0]

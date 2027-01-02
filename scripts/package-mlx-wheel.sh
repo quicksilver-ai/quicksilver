@@ -7,15 +7,15 @@
 # alongside `.sha256` sidecars, `.meta.json` build receipts, and the matching
 # `libquicksilver-unstripped.dylib`.
 #
-# This build step checks Mach-O headers, `LC_ID_DYLIB`, `otool -L`, `minos 27.2`,
+# This build step checks Mach-O headers, `LC_ID_DYLIB`, `otool -L`, `minos`,
 # ad-hoc code signatures, and PEP 427 archive/RECORD integrity WITHOUT importing
 # the wheels (so it runs on hosted macOS 27.0.1 Xcode 27.2 builders). Output wheels
-# are explicitly marked `not verified, needs a receipt` until verified on macOS 27.2+
+# are explicitly marked `not verified, needs a receipt` until verified on macOS 27.0+
 # Apple Silicon GPU hardware via `scripts/verify-mlx-wheel-omlx-suite.sh`.
 #
 # PEP 425 / packaging.tags uses `macosx_27_0_arm64` for macOS 27.x wheels; the
-# exact macOS 27.2 minimum is enforced both in Mach-O `LC_BUILD_VERSION minos`
-# (`aarch64-macos.27.2` / `-mmacosx-version-min=27.2`) and in `mlx/__init__.py`
+# exact minimum (`MIN_MACOS` in `math_mode.zig`) is enforced both in Mach-O `LC_BUILD_VERSION minos`
+# (`aarch64-macos.<version>` / `-mmacosx-version-min=<version>`) and in `mlx/__init__.py`
 # before native libraries are loaded.
 #
 # Usage:
@@ -86,7 +86,7 @@ if [[ "$host_key" != "Darwin-arm64" ]]; then
   exit 2
 fi
 
-macos_min="27.2"
+macos_min="$(qs_pkg_min_macos package-mlx-wheel "$repo_root")"
 triple="aarch64-macos.${macos_min}"
 plat_tag="macosx_27_0_arm64"
 
@@ -279,7 +279,7 @@ with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED, compressle
 PY
 
   # Static PEP 427 archive & metadata verification (does NOT import mlx or require a GPU).
-  # Runtime import, empty-HOME install, selfcheck, and oMLX/MLX suites run on macOS 27.2+
+  # Runtime import, empty-HOME install, selfcheck, and oMLX/MLX suites run on macOS 27.0+
   # Apple Silicon GPU hardware via scripts/verify-mlx-wheel-omlx-suite.sh.
   "$base_py" -I - \
     "$whl_path" \
