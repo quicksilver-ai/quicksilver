@@ -3338,10 +3338,10 @@ fn formatCardLabel(w: *std.Io.Writer, chip: []const u8, id: []const u8) !void {
 
 fn multiGpuSelectionHint(vendor: qd.Vendor) []const u8 {
     return switch (vendor) {
-        .amd => "set ROCR_VISIBLE_DEVICES=0 (or HIP_VISIBLE_DEVICES=0) to pick one AMD GPU, or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-        .nvidia => "set CUDA_VISIBLE_DEVICES=0 (with CUDA_DEVICE_ORDER=PCI_BUS_ID if the cards differ) to pick one NVIDIA GPU, or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-        .apple => "expose one Apple GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
-        else => "expose one GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+        .amd => "set " ++ qd.devmatch.rocr_env_name ++ "=0 (or " ++ qd.devmatch.hip_env_name ++ "=0) to pick one AMD GPU, or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        .nvidia => "set " ++ qd.devmatch.cuda_env_name ++ "=0 (with " ++ qd.devmatch.cuda_device_order_env_name ++ "=PCI_BUS_ID if the cards differ) to pick one NVIDIA GPU, or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        .apple => "expose one Apple GPU or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
+        else => "expose one GPU or choose another backend (for example " ++ qd.devmatch.endpoint_env_name ++ "=cpu)",
     };
 }
 

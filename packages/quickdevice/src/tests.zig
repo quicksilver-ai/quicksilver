@@ -7099,5 +7099,103 @@ test "visible_devices (#2439): AMD KFD order, ROCR+HIP composition, NVIDIA PCI o
 
         const r7 = qd.resolveAmdRuntimeOrdinals(null, "GPU-abc");
         try std.testing.expectEqual(qd.AmdOrdinalValue.invalid_hip, r7.kfd);
+
+        const r8 = qd.resolveAmdRuntimeOrdinals("", null);
+        try std.testing.expectEqual(qd.AmdOrdinalValue.invalid_empty_rocr, r8.kfd);
+
+        const r9 = qd.resolveAmdRuntimeOrdinals(null, "");
+        try std.testing.expectEqual(qd.AmdOrdinalValue.invalid_empty_hip, r9.kfd);
+    }
+
+    // 5. Set-but-empty visibility variables fail closed naming the variable (probe / qsrv path).
+    {
+        const empty_kfd: qd.probe.KfdNodeProps = .{
+            .gfx_target_version = 120001,
+            .simd_count = 128,
+            .simd_per_cu = 2,
+            .lds_size_in_kb = 64,
+            .drm_render_minor = 128,
+        };
+        const amd_cards = [_]qd.LinuxDrmCard{
+            .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x1002, .pci_device = 0x7551, .vram_bytes = 32 * 1024 * 1024 * 1024, .kfd = empty_kfd, .kfd_node_index = 1 },
+        };
+        var amd_host = try qd.buildLinuxHostProbeWithMem(a, .{}, "6.12.0", "", .x86_64, 64 * 1024 * 1024 * 1024, &amd_cards);
+        defer amd_host.deinit(a);
+        var diag: qd.VisibleDeviceDiagnostic = .{};
+
+        try std.testing.expectError(error.InvalidVisibleDevice, qd.visible_devices.cloneAndApply(a, &amd_host, .{ .rocr = "" }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.devmatch.rocr_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "set but empty") != null);
+
+        try std.testing.expectError(error.InvalidVisibleDevice, qd.visible_devices.cloneAndApply(a, &amd_host, .{ .hip = "" }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.devmatch.hip_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "set but empty") != null);
+
+        const nv_cards = [_]qd.LinuxDrmCard{
+            .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2684, .vram_bytes = 24 * 1024 * 1024 * 1024 },
+        };
+        var nv_host = try qd.buildLinuxHostProbeWithMem(a, .{}, "6.12.0", "570.0", .x86_64, 64 * 1024 * 1024 * 1024, &nv_cards);
+        defer nv_host.deinit(a);
+
+        try std.testing.expectError(error.InvalidVisibleDevice, qd.visible_devices.cloneAndApply(a, &nv_host, .{ .cuda = "" }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.devmatch.cuda_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "set but empty") != null);
+    }
+
+    // 6. Missing KFD node index (2+ AMD GPUs) or missing PCI bus ID (2+ NVIDIA GPUs) fails closed
+    //    when a visibility variable is set rather than silently keeping DRM probe order.
+    {
+        var p_amd = try qd.testProfile(a, .{
+            .name = "amd-r9700-rdna4",
+            .vendor = .amd,
+            .arch = .x86_64,
+            .os = .linux,
+            .chip = "AMD Radeon AI PRO R9700",
+            .gpu_family = "gfx1201",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer p_amd.deinit(a);
+        var p_amd2 = try p_amd.clone(a);
+        defer p_amd2.deinit(a);
+        var amd_gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = p_amd, .endpoints = &.{"rdna4"}, .kfd_node_index = 1 },
+            .{ .id = "0000:02:00.0", .profile = p_amd2, .endpoints = &.{"rdna4"}, .kfd_node_index = null },
+        };
+        const amd_missing_kfd: qd.HostProbe = .{
+            .host_profile = p_amd,
+            .gpus = &amd_gpus,
+            .vendor_gpu_counts = .{ .amd = 2 },
+        };
+        var diag: qd.VisibleDeviceDiagnostic = .{};
+        try std.testing.expectError(error.InvalidVisibleDevice, qd.visible_devices.cloneAndApply(a, &amd_missing_kfd, .{ .rocr = "0" }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.devmatch.rocr_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "KFD") != null);
+
+        var p_nv = try qd.testProfile(a, .{
+            .name = "nvidia-rtx-4090",
+            .vendor = .nvidia,
+            .arch = .x86_64,
+            .os = .linux,
+            .chip = "NVIDIA RTX 4090",
+            .gpu_family = "sm_89",
+            .vram_gb = @as(u32, 24),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer p_nv.deinit(a);
+        var p_nv2 = try p_nv.clone(a);
+        defer p_nv2.deinit(a);
+        var nv_gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = p_nv, .endpoints = &.{"cuda"} },
+            .{ .id = "not-a-pci-key", .profile = p_nv2, .endpoints = &.{"cuda"} },
+        };
+        const nv_missing_pci: qd.HostProbe = .{
+            .host_profile = p_nv,
+            .gpus = &nv_gpus,
+            .vendor_gpu_counts = .{ .nvidia = 2 },
+        };
+        try std.testing.expectError(error.InvalidVisibleDevice, qd.visible_devices.cloneAndApply(a, &nv_missing_pci, .{ .cuda = "0" }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.devmatch.cuda_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "PCI") != null);
     }
 }

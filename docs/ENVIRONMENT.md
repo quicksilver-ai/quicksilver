@@ -10,7 +10,7 @@ Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped im
 
 ## Grammar
 
-- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention).
+- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention), except `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES`, which preserve an explicit empty value so callers refuse it instead of seeing all GPUs.
 - **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
 - **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). The Grammar column of each unsigned integer row gives its unit and range.
 - **Enum**: exact lowercase token from the documented set.

@@ -178,6 +178,10 @@ pub const VarSpec = struct {
     kind: VarKind,
     direction: Direction = .read,
     os_standard: bool = false,
+    /// When `true` (only valid for `.path` rows), a set-but-empty value (`""`) is preserved
+    /// as `""` instead of collapsing to the unset default (`null`). Used for vendor GPU
+    /// visibility variables whose runtimes treat `""` as "no GPUs" rather than "unset".
+    preserve_empty: bool = false,
     images: ImageMask,
     default_bool: bool = false,
     default_uint: u64 = 0,
@@ -621,6 +625,7 @@ pub const TABLE = [_]VarSpec{
         .id = .rocr_visible_devices,
         .name = "ROCR_VISIBLE_DEVICES",
         .kind = .path,
+        .preserve_empty = true,
         .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
@@ -641,6 +646,7 @@ pub const TABLE = [_]VarSpec{
         .id = .hip_visible_devices,
         .name = "HIP_VISIBLE_DEVICES",
         .kind = .path,
+        .preserve_empty = true,
         .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
@@ -651,6 +657,7 @@ pub const TABLE = [_]VarSpec{
         .id = .cuda_visible_devices,
         .name = "CUDA_VISIBLE_DEVICES",
         .kind = .path,
+        .preserve_empty = true,
         .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
@@ -682,6 +689,9 @@ comptime {
         }
         if (row.consumer.len == 0) {
             @compileError("qsenv.TABLE rows must declare a non-empty consumer");
+        }
+        if (row.preserve_empty and row.kind != .path) {
+            @compileError("qsenv.TABLE preserve_empty is only valid for .path rows");
         }
         if (row.doc.len == 0) {
             @compileError("qsenv.TABLE rows must declare a non-empty doc description");
@@ -968,8 +978,9 @@ pub const Config = struct {
         inline for (TABLE) |row| {
             if (comptime (row.direction.isReadable() and row.images.contains(img))) {
                 if (lookupFn(ctx, row.name)) |raw| {
-                    // Empty string is equivalent to unset (`${X:-}` convention).
-                    if (raw.len != 0) {
+                    // Empty string is equivalent to unset (`${X:-}` convention), except for
+                    // variables whose runtime treats `""` distinctly from unset.
+                    if (raw.len != 0 or comptime row.preserve_empty) {
                         try parseRowInto(&cfg, row, raw, diag);
                     }
                 }
@@ -1211,7 +1222,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\## Grammar
         \\
-        \\- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention).
+        \\- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention), except `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES`, which preserve an explicit empty value so callers refuse it instead of seeing all GPUs.
         \\- **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
         \\- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). The Grammar column of each unsigned integer row gives its unit and range.
         \\- **Enum**: exact lowercase token from the documented set.

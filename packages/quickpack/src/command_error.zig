@@ -700,7 +700,7 @@ const rows = [_]Row{
     .{
         .names = &.{"InvalidVisibleDevice"},
         .what = "a GPU visibility variable selects a device that cannot be resolved on this machine",
-        .tip = "check the GPU index list and device order in your visibility environment variables",
+        .tip = "unset the variable or use an index the message lists",
     },
 };
 

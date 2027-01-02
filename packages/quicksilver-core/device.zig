@@ -65,6 +65,7 @@ pub const Device = struct {
     /// (resolved through `quickdevice.resolveAmdRuntimeOrdinals`) so `libquickrdna4` never
     /// reads process environment variables directly.
     fn backendConfigForKind(kind: BackendKind) Error!hal.BackendConfig {
+        config.clearRuntimeEnvError();
         return switch (kind) {
             .rdna4_hsa => blk: {
                 const amd_ords = quickdevice.resolveAmdRuntimeOrdinals(
@@ -75,7 +76,27 @@ pub const Device = struct {
                     .any => null,
                     .ordinal => |ord| ord,
                     .non_numeric => null,
-                    .invalid_hip => return Error.InvalidEnvValue,
+                    .invalid_empty_rocr => {
+                        config.setRuntimeEnvError(
+                            "{s} is set but empty, so ROCr sees no GPU; unset it or give a GPU index",
+                            .{quickdevice.visible_devices.rocr_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    },
+                    .invalid_empty_hip => {
+                        config.setRuntimeEnvError(
+                            "{s} is set but empty, so HIP sees no GPU; unset it or give a GPU index",
+                            .{quickdevice.visible_devices.hip_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    },
+                    .invalid_hip => {
+                        config.setRuntimeEnvError(
+                            "{s} selects an invalid or out-of-range GPU index",
+                            .{quickdevice.visible_devices.hip_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    },
                 };
                 break :blk .{
                     .flags = try hal.encodeRdnaBackendConfigFlagsResolved(
@@ -85,6 +106,41 @@ pub const Device = struct {
                         amd_ords.aql_from_hip,
                     ),
                 };
+            },
+            .hip => blk: {
+                const amd_ords = quickdevice.resolveAmdRuntimeOrdinals(
+                    try config.rocrVisibleDevices(),
+                    try config.hipVisibleDevices(),
+                );
+                switch (amd_ords.kfd) {
+                    .invalid_empty_rocr => {
+                        config.setRuntimeEnvError(
+                            "{s} is set but empty, so ROCr sees no GPU; unset it or give a GPU index",
+                            .{quickdevice.visible_devices.rocr_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    },
+                    .invalid_empty_hip => {
+                        config.setRuntimeEnvError(
+                            "{s} is set but empty, so HIP sees no GPU; unset it or give a GPU index",
+                            .{quickdevice.visible_devices.hip_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    },
+                    else => break :blk .{ .flags = 0 },
+                }
+            },
+            .cuda => blk: {
+                if (try config.cudaVisibleDevices()) |raw_cuda| {
+                    if (std.mem.trim(u8, raw_cuda, " \t").len == 0) {
+                        config.setRuntimeEnvError(
+                            "{s} is set but empty, so CUDA sees no GPU; unset it or give a GPU index",
+                            .{quickdevice.visible_devices.cuda_env_name},
+                        );
+                        return Error.InvalidEnvValue;
+                    }
+                }
+                break :blk .{ .flags = 0 };
             },
             else => .{ .flags = 0 },
         };

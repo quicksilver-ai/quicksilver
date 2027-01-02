@@ -58,6 +58,8 @@ pub const Snapshot = struct {
 /// lookup-callback unit tests.
 pub const Memo = struct {
     inner: qsenv.Memo(.libquicksilver) = .{},
+    runtime_err_buf: [256]u8 = undefined,
+    runtime_err_len: usize = 0,
 
     pub fn loadFromLookup(
         self: *Memo,
@@ -97,18 +99,33 @@ pub const Memo = struct {
         };
     }
 
+    pub fn setRuntimeError(self: *Memo, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.runtime_err_buf, fmt, args) catch |err| switch (err) {
+            error.NoSpaceLeft => self.runtime_err_buf[0..],
+        };
+        self.runtime_err_len = s.len;
+    }
+
+    pub fn clearRuntimeError(self: *Memo) void {
+        self.runtime_err_len = 0;
+    }
+
     pub fn lastError(self: *const Memo) []const u8 {
-        return self.inner.lastError();
+        const memo_err = self.inner.lastError();
+        if (memo_err.len > 0) return memo_err;
+        return self.runtime_err_buf[0..self.runtime_err_len];
     }
 
     pub fn setForTest(self: *Memo, cfg: qsenv.Config) types.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.setForTest is test-only");
+        self.runtime_err_len = 0;
         self.inner.setForTest(cfg);
         _ = try self.loadedRmsFormula();
     }
 
     pub fn resetForTest(self: *Memo) void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.resetForTest is test-only");
+        self.runtime_err_len = 0;
         self.inner.resetForTest();
     }
 };
@@ -222,6 +239,16 @@ pub fn overlaySources() types.Error!quickdevice.OverlaySources {
     return .{ .home = memo.inner.cfg.get(.home), .env_file = memo.inner.cfg.get(.quickdevice_file) };
 }
 
+/// Records a runtime environment validation error (for example an empty or out-of-range GPU
+/// visibility variable) so `lastEnvError()` and `qs.lastError()` name the offending variable.
+pub fn setRuntimeEnvError(comptime fmt: []const u8, args: anytype) void {
+    g_memo.setRuntimeError(fmt, args);
+}
+
+pub fn clearRuntimeEnvError() void {
+    g_memo.clearRuntimeError();
+}
+
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,
 /// or `""` when the process environment is valid.
 pub fn lastEnvError() []const u8 {
@@ -246,11 +273,21 @@ pub fn setRdnaWithHipForTest(
     rocr_visible_devices: ?[]const u8,
     hip_visible_devices: ?[]const u8,
 ) types.Error!void {
-    if (comptime !@import("builtin").is_test) @compileError("config.setRdnaWithHipForTest is test-only");
+    return setVisibleDevicesForTest(rdna_backend, rocr_visible_devices, hip_visible_devices, null);
+}
+
+pub fn setVisibleDevicesForTest(
+    rdna_backend: ?[]const u8,
+    rocr_visible_devices: ?[]const u8,
+    hip_visible_devices: ?[]const u8,
+    cuda_visible_devices: ?[]const u8,
+) types.Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("config.setVisibleDevicesForTest is test-only");
     var cfg = qsenv.Config.defaults;
     cfg.rdna_backend = rdna_backend;
     cfg.rocr_visible_devices = rocr_visible_devices;
     cfg.hip_visible_devices = hip_visible_devices;
+    cfg.cuda_visible_devices = cuda_visible_devices;
     try g_memo.setForTest(cfg);
 }
 

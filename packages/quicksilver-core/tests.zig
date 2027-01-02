@@ -1686,13 +1686,24 @@ test "rdna4_hsa: BackendConfig flags validation, registry rebuild diag, and Devi
 
     try qs.config.setRdnaWithHipForTest("auto", "1", "1");
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(rdna_dyn, facts));
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.quickdevice.visible_devices.hip_env_name) != null);
+
+    // Set-but-empty visibility variables fail closed on the engine path naming each variable.
+    try qs.config.setVisibleDevicesForTest("auto", "", null, null);
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(rdna_dyn, facts));
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.quickdevice.visible_devices.rocr_env_name) != null);
+
+    try qs.config.setVisibleDevicesForTest("auto", null, "", null);
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(rdna_dyn, facts));
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.quickdevice.visible_devices.hip_env_name) != null);
 
     // Stray AQL ordinal bits without FLAG_RDNA_AQL_ORDINAL_SET are refused.
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.decodeRdnaBackendConfig(.{
         .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (@as(u32, 1) << hal.BACKEND_CONFIG_RDNA_AQL_ORDINAL_SHIFT),
     }));
 
-    // Non-RDNA backend `.cuda` still receives `flags == 0` even when RDNA env vars are set.
+    // Non-RDNA backend `.cuda` receives `flags == 0` when RDNA env vars are set,
+    // and fails closed when CUDA_VISIBLE_DEVICES is set but empty.
     try qs.config.setRdnaWithHipForTest("pm4", "1", null);
     var cuda_c2 = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     cuda_c2.device_init_default = OldPlugin.devInit;
@@ -1703,6 +1714,10 @@ test "rdna4_hsa: BackendConfig flags validation, registry rebuild diag, and Devi
     var d_cuda = try qs.Device.initForTest(cuda_dyn2, facts);
     defer d_cuda.deinit();
     try std.testing.expectEqual(@as(u32, 0), OldPlugin.last_flags);
+
+    try qs.config.setVisibleDevicesForTest(null, null, null, "");
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(cuda_dyn2, facts));
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.quickdevice.visible_devices.cuda_env_name) != null);
 
     // Case 3c (#2439): dynamic plugin join (`device_facts.matchPluginProfile`) refuses an
     // unfiltered 2-GPU AMD host (`vendor_gpu_counts.amd == 2`), and succeeds once the single-owner

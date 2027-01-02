@@ -89,6 +89,7 @@ fn parseOrdinalListAlloc(
     allocator: Allocator,
     var_name: []const u8,
     raw: []const u8,
+    runtime_label: []const u8,
     vendor_label: []const u8,
     available_count: usize,
     diag: ?*VisibleDeviceDiagnostic,
@@ -99,8 +100,8 @@ fn parseOrdinalListAlloc(
     if (trimmed_all.len == 0) {
         setDiag(
             diag,
-            "{s}='{s}' has no GPU index; unset it or choose a numeric index in 0..{d}",
-            .{ var_name, raw, max_idx },
+            "{s} is set but empty, so {s} sees no GPU; unset it or give a GPU index (valid {s} indices: 0..{d})",
+            .{ var_name, runtime_label, vendor_label, max_idx },
         );
         return error.InvalidVisibleDevice;
     }
@@ -196,13 +197,22 @@ fn orderVendorIndices(
     gpus: []const probe.ProbedGpu,
     indices: []usize,
     vendor: prof.Vendor,
-) void {
+    var_name: []const u8,
+    diag: ?*VisibleDeviceDiagnostic,
+) VisibleDeviceError!void {
     if (indices.len < 2) return;
     switch (vendor) {
         .amd => {
             // ROCr HSA and /dev/kfd PM4 assign GPU ordinals in ascending KFD topology node order.
             for (indices) |gi| {
-                if (gpus[gi].kfd_node_index == null) return;
+                if (gpus[gi].kfd_node_index == null) {
+                    setDiag(
+                        diag,
+                        "{s} cannot map numeric AMD GPU indices on a host with {d} AMD GPUs because at least one AMD GPU is missing its KFD node index",
+                        .{ var_name, indices.len },
+                    );
+                    return error.InvalidVisibleDevice;
+                }
             }
             const Ctx = struct { gpus: []const probe.ProbedGpu };
             std.mem.sort(usize, indices, Ctx{ .gpus = gpus }, struct {
@@ -218,8 +228,22 @@ fn orderVendorIndices(
             // CUDA_DEVICE_ORDER=PCI_BUS_ID (and FASTEST_FIRST tie-breaking for identical GPUs)
             // uses ascending PCI bus ID order.
             for (indices) |gi| {
-                const k = probe.parseJoinKey(gpus[gi].id) orelse return;
-                if (k != .pci_bus_id) return;
+                const k = probe.parseJoinKey(gpus[gi].id) orelse {
+                    setDiag(
+                        diag,
+                        "{s} cannot map numeric NVIDIA GPU indices on a host with {d} NVIDIA GPUs because at least one NVIDIA GPU is missing its PCI bus ID",
+                        .{ var_name, indices.len },
+                    );
+                    return error.InvalidVisibleDevice;
+                };
+                if (k != .pci_bus_id) {
+                    setDiag(
+                        diag,
+                        "{s} cannot map numeric NVIDIA GPU indices on a host with {d} NVIDIA GPUs because at least one NVIDIA GPU is missing its PCI bus ID",
+                        .{ var_name, indices.len },
+                    );
+                    return error.InvalidVisibleDevice;
+                }
             }
             const Ctx = struct { gpus: []const probe.ProbedGpu };
             std.mem.sort(usize, indices, Ctx{ .gpus = gpus }, struct {
@@ -286,12 +310,13 @@ pub fn applyToHostProbe(
     var selected_amd: ?[]usize = null;
     defer if (selected_amd) |s| allocator.free(s);
     if (filter_amd) {
-        orderVendorIndices(host.gpus, amd_phys.items, .amd);
+        const amd_order_var = if (vd.rocr != null) rocr_env_name else hip_env_name;
+        try orderVendorIndices(host.gpus, amd_phys.items, .amd, amd_order_var, diag);
         var current: []usize = try allocator.dupe(usize, amd_phys.items);
         errdefer allocator.free(current);
 
         if (vd.rocr) |raw_rocr| {
-            const ords = try parseOrdinalListAlloc(allocator, rocr_env_name, raw_rocr, "AMD", current.len, diag);
+            const ords = try parseOrdinalListAlloc(allocator, rocr_env_name, raw_rocr, "ROCr", "AMD", current.len, diag);
             defer allocator.free(ords);
             const next = try allocator.alloc(usize, ords.len);
             for (ords, 0..) |ord, i| next[i] = current[ord];
@@ -299,7 +324,7 @@ pub fn applyToHostProbe(
             current = next;
         }
         if (vd.hip) |raw_hip| {
-            const ords = try parseOrdinalListAlloc(allocator, hip_env_name, raw_hip, "AMD", current.len, diag);
+            const ords = try parseOrdinalListAlloc(allocator, hip_env_name, raw_hip, "HIP", "AMD", current.len, diag);
             defer allocator.free(ords);
             const next = try allocator.alloc(usize, ords.len);
             for (ords, 0..) |ord, i| next[i] = current[ord];
@@ -312,9 +337,9 @@ pub fn applyToHostProbe(
     var selected_nv: ?[]usize = null;
     defer if (selected_nv) |s| allocator.free(s);
     if (filter_nv) {
-        orderVendorIndices(host.gpus, nv_phys.items, .nvidia);
+        try orderVendorIndices(host.gpus, nv_phys.items, .nvidia, cuda_env_name, diag);
         const raw_cuda = vd.cuda.?;
-        const ords = try parseOrdinalListAlloc(allocator, cuda_env_name, raw_cuda, "NVIDIA", nv_phys.items.len, diag);
+        const ords = try parseOrdinalListAlloc(allocator, cuda_env_name, raw_cuda, "CUDA", "NVIDIA", nv_phys.items.len, diag);
         defer allocator.free(ords);
 
         if (nv_phys.items.len >= 2 and !isPciBusIdOrder(vd.cuda_device_order)) {
@@ -444,12 +469,16 @@ pub fn cloneAndApply(
 /// Result of resolving `ROCR_VISIBLE_DEVICES` + `HIP_VISIBLE_DEVICES` into runtime backend
 /// ordinals for `src/device.zig` -> `hal.BackendConfig.flags`.
 pub const AmdOrdinalValue = union(enum) {
-    /// Neither variable was set (or blank): open default GPU.
+    /// Neither variable was set: open default GPU.
     any,
     /// Resolved non-negative physical KFD GPU ordinal (`0..65535`).
     ordinal: u16,
     /// Non-numeric `ROCR_VISIBLE_DEVICES` token (e.g. `GPU-...` UUID); PM4 refuses/falls back to AQL.
     non_numeric,
+    /// `ROCR_VISIBLE_DEVICES` is set but empty (must fail closed).
+    invalid_empty_rocr,
+    /// `HIP_VISIBLE_DEVICES` is set but empty (must fail closed).
+    invalid_empty_hip,
     /// Invalid or out-of-range `HIP_VISIBLE_DEVICES` composition (must fail closed).
     invalid_hip,
 };
@@ -473,32 +502,41 @@ pub const AmdRuntimeOrdinals = struct {
 ///   for PM4 (`kfd`), and sets `aql_from_hip` to `HIP_VISIBLE_DEVICES`'s first ordinal (indexing the
 ///   ROCr-filtered agent list). Out-of-range or non-numeric `HIP_VISIBLE_DEVICES` returns `.invalid_hip`.
 pub fn resolveAmdRuntimeOrdinals(rocr_raw: ?[]const u8, hip_raw: ?[]const u8) AmdRuntimeOrdinals {
-    const rocr_trimmed = if (rocr_raw) |r| std.mem.trim(u8, r, " \t") else "";
-    const hip_trimmed = if (hip_raw) |h| std.mem.trim(u8, h, " \t") else "";
+    const rocr_trimmed: ?[]const u8 = if (rocr_raw) |r| blk: {
+        const t = std.mem.trim(u8, r, " \t");
+        if (t.len == 0) return .{ .kfd = .invalid_empty_rocr, .aql_from_hip = null };
+        break :blk t;
+    } else null;
+    const hip_trimmed: ?[]const u8 = if (hip_raw) |h| blk: {
+        const t = std.mem.trim(u8, h, " \t");
+        if (t.len == 0) return .{ .kfd = .invalid_empty_hip, .aql_from_hip = null };
+        break :blk t;
+    } else null;
 
-    if (hip_trimmed.len == 0) {
-        if (rocr_trimmed.len == 0) return .{ .kfd = .any, .aql_from_hip = null };
-        const first_tok = std.mem.trim(u8, std.mem.sliceTo(rocr_trimmed, ','), " \t");
+    if (hip_trimmed == null) {
+        const rt = rocr_trimmed orelse return .{ .kfd = .any, .aql_from_hip = null };
+        const first_tok = std.mem.trim(u8, std.mem.sliceTo(rt, ','), " \t");
         const parsed = std.fmt.parseInt(u16, first_tok, 10) catch {
             return .{ .kfd = .non_numeric, .aql_from_hip = null };
         };
         return .{ .kfd = .{ .ordinal = parsed }, .aql_from_hip = null };
     }
 
-    const hip_first_tok = std.mem.trim(u8, std.mem.sliceTo(hip_trimmed, ','), " \t");
+    const ht = hip_trimmed.?;
+    const hip_first_tok = std.mem.trim(u8, std.mem.sliceTo(ht, ','), " \t");
     const hip_ord = std.fmt.parseInt(u8, hip_first_tok, 10) catch {
         return .{ .kfd = .invalid_hip, .aql_from_hip = null };
     };
 
-    if (rocr_trimmed.len == 0) {
+    const rt = rocr_trimmed orelse {
         return .{ .kfd = .{ .ordinal = hip_ord }, .aql_from_hip = hip_ord };
-    }
+    };
 
     // Both ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES are set: walk deduplicated ROCR list
     // (matching `parseOrdinalListAlloc`) to find entry `hip_ord`.
     var seen: [64]u16 = undefined;
     var seen_len: usize = 0;
-    var rocr_it = std.mem.splitScalar(u8, rocr_trimmed, ',');
+    var rocr_it = std.mem.splitScalar(u8, rt, ',');
     var idx: usize = 0;
     while (rocr_it.next()) |part| {
         const tok = std.mem.trim(u8, part, " \t");
