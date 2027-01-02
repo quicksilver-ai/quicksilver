@@ -1457,6 +1457,9 @@ pub fn filterListingByPublicReleasesAlloc(
     return try out.toOwnedSlice(a);
 }
 
+/// The limit for `release.json` and `SHA256SUMS`. An install takes an answer of 16 MiB, with its headers.
+pub const RELEASE_TEXT_MAX_BYTES: usize = 15 * 1024 * 1024;
+
 pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!ReleaseMetadata {
     var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
