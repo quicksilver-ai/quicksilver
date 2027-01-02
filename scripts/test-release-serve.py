@@ -8,7 +8,8 @@ because the recipes of other Macs have no draft model, a free port 8080, and the
 the GPU meanwhile.
   packs    compares each file of the models with Hugging Face, at the revisions of the `hf download` commands in the
            README of qwen4. A small file that differs or is missing is downloaded; a large one is an error.
-  default  qsrv --model <HINT8-E4-P4> and nothing else: drafter=dflash2, one request at a time
+  default  qsrv --model <HINT8-E4-P4> and nothing else: drafter=dflash2, and as many requests at a time
+           as `qsrv recipe show` says
   readme   the command of the qwen4 README, in the project folder. Here /v1/completions must also give the log
            probability of each prompt token, with and without streaming
   sixteen  --max-concurrent 16: the engine must take all 16
@@ -177,6 +178,19 @@ class Serve:
             record(f"{name}: no start message has '{pattern}'", not hit, hit.group(0)[:300] if hit else "")
         return text
 
+    def recipe_concurrency(self, name, options, cwd, env):
+        """The pattern of the start message for the `max_concurrent` that the installed recipes give this Mac."""
+        words = ["recipe", "show", "--json", *options]
+        say(f"$ qsrv {shlex.join(words)}")
+        shown = subprocess.run([f"{env['HOME']}/.local/bin/qsrv", *words], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        try:
+            value = next(setting["value"] for setting in json.loads(shown.stdout)["values"] if setting["key"] == "max_concurrent")
+        except (ValueError, KeyError, StopIteration):
+            value = None
+        t.need(f"{name}: qsrv recipe show has max_concurrent", shown.returncode == 0 and value, value or f"exit {shown.returncode}: {shown.stderr[-500:]}")
+        # 0 leaves the number to the engine.
+        return r"max_concurrent=[1-9]\d* " if value == "0" else f"max_concurrent={value} "
+
     def answer(self, name, options, cwd, env, drafter):
         """`qsrv bench` with one prompt. A run counts only if the answer is complete."""
         result, log = self.out / f"{name}-bench.json", self.out / "logs" / f"{name}-bench.log"
@@ -219,7 +233,8 @@ class Serve:
         default, any_port = ["--model", str(pack)], ["--port", "0"]
         dflash2 = [r"engine_says=qwen4 route=hint8 .*drafter=dflash2 \("]
 
-        self.start("default", default, empty, new, [*dflash2, r"max_concurrent=1 ", r"listening=127\.0\.0\.1:8080$", "using your packages in "])
+        concurrency = self.recipe_concurrency("default", default, empty, new)
+        self.start("default", default, empty, new, [*dflash2, concurrency, r"listening=127\.0\.0\.1:8080$", "using your packages in "])
         self.answer("default", default, empty, new, "dflash2")
         self.start("readme", ["--variant", "hint8", *default, "--served-model-name", "qwen4", *any_port], project, new, dflash2, ["using your packages in "], prompt_logprobs)
         sixteen = [*default, "--max-concurrent", "16"]
