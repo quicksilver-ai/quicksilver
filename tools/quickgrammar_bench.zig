@@ -8,8 +8,6 @@ const quicktok = @import("quicktok");
 const quickgrammar = @import("quickgrammar");
 
 const Allocator = std.mem.Allocator;
-const token_mask = quickgrammar.token_mask;
-const json_schema = quickgrammar.json_schema;
 
 const Case = struct { name: []const u8, schema: []const u8, doc: []const u8 };
 
@@ -84,29 +82,29 @@ fn us(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1000;
 }
 
-/// The mask before every byte of the document. A run begins with an empty cache only if the table is new.
-fn measure(io: std.Io, gpa: Allocator, out: *std.Io.Writer, table: *const quickgrammar.TokenTable, case: Case, mask: []bool, round: []const u8) !void {
-    const parsed = try quicktok.json.parseFromSlice(std.json.Value, gpa, case.schema, .{});
-    defer parsed.deinit();
+/// `suppress`, the call of an engine, before every byte of the document, which is taken as a token of its own.
+/// A run begins with an empty cache only if the table is new. `stop` is a token without a text.
+fn measure(io: std.Io, gpa: Allocator, out: *std.Io.Writer, table: *const quickgrammar.TokenTable, ids: *const [256]u32, stop: u32, case: Case, mask: []bool, round: []const u8) !void {
     const t0 = nowNs(io);
-    var schema = try json_schema.parse(gpa, parsed.value);
+    var detail: quickgrammar.Detail = .{};
+    var schema = try quickgrammar.Schema.parse(gpa, case.schema, &detail);
     defer schema.deinit();
     const compile_ns = nowNs(io) - t0;
-    var grammar = try token_mask.Grammar.init(gpa, &schema);
-    defer grammar.deinit();
+    var constraint: quickgrammar.Constraint = try .init(gpa, &table.tokens, &schema, null, &.{stop});
+    defer constraint.deinit();
 
     const times = try gpa.alloc(u64, case.doc.len);
     defer gpa.free(times);
     var worst: usize = 0;
     for (case.doc, times, 0..) |byte, *t, i| {
         const start = nowNs(io);
-        const r = token_mask.buildMask(&grammar, &table.tokens, mask);
+        try constraint.suppress(mask);
         t.* = nowNs(io) - start;
-        if (r.allowed == 0) return error.NoTokenFits;
         if (t.* > times[worst]) worst = i;
-        if (!grammar.acceptByte(byte)) return error.DocumentRefused;
+        try constraint.advance(ids[byte]);
     }
-    if (!grammar.isComplete()) return error.DocumentNotComplete;
+    try constraint.suppress(mask);
+    if (mask[stop]) return error.DocumentNotComplete;
     const worst_ns = times[worst];
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     try out.print("MASK schema=\"{s}\" round={s} steps={d} median_us={d:.1} p90_us={d:.1} worst_us={d:.1} worst_after=\"{s}\" compile_us={d:.1}\n", .{
@@ -153,10 +151,19 @@ pub fn main(init: std.process.Init) !void {
         rows, us(t1 - t0) / 1000, us(t2 - t1) / 1000, counting.live, counting.peak,
     });
 
+    // A byte without a token keeps an id outside of the table, which `advance` refuses.
+    var ids: [256]u32 = @splat(std.math.maxInt(u32));
+    var stop: ?u32 = null;
+    for (texts, 0..) |text, id| if (text) |t| {
+        if (t.len == 1) ids[t[0]] = @intCast(id);
+    } else {
+        stop = @intCast(id);
+    };
+
     const mask = try gpa.alloc(bool, rows);
     defer gpa.free(mask);
     for ([_][]const u8{ "first", "second" }) |round| {
-        for (cases) |case| try measure(io, gpa, out, table, case, mask, round);
+        for (cases) |case| try measure(io, gpa, out, table, &ids, stop orelse return error.NoRowWithoutText, case, mask, round);
     }
     try out.flush();
 }
