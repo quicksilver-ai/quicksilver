@@ -3894,7 +3894,7 @@ test "qsrv reads the version of qpk before it installs a model pack, and names t
         errdefer std.debug.print("{s}: {s}\n", .{ answer, diag.message() });
         try std.testing.expectError(error.WeightInstallFailed, Qpk.resolve(proj_dir, eng_dir, Qpk.version, &diag));
         try std.testing.expectEqual(@as(usize, 1), Qpk.installs);
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`qpk install --weight qwen4-hint8 --endpoint metal` failed (WeightInstallFailed)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`qpk install --endpoint metal --weight qwen4-hint8` failed (WeightInstallFailed)") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "the lines above, from qpk, say why") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "run it again yourself") == null);
     }

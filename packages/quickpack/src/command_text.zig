@@ -85,6 +85,15 @@ pub const Invocation = struct {
         return out;
     }
 
+    /// For `qsrv`, which runs `qpk` for its own backend: that backend is the carried target. `memory` holds
+    /// the option as long as the invocation is used.
+    pub fn ofBackend(scope: Scope, endpoint: ?[]const u8, memory: *[1]Carried) Invocation {
+        const ep = endpoint orelse return .{ .scope = scope };
+        if (ep.len == 0) return .{ .scope = scope };
+        memory.* = .{.{ .flag = "--endpoint", .value = ep }};
+        return .{ .scope = scope, .carried = memory };
+    }
+
     pub fn textOf(self: Invocation, commands: []const Command) Text {
         return .{ .invocation = self, .commands = commands };
     }

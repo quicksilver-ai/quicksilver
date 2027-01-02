@@ -37,6 +37,8 @@ pub const hasManifest = home_env.hasManifest;
 /// A `qpk` command in a message (#2090).
 pub const Scope = command_text.Scope;
 pub const commandText = command_text.text;
+pub const Invocation = command_text.Invocation;
+pub const Carried = command_text.Carried;
 
 pub const DepKind = manifest.DepKind;
 pub const isSafeName = manifest.isSafeName;

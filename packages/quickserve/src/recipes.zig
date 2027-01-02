@@ -2858,9 +2858,8 @@ fn installAndResolvePack(
     diag: ?*Diagnostic,
 ) !qpl.InstalledPackage {
     try requireQpkVersion(allocator, io, tty.qpk_version_fn, diag);
-    const endpoint = opts.endpoint orelse "";
-    const endpoint_flag: []const u8 = if (endpoint.len > 0) "--endpoint" else "";
-    const cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", pack_name, endpoint_flag, endpoint } }});
+    var target: [1]qpl.Carried = undefined;
+    const cmd = qpl.Invocation.ofBackend(opts.scope, opts.endpoint, &target).textOf(&.{.{ .id = .install, .args = &.{ "--weight", pack_name } }});
     tty.install_fn(allocator, io, opts.scope, opts.project_dir, pack_name, opts.endpoint) catch |err| {
         setDiag(diag, "{f} failed ({s}); the lines above, from qpk, say why. Repair that, then start qsrv again", .{ cmd, @errorName(err) });
         return err;
