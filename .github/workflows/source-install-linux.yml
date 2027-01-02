@@ -148,6 +148,8 @@ jobs:
       - if: ${{ !cancelled() }}
         working-directory: packages/quickpack
         run: zig build fault-cli
+      - if: ${{ !cancelled() }}
+        run: zig build zigcheck -Dprecompile-metal=false
       # As in a release. Debug uses another backend of the compiler.
       - if: ${{ !cancelled() }}
         run: |
