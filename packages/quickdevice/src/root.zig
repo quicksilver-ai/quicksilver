@@ -17,6 +17,7 @@ pub const c_abi = @import("c_abi.zig");
 pub const backend_catalog = @import("backend_catalog");
 pub const observe = @import("qd_observe");
 pub const capability = @import("capability");
+pub const cpu_level = @import("cpu_level.zig");
 pub const QdObservation = observe.QdObservation;
 
 // Top-level convenience re-exports
@@ -153,4 +154,5 @@ test {
     _ = resolve;
     _ = recipes;
     _ = c_abi;
+    _ = cpu_level;
 }
