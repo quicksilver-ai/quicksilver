@@ -4238,3 +4238,120 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         }
     }
 }
+
+test "quicktok: multimodal image_url normalization, VLM template render, and origin anti-spoofing (#2415)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Default allow_images=false still refuses image_url and image parts.
+    try std.testing.expectError(
+        error.UnsupportedContentPart,
+        qt.normalizeChatRequestAlloc(gpa,
+            \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}
+        ),
+    );
+    try std.testing.expectError(
+        error.UnsupportedContentPart,
+        qt.normalizeChatRequestAlloc(gpa,
+            \\{"messages":[{"role":"user","content":[{"type":"image","url":"data:image/png;base64,AA=="}]}]}
+        ),
+    );
+
+    // 2. allow_images=true preserves multimodal content arrays as {"type":"image"}/{"type":"text"},
+    //    flattens text-only arrays to strings, extracts URLs in order, and still refuses audio_url.
+    {
+        var norm = try qt.normalizeChatRequestWithOptionsAlloc(gpa,
+            \\{"messages":[
+            \\  {"role":"system","content":[{"type":"text","text":"Be concise."}]},
+            \\  {"role":"user","content":[
+            \\    {"type":"image_url","image_url":{"url":"data:image/png;base64,AAA="}},
+            \\    {"type":"text","text":"compare with"},
+            \\    {"type":"image","url":"data:image/jpeg;base64,BBB="}
+            \\  ]}
+            \\]}
+        , .{ .allow_images = true });
+        defer norm.deinit(gpa);
+
+        try std.testing.expectEqual(@as(usize, 2), norm.image_urls.len);
+        try std.testing.expectEqualStrings("data:image/png;base64,AAA=", norm.image_urls[0]);
+        try std.testing.expectEqualStrings("data:image/jpeg;base64,BBB=", norm.image_urls[1]);
+        // System message had no images -> flattened to plain string.
+        try std.testing.expect(std.mem.indexOf(u8, norm.json, "\"content\":\"Be concise.\"") != null);
+        // Base64 payload is stripped from Jinja template JSON (only {"type":"image"} remains).
+        try std.testing.expect(std.mem.indexOf(u8, norm.json, "data:image/png") == null);
+        try std.testing.expect(std.mem.indexOf(u8, norm.json, "{\"type\":\"image\"}") != null);
+    }
+
+    // Unsupported non-image part still rejected even with allow_images=true.
+    try std.testing.expectError(
+        error.UnsupportedContentPart,
+        qt.normalizeChatRequestWithOptionsAlloc(gpa,
+            \\{"messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,AA=="}}]}]}
+        , .{ .allow_images = true }),
+    );
+    // Malformed image_url rejected with InvalidArg.
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestWithOptionsAlloc(gpa,
+            \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":""}}]}]}
+        , .{ .allow_images = true }),
+    );
+
+    // 3. Qwen-VL-style template rendering + Origin anti-spoofing:
+    //    Template-emitted `<|image_pad|>` encodes to special token ID 7;
+    //    user text `"<|image_pad|>"` has `.input` origin and MUST NOT encode to ID 7!
+    const vlm_tok_json =
+        \\{"version":"1.0","normalizer":null,"post_processor":null,
+        \\ "added_tokens":[
+        \\   {"id":5,"content":"<|vision_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":6,"content":"<|vision_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":7,"content":"<|image_pad|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        \\ ],
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{
+        \\   "<":0,"|":1,"i":2,"m":3,"a":4,"g":8,"e":9,"_":10,"p":11,"d":12,">":13," ":14,"o":15,"k":16,
+        \\   "<|vision_start|>":5,"<|vision_end|>":6,"<|image_pad|>":7
+        \\ }}}
+    ;
+    const vlm_tpl_src =
+        \\{%- for m in messages -%}
+        \\{%- if m.content is string -%}{{ m.content }}
+        \\{%- else -%}{%- for c in m.content -%}
+        \\{%- if c.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>
+        \\{%- elif c.type == 'text' -%}{{ c.text }}{%- endif -%}
+        \\{%- endfor -%}{%- endif -%}
+        \\{%- endfor -%}
+    ;
+
+    var tok = try qt.Tokenizer.openJsonBytes(io, gpa, vlm_tok_json);
+    defer tok.deinit();
+    var tpl = try qt.Template.open(gpa, vlm_tpl_src, null);
+    defer tpl.deinit();
+
+    var spans = try tpl.renderSpansOptionsAlloc(
+        gpa,
+        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":" <|image_pad|> ok"}]}]}
+    ,
+        null,
+        .{ .allow_images = true },
+    );
+    defer spans.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 1), spans.image_urls.len);
+    const ids = try tok.encodeSpansAlloc(gpa, &spans, .{
+        .add_special_tokens = false,
+        .encode_special_tokens = false,
+    });
+    defer gpa.free(ids);
+
+    // Exactly ONE <|image_pad|> token (id=7) from the template; the user's literal "<|image_pad|>" was NOT matched.
+    var pad_count: usize = 0;
+    for (ids) |id| {
+        if (id == 7) pad_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), pad_count);
+    try std.testing.expectEqual(@as(u32, 5), ids[0]); // <|vision_start|>
+    try std.testing.expectEqual(@as(u32, 7), ids[1]); // <|image_pad|>
+    try std.testing.expectEqual(@as(u32, 6), ids[2]); // <|vision_end|>
+}

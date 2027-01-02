@@ -1148,6 +1148,7 @@ fn runInstallWithGen(
             fm.expected,
             offline,
             if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
+            is_user_scope,
         );
         if (replay == .warm and !opts.rebuild) {
             replay = try resolution.replayOnThisMachine(allocator, io, fm.section, ctx.cli_env.toolEnv(), ctx.cli_env.homeEnv(), effective_run_builds and !offline);
@@ -1194,7 +1195,7 @@ fn runInstallWithGen(
             // lock, so the manifest and the patches must still be those of the lock (#1940). The
             // other packages stay as they are; the store need not hold them.
             const fm = try resolution.checkFingerprint(&lf, m, triple, null, "qpk");
-            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null);
+            _ = try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, false, null, is_user_scope);
         }
     }
 
@@ -2078,8 +2079,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
+    const user_dir = try bin_links.detectUserScopeGlobalDir(allocator, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_dir) |g| allocator.free(g);
     var own: VerifyCommand = .{
         .ctx = ctx,
+        .user_scope = user_dir != null,
         .section = active_sec,
         .project = if (m_opt) |*m| m else null,
         .triple = triple,
@@ -2104,6 +2108,7 @@ const VerifyCommand = struct {
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
+    user_scope: bool,
     /// The build inputs of the package that is checked now; null if it is not built.
     inputs: ?@import("approval.zig").Inputs = null,
     /// What the machine gives a build now; read for the first package that was built.
@@ -2116,7 +2121,7 @@ const VerifyCommand = struct {
 
     pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
         const resolution = @import("resolution.zig");
-        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple);
+        self.inputs = try resolution.checkEntryBuiltMatches(self.ctx.gpa, self.ctx.io, st, self.section, self.project, e, dir, self.triple, self.user_scope);
     }
 
     pub fn package(self: *VerifyCommand, found: fetcher.VerifiedPackage) !void {

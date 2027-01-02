@@ -53,6 +53,7 @@ test "JSON-1 (#1708): std.json.parseFromSlice* and depth guards confined to pack
         "const std = @import(\"std\");\npub fn f(al: std.mem.Allocator, src: anytype) !void { _ = try std.json.parseFromTokenSourceLeaky(std.json.Value, al, src, .{}); }\n",
         "const std = @import(\"std\");\npub fn f(al: std.mem.Allocator, src: anytype) !void { _ = try std.json.Value.jsonParse(al, src, .{}); }\n",
         "const std = @import(\"std\");\npub fn f(al: std.mem.Allocator, v: std.json.Value) !void { _ = try std.json.Value.jsonParseFromValue(al, v, .{}); }\n",
+        "const std = @import(\"std\");\npub fn f(al: std.mem.Allocator, s: []const u8) void { var sc = std.json.Scanner.initCompleteInput(al, s); sc.deinit(); }\n",
         "pub fn checkJsonNestingDepth(raw: []const u8, max: usize) bool { _ = raw; _ = max; return true; }\n",
         "pub fn checkNestingDepth(raw: []const u8, max: usize) bool { _ = raw; _ = max; return true; }\n",
     };
