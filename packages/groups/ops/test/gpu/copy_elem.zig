@@ -4962,10 +4962,7 @@ test "gpu: #504 ops.gelu & ops.geluApprox 0-ULP parity (all 12 declared kernels,
 
     const mlxScalar = struct {
         fn make(ca: *test_operands.Case, v: f32, dt: m.mlx_dtype, stream: m.mlx_stream) !m.mlx_array {
-            const c_op = try ca.mlxInput("sc", .float32, &.{1}, .{
-                .layout = .packed_no_contract,
-                .set = .{ .literal_f32 = &.{v} },
-            });
+            const c_op = try ca.mlxScalar("sc", .float32, .{ .literal_f32 = &.{v} });
             var out = m.mlx_array_new();
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&out, c_op.mlx_arr.?, dt, stream));
             return out;
@@ -5109,15 +5106,29 @@ test "gpu: #504 ops.gelu & ops.geluApprox 0-ULP parity (all 12 declared kernels,
         }
         try std.testing.expect(diffs > 0);
 
-        // Exact 0-ULP bit parity across all 65,536 BF16 patterns (NaNs canonicalized equal).
+        // Exact 0-ULP bit parity across all 65,536 BF16 patterns (NaNs canonicalized equal) + pad verification.
         const got_ex = try dst_ex_vn.logical(u16);
         const got_ap = try dst_ap_vn.logical(u16);
+        const want_ex_canon = try std.testing.allocator.alloc(u16, 65536);
+        defer std.testing.allocator.free(want_ex_canon);
+        const want_ap_canon = try std.testing.allocator.alloc(u16, 65536);
+        defer std.testing.allocator.free(want_ap_canon);
         for (0..65536) |i| {
-            const ex_nan = ((want_ex[i] & 0x7fff) > 0x7f80) and ((got_ex[i] & 0x7fff) > 0x7f80);
-            if (!ex_nan) try std.testing.expectEqual(want_ex[i], got_ex[i]);
-            const ap_nan = ((want_ap[i] & 0x7fff) > 0x7f80) and ((got_ap[i] & 0x7fff) > 0x7f80);
-            if (!ap_nan) try std.testing.expectEqual(want_ap[i], got_ap[i]);
+            if ((want_ex[i] & 0x7fff) > 0x7f80) {
+                try std.testing.expect((got_ex[i] & 0x7fff) > 0x7f80);
+                want_ex_canon[i] = got_ex[i];
+            } else {
+                want_ex_canon[i] = want_ex[i];
+            }
+            if ((want_ap[i] & 0x7fff) > 0x7f80) {
+                try std.testing.expect((got_ap[i] & 0x7fff) > 0x7f80);
+                want_ap_canon[i] = got_ap[i];
+            } else {
+                want_ap_canon[i] = want_ap[i];
+            }
         }
+        try dst_ex_vn.expectEqual(u16, want_ex_canon);
+        try dst_ap_vn.expectEqual(u16, want_ap_canon);
         try dst_ex_v.expectEqual(u16, got_ex[0..256]);
         try io_ap_v.expectEqual(u16, got_ap[0..256]);
     }

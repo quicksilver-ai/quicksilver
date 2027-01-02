@@ -477,7 +477,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
 test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512, bf16 & f16, contiguous + transposed O) parity" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    if (!(try checkOptionalNaxSection(ctx.dev.info, "#504 mlx_sdpa_stock full_nax_pad96"))) return;
 
     const stock = ops_host.mlx_sdpa_stock;
 
@@ -486,10 +486,11 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x504_7201 });
         defer case.deinit();
 
-        const B: u32 = 1;
-        const H: u32 = 16;
-        const L: u32 = 576;
-        const D: u32 = 72;
+        const d = try case.dimsAllow(.{ .B = 1, .H = 16, .L = 576, .D = 72 }, .{ .one = &.{.B} });
+        const B: u32 = @intCast(d.B);
+        const H: u32 = @intCast(d.H);
+        const L: u32 = @intCast(d.L);
+        const D: u32 = @intCast(d.D);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
 
         const picked = stock.plan(ctx.dev.info, .{
@@ -600,27 +601,30 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         // Transposed O and transposed Q/K/V must match contiguous O bit-for-bit.
         const got_c = try o_pad96.logical(u16);
         try o_tr_qkv.expectEqual(u16, got_c);
-        const got_t = try o_trans.logical(u16);
+        const want_t = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(want_t);
         for (0..H) |hi| {
             for (0..L) |li| {
                 const c_off = (hi * L + li) * D;
                 const t_off = (li * H + hi) * D;
-                try std.testing.expectEqualSlices(u16, got_c[c_off .. c_off + D], got_t[t_off .. t_off + D]);
+                @memcpy(want_t[t_off .. t_off + D], got_c[c_off .. c_off + D]);
             }
         }
+        try o_trans.expectEqual(u16, want_t);
         try case.finish();
     }
 
-    // 2. D=80, f16, GQA H=8/HKV=4, L=512: verify `.full_nax_pad96` matches `.full_steel` closely.
+    // 2. D=80, f16, GQA H=8/HKV=4, L=512: verify `.full_nax_pad96` and `.full_steel` against f64 reference and each other.
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x504_8002 });
         defer case.deinit();
 
-        const B: u32 = 1;
-        const H: u32 = 8;
-        const HKV: u32 = 4;
-        const L: u32 = 512;
-        const D: u32 = 80;
+        const d = try case.dimsAllow(.{ .B = 1, .H = 8, .HKV = 4, .L = 512, .D = 80 }, .{ .one = &.{.B} });
+        const B: u32 = @intCast(d.B);
+        const H: u32 = @intCast(d.H);
+        const HKV: u32 = @intCast(d.HKV);
+        const L: u32 = @intCast(d.L);
+        const D: u32 = @intCast(d.D);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
 
         const picked = stock.plan(ctx.dev.info, .{
@@ -657,6 +661,63 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, .{ .full_steel = fs }, q.tensor, k.tensor, v.tensor, o_steel.tensor, scale, .{});
         enc.end();
         _ = try cb.commitAndWait();
+
+        const q_s = try q.logical(u16);
+        const k_s = try k.logical(u16);
+        const v_s = try v.logical(u16);
+        const total: usize = @as(usize, H) * L * D;
+        const want_f16 = try std.testing.allocator.alloc(u16, total);
+        defer std.testing.allocator.free(want_f16);
+        const floors = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(floors);
+        const scores = try std.testing.allocator.alloc(f64, L);
+        defer std.testing.allocator.free(scores);
+        const gqa = H / HKV;
+        const scale_f64: f64 = scale;
+        for (0..H) |hi| {
+            const hkv = hi / gqa;
+            for (0..L) |sq| {
+                var m_max: f64 = -std.math.inf(f64);
+                var dot_sum_max: f64 = 0.0;
+                const q_base = (hi * L + sq) * D;
+                for (0..L) |sk| {
+                    var dot: f64 = 0.0;
+                    var dot_abs: f64 = 0.0;
+                    const k_base = (hkv * L + sk) * D;
+                    for (0..D) |di| {
+                        const qv: f64 = @as(f16, @bitCast(q_s[q_base + di]));
+                        const kv: f64 = @as(f16, @bitCast(k_s[k_base + di]));
+                        dot += qv * kv;
+                        dot_abs += @abs(qv * kv);
+                    }
+                    if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+                    scores[sk] = dot * scale_f64;
+                    if (scores[sk] > m_max) m_max = scores[sk];
+                }
+                var l_sum: f64 = 0.0;
+                for (0..L) |sk| {
+                    scores[sk] = @exp(scores[sk] - m_max);
+                    l_sum += scores[sk];
+                }
+                for (0..D) |di| {
+                    var acc: f64 = 0.0;
+                    var sum_abs_v: f64 = 0.0;
+                    var max_abs_v: f64 = 0.0;
+                    for (0..L) |sk| {
+                        const vv: f64 = @as(f16, @bitCast(v_s[(hkv * L + sk) * D + di]));
+                        acc += (scores[sk] / l_sum) * vv;
+                        const av = @abs(vv);
+                        sum_abs_v += av;
+                        if (av > max_abs_v) max_abs_v = av;
+                    }
+                    want_f16[q_base + di] = @bitCast(@as(f16, @floatCast(acc)));
+                    const base_floor = test_operands.attentionWeightsFloor(L, D, scale, dot_sum_max, sum_abs_v, 0.0, max_abs_v, false);
+                    floors[q_base + di] = base_floor + @as(f32, @floatCast((1.0 / 1024.0) * max_abs_v));
+                }
+            }
+        }
+        try o_pad96.expectF16Floors(want_f16, floors, test_operands.F16_2ULP_REL);
+        try o_steel.expectF16Floors(want_f16, floors, test_operands.F16_2ULP_REL);
 
         const got = try o_pad96.logical(u16);
         const want = try o_steel.logical(u16);

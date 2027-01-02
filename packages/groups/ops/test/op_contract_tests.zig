@@ -2712,6 +2712,19 @@ test "op_contract #504: layerNorm, gelu, geluApprox, placeLastDimU16 & full_nax_
         CountingMock.resetCounts();
         try ops_host.ops.layerNorm(dev, &cache, &enc, x, null, null, x, 1e-6);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        // Strided (stride > 1) and broadcast (stride == 0) 1D weight/bias views are accepted.
+        var w_strided = w;
+        w_strided.strides[0] = 2;
+        var b_strided = b;
+        b_strided.strides[0] = 3;
+        CountingMock.resetCounts();
+        try ops_host.ops.layerNorm(dev, &cache, &enc, x, w_strided, b_strided, out, 1e-6);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        var w_bcast = w;
+        w_bcast.strides[0] = 0;
+        CountingMock.resetCounts();
+        try ops_host.ops.layerNorm(dev, &cache, &enc, x, w_bcast, null, out, 1e-6);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         // Looped variant when D > 6656.
         CountingMock.resetCounts();
         const xl = makeBufTensor(0x50000, 0, &.{ 2, 7000 }, .float16);

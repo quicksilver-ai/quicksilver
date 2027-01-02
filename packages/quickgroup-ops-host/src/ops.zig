@@ -987,12 +987,7 @@ fn layerNormParamNeed(opt_f: ?op_contract.ArgFacts, axis_size: u32) op_contract.
     if (pf.ndim != 1 or pf.shape[0] != @as(i32, @intCast(axis_size))) return error.InvalidShape;
     const s0 = pf.strides[0];
     if (s0 < 0 or s0 > std.math.maxInt(u32)) return error.InvalidShape;
-    const stride: u32 = @intCast(s0);
-    const elems: u64 = if (stride == 0 or axis_size <= 1)
-        1
-    else
-        try op_contract.checkedAddU64(try op_contract.checkedMulU64(@as(u64, axis_size - 1), stride), 1);
-    return .{ .stride = stride, .elems = elems };
+    return .{ .stride = @intCast(s0), .elems = axis_size };
 }
 
 fn layerNormDims(
