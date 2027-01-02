@@ -20,6 +20,9 @@ const FakeEngineMode = enum {
     hold_until_cancel,
     /// Waits for `fakeCancel` BEFORE emitting `prefilled` or any token, modeling a long GPU prefill.
     hold_prefill_until_cancel,
+    /// Waits for `releasePrefill` before `prefilled`. Goes on alone after `WAIT_TIMEOUT_MS`, so that a test that never
+    /// releases fails and does not hang.
+    hold_prefill_until_release,
     /// When `max_tokens > 4`, emits token 0 then waits for `releaseDisconnect()` and steps
     /// 1 token per reader decode until socket disconnect triggers `fakeCancel`. When
     /// `max_tokens <= 4` (used by full-completion workers in mixed concurrent tests), emits
@@ -61,6 +64,7 @@ const FakeEngineState = struct {
         disconnect_releases: u32 = 0,
         disconnect_consumed: u32 = 0,
         set_mode_waiters: u32 = 0,
+        prefill_released: bool = false,
     };
 
     gpa: Allocator,
@@ -78,6 +82,8 @@ const FakeEngineState = struct {
     /// always use `setMode(...)` (#1413).
     initial_mode: FakeEngineMode = .normal,
     model_name: []const u8 = "fake-llm",
+    /// Sent with every `prefilled` event.
+    prompt_logprobs: []const qe.Logprob = &.{},
 
     // Stress-test-only delay hooks (0 = disabled, used by #1413 slow-engine / slow-reader tests).
     prefill_delay_ns: u64 = 0,
@@ -242,6 +248,13 @@ const FakeEngineState = struct {
         self.mu.unlock(self.io);
     }
 
+    fn releasePrefill(self: *FakeEngineState) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.order.prefill_released = true;
+        self.cond.broadcast(self.io);
+    }
+
     fn expectNoWaitTimeout(self: *FakeEngineState) !void {
         self.mu.lockUncancelable(self.io);
         const lbl = self.order.wait_timeout_label;
@@ -376,11 +389,21 @@ const FakeEngineState = struct {
             self.io.sleep(std.Io.Duration.fromNanoseconds(@intCast(self.prefill_delay_ns)), .awake) catch {};
         }
 
-        const pre: qe.Event = .{
+        if (job.mode == .hold_prefill_until_release) {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const deadline = self.makeDeadline();
+            while (!self.order.prefill_released and !self.isJobCancelledLocked(job.id)) {
+                self.cond.waitTimeout(self.io, &self.mu, .{ .deadline = deadline }) catch break;
+            }
+        }
+
+        var pre: qe.Event = .{
             .kind = .prefilled,
             .prompt_tokens = job.prompt_len,
             .cached = self.forced_cached_tokens,
         };
+        pre.setLogprobs(self.prompt_logprobs);
         if (job.sink.event(job.sink.ctx, job.id, &pre) == .stop) {
             const fin: qe.Event = .{
                 .kind = .finished,
@@ -8257,6 +8280,125 @@ test "sse (#1796): a keep-alive comment that cannot be written cancels the engin
     try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "data: ") == null);
     try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=disconnected") != null);
     try fake.expectNoWaitTimeout();
+}
+
+test "http (#1796): a streamed echo with logprobs gets keep-alive comments while the engine reads the prompt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .initial_mode = .hold_prefill_until_release,
+        .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        .prompt_logprobs = &.{ .{ .token = 'b', .logprob = -0.5 }, .{ .token = 'c', .logprob = -0.5 } },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ka-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+        .sse_keep_alive_ms = 2,
+    });
+    defer srv.deinit();
+    const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(srv.bound_port) };
+    const client = try addr.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const body =
+        \\{"model":"ka-model","prompt":"abc","max_tokens":1,"echo":true,"logprobs":1,"stream":true}
+    ;
+    var wbuf: [1024]u8 = undefined;
+    var sw = client.writer(io, &wbuf);
+    try sw.interface.print("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    try sw.interface.flush();
+
+    var rbuf: [1024]u8 = undefined;
+    var sr = client.reader(io, &rbuf);
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(gpa);
+    while (std.mem.count(u8, seen.items, ": keep-alive\n\n") < 2) {
+        const avail = sr.interface.peekGreedy(1) catch break;
+        try seen.appendSlice(gpa, avail);
+        sr.interface.toss(avail.len);
+    }
+    try std.testing.expect(std.mem.count(u8, seen.items, ": keep-alive\n\n") >= 2);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "data: ") == null);
+
+    fake.releasePrefill();
+    while (true) {
+        const avail = sr.interface.peekGreedy(1) catch break;
+        try seen.appendSlice(gpa, avail);
+        sr.interface.toss(avail.len);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "\"text\":\"abc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "\"token_logprobs\":[null,-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "data: [DONE]") != null);
+}
+
+test "sse (#1796): a keep-alive comment that cannot be written ends the wait for the prompt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_prefill_until_cancel };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+
+    var in_r = std.Io.Reader.fixed("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
+    // Room for the head and some comments, then every write fails.
+    var out_buf: [512]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var srv = std.http.Server.init(&in_r, &out_w);
+    var req = try srv.receiveHead();
+
+    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &g_quiet_sink, .sse_keep_alive_ms = 2 })) {
+        .ok => |g| g,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer gen.deinit();
+    var stream_buf: [256]u8 = undefined;
+    var sse = qs.openai.SseStream.begin(&req, &gen, gpa, &stream_buf, .completions, "id-kp", 1700000000, "kp-model", false) orelse return error.TestUnexpectedResult;
+    defer sse.deinit();
+    try std.testing.expect(sse.waitPrefilled() == .client_disconnected);
+    sse.finish(.{ .disconnected = gen.cancelAndDrain() });
+    try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), ": keep-alive\n\n") != null);
+    try fake.expectNoWaitTimeout();
+}
+
+/// True if a function of `src` uses the engine's bridge or a wait of the generation directly after `SseStream.begin`. No
+/// keep-alive comment is sent during such a wait.
+fn waitsPastOpenStream(src: []const u8) !bool {
+    var pos = std.mem.indexOf(u8, src, "SseStream." ++ "begin(") orelse return error.NoStreamInSource;
+    while (true) {
+        const end = std.mem.indexOfPos(u8, src, pos, "\n}\n") orelse return error.NoFunctionEnd;
+        const rest = src[pos..end];
+        for ([_][]const u8{ "gen.wait", "gen.bridge" }) |direct| {
+            if (std.mem.indexOf(u8, rest, direct) != null) return true;
+        }
+        pos = std.mem.indexOfPos(u8, src, end, "SseStream." ++ "begin(") orelse return false;
+    }
+}
+
+test "sse (#1796): after SseStream.begin a handler waits for the engine only through the stream" {
+    try std.testing.expect(!try waitsPastOpenStream(@embedFile("openai.zig")));
+    try std.testing.expect(!try waitsPastOpenStream(@embedFile("chat_completions.zig")));
+
+    const open = "fn a() void {\n    gen.waitBefore();\n    var s = SseStream." ++ "begin(req);\n";
+    try std.testing.expect(!try waitsPastOpenStream(open ++ "    s.waitPrefilled();\n}\nfn b() void {\n    gen.bridge.next();\n}\n"));
+    try std.testing.expect(try waitsPastOpenStream(open ++ "    gen.waitPrefilled();\n}\n"));
+    try std.testing.expect(try waitsPastOpenStream(open ++ "}\n" ++ open ++ "    gen.bridge.next();\n}\n"));
 }
 
 /// Fails every allocation from the `fail_index`th one on, or from the moment a test sets `armed`.

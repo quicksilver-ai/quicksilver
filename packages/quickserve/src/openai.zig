@@ -1437,10 +1437,6 @@ pub const ActiveGeneration = struct {
         return self.bridge.promptLogprobs();
     }
 
-    pub fn waitPrefilled(self: *ActiveGeneration) stream_bridge.RequestBridge.PrefillWaitResult {
-        return self.bridge.waitPrefilled();
-    }
-
     pub fn deinit(self: *ActiveGeneration) void {
         self.host.cancel(self.req_id);
         const drained = self.bridge.waitFinished();
@@ -1733,7 +1729,8 @@ pub const DrainOutcome = union(enum) {
 ///   running at most once, and is the sole writer of `gen.finish` on the SSE path.
 /// - `deinit()` fails closed (`finish(.{ .failed = .{ .diag_kind = .failed } })`) if a caller
 ///   returns early without calling `finish()`, and uses zero heap allocation on the error path.
-/// - Writes a comment line when the stream was silent for `sse_keep_alive_ms` (#1796).
+/// - Writes a comment line when the stream was silent for `sse_keep_alive_ms` (#1796). So after `begin()` a handler waits
+///   for the engine only in `waitPrefilled()` and `drainStream()`, which both do that.
 /// - Strictly single-threaded (handler thread only).
 pub const SseStream = struct {
     req: *std.http.Server.Request,
@@ -1805,6 +1802,14 @@ pub const SseStream = struct {
     fn keepAliveIfDue(self: *SseStream) error{WriteFailed}!void {
         if (std.Io.Clock.awake.now(self.gen.io).nanoseconds < self.keepAliveDeadline()) return;
         try self.writeEvent(": keep-alive\n\n");
+    }
+
+    /// Waits until the engine has read the whole prompt. A comment that cannot be written means that the client is gone.
+    pub fn waitPrefilled(self: *SseStream) stream_bridge.RequestBridge.PrefillWaitResult {
+        while (true) {
+            self.keepAliveIfDue() catch return .client_disconnected;
+            return self.gen.bridge.waitPrefilledUntil(self.keepAliveDeadline()) orelse continue;
+        }
     }
 
     pub fn beginFrame(self: *SseStream) FrameCtx {
@@ -2616,7 +2621,7 @@ pub fn handleCompletions(
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
             if (want_prompt_logprobs) {
-                switch (gen.waitPrefilled()) {
+                switch (stream.waitPrefilled()) {
                     .ready => {},
                     .finished => |term| {
                         if (term.reason == .failed) {
