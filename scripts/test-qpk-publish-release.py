@@ -539,8 +539,9 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     run_cmd(["git", "commit", "-m", "packages"], cwd=repo_dir)
     run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_dir)
 
-    def publish(*args: str, message: str | None = None):
-        r = run_cmd([qpk, "publish", "--apply", "--yes", *args], cwd=repo_dir, env=env, check=message is None)
+    def publish(*args: str, message: str | None = None, protocols: str = "file"):
+        r = run_cmd([qpk, "publish", "--apply", "--yes", *args], cwd=repo_dir, env=env | {"GIT_ALLOW_PROTOCOL": protocols},
+                    check=message is None)
         if message is not None:
             assert r.returncode != 0 and message in r.stderr, f"{args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
         return r
@@ -549,8 +550,8 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     tag = "one-v1.0.0"
     failed_row = ("a program that qpk started did not succeed\n"
                   "  If no line above says what to do: correct what it reports, then run the command again\nerror: CommandFailed\n")
-    # A remote that git cannot reach is named as such.
-    r = publish(*one, "--remote", "https://127.0.0.1:1/x.git",
+    # A remote that git cannot reach is named as such. git must be allowed to try https, or it refuses it unasked.
+    r = publish(*one, "--remote", "https://127.0.0.1:1/x.git", protocols="file:https",
                 message="qpk publish --apply: failed to query remote 'https://127.0.0.1:1/x.git' HEAD\nqpk: git exited with code 128\n")
     assert "switch to that branch" not in r.stderr, r.stderr
     assert "\nqpk: there is no connection to that server; check the network and the proxy, then run the command again\n" in r.stderr, r.stderr
