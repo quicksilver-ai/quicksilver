@@ -1577,9 +1577,9 @@ test "error-path: revokeKey, loadRevokedKeys, parseRevokedKeys, MoreRevoked.veri
             try std.testing.expectEqual(@as(usize, 1), noted.len);
 
             const want: MoreRevoked = .{ .old = noted, .added = two[0..50] };
-            try want.verify(alloc, "# mine\n" ++ one ++ "\n" ++ two ++ "\n");
+            try MoreRevoked.verify(want, alloc, "# mine\n" ++ one ++ "\n" ++ two ++ "\n");
             for ([_][]const u8{ "", one, two ++ "\n" ++ one, one ++ "\n" ++ one, one ++ "\n" ++ two ++ "\n" ++ two, one ++ "\nbob" }) |other| {
-                if (want.verify(alloc, other)) |_| {
+                if (MoreRevoked.verify(want, alloc, other)) |_| {
                     return error.TestUnexpectedResult;
                 } else |err| if (err != error.ReadsDifferently) return err;
             }
