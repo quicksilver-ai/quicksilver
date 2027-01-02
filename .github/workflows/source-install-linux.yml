@@ -79,6 +79,10 @@ jobs:
         run: |
           bash scripts/ci/install-zig.sh ${{ matrix.target }}
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The table of the tests is right
+        if: ${{ hashFiles('packages-source/scripts/test-qpk-library-archives.py') != '' }}
+        working-directory: packages-source
+        run: scripts/ci/run-test scripts/check-gate-runners.py --check-static
       - name: Pack the libraries
         working-directory: packages-source
         run: |
