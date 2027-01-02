@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """A new user without Zig and without a compiler installs packages from their public releases (#1641).
 
-For each package, with an empty home folder: the public qpk, `qpk init`, `qpk install <name>`, `qpk verify`. qpk must
-take the ready-built archive. Each library of the package is then loaded and must have the symbol that the manifest
-names, and each program must answer --version. A second empty home folder repeats the install from the same lock.
-Zig and every compiler on PATH fail and leave a mark.
+For each package, with an empty home folder: the public qpk, `qpk init`, the install, `qpk verify`. qpk must take the
+ready-built archive. Each library of the package is then loaded and must have the symbol that the manifest names, and
+each program must answer --version. A second empty home folder repeats the install from the same lock. Zig and every
+compiler on PATH fail and leave a mark.
 
   test-qpk-ready-built.py --qpk-version X.Y.Z <name>...
-      For Linux and macOS. Set GH_TOKEN where many users share one address.
+      For Linux and macOS. Set GH_TOKEN where many users share one address. A name with a folder in packages/ is
+      installed by its address, as packages/README.md shows, in the version of this checkout or a newer one that fits.
+      The plain name can mean a commit, which has no archive. Any other name, such as qsrv, goes to `qpk install`.
 """
 
 import argparse
@@ -23,6 +25,7 @@ import tempfile
 import time
 
 INSTALLER = "https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh"
+PACKAGES = Path(__file__).resolve().parent.parent / "packages"
 COMPILERS = ("zig", "cc", "gcc", "g++", "c++", "clang", "clang++", "ld", "make", "cmake", "xcodebuild", "xcrun")
 EXT = ".dylib" if platform.system() == "Darwin" else ".so"
 LOAD = "import ctypes, sys; getattr(ctypes.CDLL(sys.argv[1]), sys.argv[2])"
@@ -107,7 +110,15 @@ def main():
             first = User(work, name, args.qpk_version)
             if not first.ready or not first.check("qpk init"):
                 continue
-            package = first.install(f"qpk install {name}")
+            manifest = PACKAGES / name / "quickpack.yaml"
+            if manifest.is_file():
+                version = re.search(r"(?m)^  version: (\S+)$", manifest.read_text())[1]
+                address = f"github:quicksilver-ai/quicksilver//packages/{name}@^{version}"
+                if not first.check(f"qpk add --no-install --kind lib '{address}'") or not first.check("qpk lock"):
+                    continue
+                package = first.install("qpk install", name)
+            else:
+                package = first.install(f"qpk install {name}")
             if not package:
                 continue
             first.check("qpk verify")
