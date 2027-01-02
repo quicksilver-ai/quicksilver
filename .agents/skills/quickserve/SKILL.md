@@ -47,6 +47,7 @@ When flags are omitted, `qsrv` resolves components in deterministic order:
    - Uses explicit file, else the weight pack's template, else `chat_template.jinja` in the engine package.
 5. **Recipes**:
    - Selected by matching the detected device profile (`quickdevice`) against recipes in `./recipes/` and the engine package. CLI flags always override recipe values.
+   - To customize settings in a project without breaking on engine updates, extend the engine's base recipe in a **new** file name (do not copy/shadow the same filename); see `packages/quickserve/RECIPES.md`.
    - Inspect effective settings before loading weights with `qsrv recipe show`.
 
 ---
