@@ -166,7 +166,7 @@ qpk creates the user-global manifest for `add`, and for `install` when an argume
 **Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv`, `qslv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<reference>`:
 
 - For `qsrv`, `qslv` and `quickserve`, the reference is a version range, `^0.1.6`. qpk takes the newest signed release in that range, and from it the archive for your computer. Before the first release, qpk stops and names the page for a build from source. When a newer release exists outside the range, qpk prints one line about it; a newer qpk installs that release.
-- For `quickdevice`, which has no release of its own, the reference is the commit that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
+- For `quickdevice`, the reference is not a release, although `quickdevice` has releases of its own since 0.1.3. It is the commit that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
 
 To get quickserve from one commit, write the full spec with that commit.
 
