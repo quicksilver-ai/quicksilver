@@ -1466,6 +1466,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     var active_os_owned: ?[]u8 = null;
     defer if (active_os_owned) |ao| allocator.free(ao);
+    var active_arch_owned: ?[]u8 = null;
+    defer if (active_arch_owned) |aa| allocator.free(aa);
 
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
@@ -1488,6 +1490,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             recipe.printDeviceSummaryLine(triple, &tc.probe);
             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
             active_os_owned = try allocator.dupe(u8, triple.os);
+            active_arch_owned = try allocator.dupe(u8, triple.arch);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
                 if (d.matchesEndpoint(triple.backend)) {
@@ -1582,9 +1585,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                             recipe.printDeviceSummaryLine(triple, &tc.probe);
                             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
                             active_os_owned = try allocator.dupe(u8, triple.os);
+                            active_arch_owned = try allocator.dupe(u8, triple.arch);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const section_key = dep_manifest.sectionKeyForBackend(&lf, ep_for_dep, active_os_owned.?);
+                        const section_key = dep_manifest.sectionKeyForBackend(&lf, ep_for_dep, active_os_owned.?, active_arch_owned.?);
                         const ref = dep_manifest.findPackageRef(&lf, section_key, null, dep_name);
                         const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, ref) catch |err| {
                             if (err == error.IoFailed) {
