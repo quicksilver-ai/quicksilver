@@ -45,9 +45,12 @@ fn unchecked(comptime file: []const u8, comptime decl: []const u8, comptime name
 const READBACK_LOCKS = [_]root.Allow{
     unchecked("fetcher.zig", "installTransactional", "writeLockOnly", 1, "`Lockfile.fileTextAlloc` has read the text back"),
     unchecked("fetcher.zig", "unsealAfterRollback", "writeLockOnly", 1, "`Lockfile.fileTextAlloc` has read the text back"),
-    unchecked("fetcher.zig", "installTransactional", "writeFileDurable", 3, "the new lock, which was read back; the old lock, byte for byte; the receipt, which is read from the staged store before it is published"),
+    unchecked("fetcher.zig", "installTransactional", "writeFileDurable", 1, "the receipt, which is read from the staged store before it is published"),
+    unchecked("fetcher.zig", "publishStage", "writeFileDurable", 2, "the lock, which its callers have read or `Lockfile.fileTextAlloc` has read back; the old lock, byte for byte"),
     unchecked("fetcher.zig", "rollback", "writeFileDurable", 1, "the present lock, byte for byte"),
-    unchecked("history.zig", "displaced", "writeFileDurable", 2, "a digest in hex, and the name of a folder that qpk made"),
+    unchecked("history.zig", "displaced", "writeFileDurable", 1, "a digest in hex"),
+    unchecked("history.zig", "passOn", "writeFileDurable", 1, "only whether the file is there counts"),
+    unchecked("history.zig", "writePointer", "writeFileDurable", 1, "the name of a folder that qpk made, or that `validId` has accepted"),
     unchecked("history.zig", "drop", "writeFileDurable", 1, "the name of a folder that `validId` has accepted"),
     unchecked("history.zig", "movePointerFirst", "writeFileDurable", 1, "the name of a folder that `validId` has accepted"),
 };

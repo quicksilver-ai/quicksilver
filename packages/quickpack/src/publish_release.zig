@@ -165,6 +165,7 @@ pub const AssetSpec = struct {
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    library_default: bool = false,
     gpu_families: [][]u8 = &.{},
     min_metal: ?[]u8 = null,
     required_features: [][]u8 = &.{},
@@ -445,6 +446,9 @@ pub fn formatReleaseJsonAlloc(
             w.writeAll(",\n      \"backend\": ") catch return error.OutOfMemory;
             writeJsonString(w, b_s) catch return error.OutOfMemory;
         }
+        if (asset.library_default) {
+            w.writeAll(",\n      \"library\": \"" ++ release_fetch.LIBRARY_DEFAULT ++ "\"") catch return error.OutOfMemory;
+        }
         if (asset.gpu_families.len > 0) {
             w.writeAll(",\n      \"gpu_families\": [") catch return error.OutOfMemory;
             for (asset.gpu_families, 0..) |gf, gi| {
@@ -601,6 +605,7 @@ const ReleaseJsonCheck = struct {
         if (!same(want.os, got.os) or !same(want.arch, got.arch) or !same(want.min_os, got.min_os) or !same(want.backend, got.backend)) return false;
         if (!same(want.gpu_families, got.gpu_families) or !same(want.min_metal, got.min_metal)) return false;
         if (!same(want.required_features, got.required_features) or !same(want.abi, got.abi)) return false;
+        if (want.library_default != got.library_default) return false;
         if (want.binaries.len != got.binaries.len) return false;
         for (want.binaries) |w| {
             for (got.binaries) |g| {
@@ -2006,6 +2011,7 @@ const PrebuiltMeta = struct {
     arch: []u8,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    library_default: bool = false,
     gpu_families: [][]u8 = &.{},
     min_metal: ?[]u8 = null,
     required_features: [][]u8 = &.{},
@@ -2071,6 +2077,7 @@ pub fn parsePrebuiltMetaJsonAlloc(
     errdefer if (min_os_opt) |s| a.free(s);
     var backend_opt: ?[]u8 = null;
     errdefer if (backend_opt) |s| a.free(s);
+    var library_default = false;
     var gpu_fams: [][]u8 = &.{};
     errdefer release_fetch.freeOwnedStrings(a, gpu_fams);
     var min_metal_opt: ?[]u8 = null;
@@ -2114,6 +2121,9 @@ pub fn parsePrebuiltMetaJsonAlloc(
         } else if (std.mem.eql(u8, k, "backend")) {
             if (v != .string or !isAllowedPrebuiltBackend(v.string)) return error.InvalidAsset;
             backend_opt = try a.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "library")) {
+            if (v != .string or !std.mem.eql(u8, v.string, release_fetch.LIBRARY_DEFAULT)) return error.InvalidAsset;
+            library_default = true;
         } else if (std.mem.eql(u8, k, "min_metal")) {
             if (v != .string or (!std.mem.eql(u8, v.string, "3.2") and !std.mem.eql(u8, v.string, "4.0"))) {
                 return error.InvalidAsset;
@@ -2240,6 +2250,10 @@ pub fn parsePrebuiltMetaJsonAlloc(
         std.debug.print("qpk publish: prebuilt receipt for '{s}' missing required 'binaries'\n", .{expected_name});
         return error.InvalidAsset;
     }
+    if (library_default and backend_opt != null) {
+        std.debug.print("qpk publish: prebuilt receipt for '{s}' has both 'backend' and 'library'; keep the one that names its library\n", .{expected_name});
+        return error.InvalidAsset;
+    }
     if (std.mem.eql(u8, os_s, "macos")) {
         if (min_os_opt == null) {
             std.debug.print("qpk publish: macOS prebuilt receipt for '{s}' requires 'min_os'\n", .{expected_name});
@@ -2255,6 +2269,7 @@ pub fn parsePrebuiltMetaJsonAlloc(
         .arch = arch_s,
         .min_os = min_os_opt,
         .backend = backend_opt,
+        .library_default = library_default,
         .gpu_families = gpu_fams,
         .min_metal = min_metal_opt,
         .required_features = req_feats,
@@ -2557,7 +2572,7 @@ fn stageAndValidateExtraAssets(
                 &pkg_m,
                 pm.os,
                 pm.arch,
-                pm.backend,
+                release_fetch.archiveEntrypoint(pm.backend, pm.library_default),
                 pm.abi,
                 null,
                 pm.min_os,
@@ -2637,6 +2652,7 @@ fn stageAndValidateExtraAssets(
                 .arch = pm.arch,
                 .min_os = pm.min_os,
                 .backend = pm.backend,
+                .library_default = pm.library_default,
                 .gpu_families = pm.gpu_families,
                 .min_metal = pm.min_metal,
                 .required_features = pm.required_features,
@@ -3346,6 +3362,13 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
         defer a.free(json);
         try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", json, ReleaseJsonCheck{ .plan = &plan, .source_name = assets[0].name, .assets = bad }));
     }
+    {
+        const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, &assets);
+        defer a.free(json);
+        var other = assets;
+        other[1].library_default = true;
+        try std.testing.expectError(error.NotReadBack, ReleaseJsonCheck.verify(.{ .plan = &plan, .source_name = assets[0].name, .assets = &other }, a, json));
+    }
     var twice = assets;
     twice[2].name = twice[1].name;
     const sums = try formatSha256SumsAlloc(a, &twice);
@@ -3939,6 +3962,43 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
         \\{"os": "linux", "arch": "x86_64", "unknown": 1, "binaries": [{"path": "zig-out/bin/qsrv", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     ;
     try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_key, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
+
+    // `"library": "default"` names a library without a backend, and release.json keeps it.
+    const lib_meta =
+        \\{"os": "linux", "arch": "x86_64", "library": "default", "binaries": [{"path": "zig-out/lib/libdemo.so", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    ;
+    {
+        var pm = try parsePrebuiltMetaJsonAlloc(a, lib_meta, "demo-0.1.0-linux-x86_64.tar.gz", &dummy_sha);
+        defer pm.deinit(a);
+        try std.testing.expect(pm.library_default and pm.backend == null);
+        const plan: PackagePlan = .{
+            .rel = "packages/demo",
+            .name = "demo",
+            .version = "0.1.0",
+            .tag = "demo-v0.1.0",
+            .commit = "0123456789abcdef0123456789abcdef01234567",
+            .pkg_dir = "/tmp",
+            .repo_root_tree = "/tmp",
+        };
+        const lib_assets = [_]AssetSpec{
+            .{ .name = @constCast("demo-0.1.0-source.tar.gz"), .path = @constCast("s"), .sha256 = dummy_sha, .kind = .source },
+            .{ .name = @constCast("demo-0.1.0-linux-x86_64.tar.gz"), .path = @constCast("p"), .sha256 = dummy_sha, .kind = .prebuilt, .os = pm.os, .arch = pm.arch, .library_default = true, .binaries = pm.binaries },
+        };
+        const rj = try formatReleaseJsonAlloc(a, plan, "demo-0.1.0-source.tar.gz", &lib_assets);
+        defer a.free(rj);
+        var meta = try release_fetch.parseReleaseMetadataJsonAlloc(a, rj);
+        defer meta.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), meta.assets.items.len);
+        for (meta.assets.items) |*asset| {
+            try std.testing.expectEqual(asset.is_prebuilt, asset.library_default);
+            try std.testing.expect(!asset.has_unknown_constraint);
+        }
+    }
+    for ([_][]const u8{ "\"cpu\"", "1", "\"default\", \"backend\": \"cuda\"" }) |value| {
+        const bad = try std.fmt.allocPrint(a, "{{\"os\": \"linux\", \"arch\": \"x86_64\", \"library\": {s}, \"binaries\": [{{\"path\": \"zig-out/lib/libdemo.so\", \"sha256\": \"{s}\"}}]}}", .{ value, dummy_sha });
+        defer a.free(bad);
+        try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad, "demo-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
+    }
 
     // Filename vs metadata validation: exact match on os/arch/backend/gpu_families.
     const empty_fams: []const []const u8 = &.{};

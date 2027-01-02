@@ -27,7 +27,6 @@ pub const V4Policy = enum { allow, refuse, rewrite };
 pub const Remedy = struct {
     before: []const u8 = "",
     first: ?command_text.Command = null,
-    second: ?command_text.Command = null,
     after: []const u8 = "",
 };
 
@@ -38,12 +37,12 @@ const Said = struct {
     pub fn format(self: Said, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.remedy.before);
         if (self.remedy.first) |one| try w.print("{f}", .{command_text.text(self.scope, &.{one})});
-        if (self.remedy.second) |two| try w.print(" or {f}", .{command_text.text(self.scope, &.{two})});
         try w.writeAll(self.remedy.after);
     }
 };
 
 pub const Policy = struct {
+    /// Starts each message. Empty: no message, because the caller says what is wrong.
     command: []const u8,
     /// Whose lock it is, for the commands in a message; null: the caller does not know.
     scope: ?command_text.Scope,
@@ -53,12 +52,8 @@ pub const Policy = struct {
     legacy_v1: LegacyPolicy,
     /// Policy for earlier per-device v4 lockfiles (`error.LockFromEarlierQpk`, #953 R1).
     earlier_v4: EarlierV4Policy = .refuse,
-    /// Optional custom diagnostic when `earlier_v4 == .refuse` rejects a lockfile.
-    earlier_v4_message: ?Remedy = null,
     /// Policy for triple-keyed v4 lockfiles migrating to portable v5 (#1272).
     v4: V4Policy = .refuse,
-    /// Optional custom diagnostic when `v4 == .refuse` rejects a v4 lockfile.
-    v4_message: ?Remedy = null,
 };
 
 pub const Read = struct {
@@ -133,16 +128,8 @@ pub fn policyFor(cmd: Command, scope: ?command_text.Scope) Policy {
         .notices => .{ .command = "qpk notices", .scope = scope, .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .allow },
         .citations => .{ .command = "qpk citations", .scope = scope, .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .allow },
         .patch_edit => .{ .command = "qpk patch edit", .scope = scope, .missing = .refuse, .missing_hint = .{ .before = " (install the dependency first)" }, .legacy_v1 = .refuse, .earlier_v4 = .refuse, .v4 = .refuse },
-        .rollback => .{
-            .command = "qpk rollback",
-            .scope = scope,
-            .missing = .empty,
-            .legacy_v1 = .allow,
-            .earlier_v4 = .refuse,
-            .earlier_v4_message = .{ .before = "this history slot holds a lock from an earlier qpk (per-device sections); run ", .first = .{ .id = .lock }, .after = " instead of rolling back to it" },
-            .v4 = .refuse,
-            .v4_message = .{ .before = "this history slot holds a v4 lockfile; run ", .first = .{ .id = .lock }, .second = .{ .id = .install }, .after = " instead of rolling back to it" },
-        },
+        // For the lock of an older version. `history.slotFit` turns each error into a reason.
+        .rollback => .{ .command = "", .scope = scope, .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse, .v4 = .refuse },
     };
 }
 
@@ -190,6 +177,36 @@ pub fn requireCurrentVersion(lf: *const manifest.Lockfile, command: []const u8, 
         });
     }
     return error.LegacyLockfile;
+}
+
+/// What is wrong with the pin of an entry of `quickpack.lock`, and what to do. Nothing for a digest
+/// with a bad form: reading the file refuses it before.
+const BadPin = struct {
+    entry: *const manifest.LockEntry,
+    err: manifest.PinError,
+    scope: ?command_text.Scope,
+
+    pub fn format(self: BadPin, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const name = self.entry.name;
+        switch (self.err) {
+            error.LegacyDigest => try w.print("qpk: legacy v1 tree digest for '{s}'", .{name}),
+            error.UnpinnedLockEntry => if (self.entry.commit) |commit|
+                try w.print("qpk: locked dependency '{s}' has non-immutable commit '{s}'", .{ name, commit })
+            else
+                try w.print("qpk: locked dependency '{s}' is missing a full commit SHA", .{name}),
+            error.UnsupportedDigestAlgorithm, error.InvalidLockfile => return,
+        }
+        try w.print("; run {f} to refresh {s}\n", .{ command_text.text(self.scope, &.{.{ .id = .lock }}), manifest.LOCK_FILE });
+    }
+};
+
+/// `manifest.validateLockedPin` for an entry of `quickpack.lock`, with the message for that file. Not
+/// for a lock inside a store, and not for `qpk lock`, which makes such an entry new.
+pub fn requirePin(entry: *const manifest.LockEntry, scope: ?command_text.Scope) manifest.PinError![]const u8 {
+    return manifest.validateLockedPin(entry) catch |err| {
+        std.debug.print("{f}", .{BadPin{ .entry = entry, .err = err, .scope = scope }});
+        return err;
+    };
 }
 
 fn mapReadError(
@@ -273,11 +290,7 @@ fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p
         }
         if (err == error.LockFromEarlierQpk) {
             if (p.command.len > 0) {
-                if (p.earlier_v4_message) |msg| {
-                    std.debug.print("{s}: {f}\n", .{ p.command, Said{ .remedy = msg, .scope = p.scope } });
-                } else {
-                    std.debug.print("{s}: {s} was written by an earlier qpk (per-device sections); run {f} to rewrite it\n", .{ p.command, display, command_text.text(p.scope, &.{.{ .id = .lock }}) });
-                }
+                std.debug.print("{s}: {s} was written by an earlier qpk (per-device sections); run {f} to rewrite it\n", .{ p.command, display, command_text.text(p.scope, &.{.{ .id = .lock }}) });
             }
             return error.LockFromEarlierQpk;
         }
@@ -292,11 +305,7 @@ fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p
     }
     if (lf.v4_lock and p.v4 == .refuse) {
         if (p.command.len > 0) {
-            if (p.v4_message) |msg| {
-                std.debug.print("{s}: {f}\n", .{ p.command, Said{ .remedy = msg, .scope = p.scope } });
-            } else {
-                std.debug.print("{s}: {s} is a v4 lockfile; run {f} or {f} to migrate to v5\n", .{ p.command, display, command_text.text(p.scope, &.{.{ .id = .lock }}), command_text.text(p.scope, &.{.{ .id = .install }}) });
-            }
+            std.debug.print("{s}: {s} is a v4 lockfile; run {f} or {f} to migrate to v5\n", .{ p.command, display, command_text.text(p.scope, &.{.{ .id = .lock }}), command_text.text(p.scope, &.{.{ .id = .install }}) });
         }
         return error.LegacyLockfile;
     }
@@ -400,6 +409,30 @@ test "lock_reader: a malformed lock names the place" {
         } else |_| {}
         try std.testing.expectFmt(case[1], "{f}", .{Malformed{ .where = &where, .bytes = case[0] }});
     }
+}
+
+test "lock_reader: a bad pin of quickpack.lock names the entry and the command" {
+    const hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var digest = hex.*;
+    var short = "abc".*;
+    var name = "demo".*;
+    var resolved = "git+https://github.com/acme/demo.git".*;
+    var entry: manifest.LockEntry = .{ .name = &name, .kind = .lib, .source = .github, .resolved = &resolved, .sha256 = &digest };
+    const end = "; run `qpk lock` to refresh quickpack.lock\n";
+    try std.testing.expectError(error.LegacyDigest, requirePin(&entry, .project));
+    try std.testing.expectFmt("qpk: legacy v1 tree digest for 'demo'" ++ end, "{f}", .{BadPin{ .entry = &entry, .err = error.LegacyDigest, .scope = .project }});
+
+    var v2 = (manifest.TREE_DIGEST_PREFIX ++ hex).*;
+    entry.sha256 = &v2;
+    try std.testing.expectError(error.UnpinnedLockEntry, requirePin(&entry, .project));
+    const pin: BadPin = .{ .entry = &entry, .err = error.UnpinnedLockEntry, .scope = .project };
+    try std.testing.expectFmt("qpk: locked dependency 'demo' is missing a full commit SHA" ++ end, "{f}", .{pin});
+    entry.commit = &short;
+    try std.testing.expectFmt("qpk: locked dependency 'demo' has non-immutable commit 'abc'" ++ end, "{f}", .{pin});
+
+    var commit: [40]u8 = @splat('b');
+    entry.commit = &commit;
+    try std.testing.expectEqualStrings(hex, try requirePin(&entry, .project));
 }
 
 test "lock_reader: parseBytes respects legacy_v1 policy and silent command" {

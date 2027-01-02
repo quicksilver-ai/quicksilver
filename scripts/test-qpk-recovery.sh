@@ -279,14 +279,45 @@ def corrupt_exchanged_restores_prior(root):
             require(bad != pending.read_bytes(), "fixture install_path not rewritten")
             pending.write_bytes(bad)
             Path(".quickpack/.qpk-lock").write_bytes(bad)
-        for _ in range(2):
-            run(install, "crash:locked")
+        for first in (True, False):
+            log = run(install, "crash:locked")
+            require(("so that change was taken back" in log) == first, f"recovery does not say what it did:\n{log}")
             consistent(old)
         run()
         upgraded = live()
         require(upgraded[0] == b"new\n" and upgraded[1] != old[1], "retry after corrupt restore failed")
         consistent(upgraded)
         print(f"PASS corrupt-exchanged-{mode}", flush=True)
+    # A warm `--frozen` whose files are good passes, also if it cannot renew the old lock in the store.
+    seed(root, "refresh-without-space")
+    run()
+    store_lock = Path(".quickpack/.qpk-lock")
+    frozen, old_copy = ("install", "--frozen", "--no-build"), b"version: 4\nsections: {}\n"
+    store_lock.write_bytes(old_copy)
+    log = finish(start(frozen, "enospc:refresh"))
+    require("could not be written again (NoSpaceLeft)" in log and store_lock.read_bytes() == old_copy, f"no note:\n{log}")
+    run(frozen)
+    require(store_lock.read_bytes() == lock.read_bytes(), "the next --frozen did not renew the lock in the store")
+    print("PASS refresh-without-space", flush=True)
+    # After the swap an error stays one, and the next command recovers.
+    store_lock.write_bytes(old_copy)
+    run(frozen, "fail:after-exchange")
+    run(frozen)
+    consistent(live())
+    require(store_lock.read_bytes() == lock.read_bytes(), "no recovery after an error behind the swap")
+    # A kill between the swap and the removal leaves the replaced files. gc removes them, although their lock is old.
+    run(("gc",))
+    slots = lambda: {p.name for p in Path(".qpk-history").glob("qpk-*")}
+    before = slots()
+    store_lock.write_bytes(old_copy)
+    run(frozen, "crash:published")
+    left = slots() - before
+    require(len(left) == 1, f"the kill left {left}, so this case tests nothing")
+    run(("recover",))
+    require(f"would remove .qpk-history/{min(left)}" in run(("gc", "--dry-run")), "gc --dry-run does not count the replaced files")
+    run(("gc",))
+    require(slots() == before, f"gc kept the replaced files: {before} -> {slots()}")
+    print("PASS refresh-stopped", flush=True)
     # The same during a rollback: recovery returns to the generation and lock from before it (#1801).
     seed(root, "corrupt-exchanged-rollback")
     run()
@@ -1312,7 +1343,7 @@ def t22_slot_of_qpk_060(root):
 
     proc = start(rollback)
     log, _ = proc.communicate(timeout=HANG_LIMIT_S)
-    require(proc.returncode != 0 and f"qpk rollback: {slot}: this slot predates qpk 0.7.0 and cannot be restored\n" in log,
+    require(proc.returncode != 0 and f"qpk rollback: cannot go back to {slot}: " in log and log.endswith("error: PreviousTooOld\n"),
             f"rollback to a slot of qpk 0.6.0 (exit {proc.returncode}):\n{log}")
     require("qpk lock" not in log, f"rollback asks for `qpk lock`, which cannot change the slot:\n{log}")
 
@@ -1320,8 +1351,9 @@ def t22_slot_of_qpk_060(root):
     log = run()
     require("legacy v1 tree digest" not in log and "do not match their lock" not in log, f"a store of qpk 0.6.0 called damaged:\n{log}")
     require(not Path(".quickpack/.qpk-previous").exists(), "the new store points to a slot that no rollback restores")
-    run(("gc",))
-    require(not slots(), f"gc kept {slots()}")
+    # Only the user knows if they are still wanted.
+    old, log = slots(), run(("gc",))
+    require(len(old) == 2 and slots() == old and log.count("qpk gc: kept ") == 2, f"gc left {slots()} of {old}:\n{log}")
     print("PASS t22-slot-of-qpk-060", flush=True)
 
 

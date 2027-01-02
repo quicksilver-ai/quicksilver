@@ -1927,19 +1927,24 @@ RELEASE_DRY_RUN_GLOBS: tuple[str, ...] = (
 )
 
 
-def linux_set_for(base_ref: str, draft: str, labels: list[str]) -> str:
-    """How much of the Linux set a pull request runs. Only the base branch can make it less than `complete`, never a label.
+def linux_set_for(base_ref: str, head_ref: str, draft: str, labels: list[str]) -> str:
+    """How much of the Linux set a pull request runs. The label full-linux asks for the merge.
 
-    complete  into main, a merge batch included, or anything unclear: every Linux job
-    labeled   into batch/**, with the label full-linux, which asks for the merge: by changed paths; the release dry run only for RELEASE_DRY_RUN_GLOBS
-    quick     into batch/**, still in review: the same without the TSan, Quickpack project and MG-1 jobs
-    draft     a draft into batch/**: only the fast gate
+    complete  a merge batch (batch/** into main), into main with the label, or anything unclear: every Linux job
+    labeled   into batch/** with the label: by changed paths; the release dry run only for RELEASE_DRY_RUN_GLOBS
+    quick     still in review: by changed paths, without the TSan, Quickpack project, release, MG-1 and quicktok jobs
+    draft     no job
     """
-    if not base_ref.startswith("batch/") or draft not in ("true", "false"):
+    into_main = base_ref == "main"
+    if not (into_main or base_ref.startswith("batch/")) or draft not in ("true", "false"):
+        return "complete"
+    if into_main and (not head_ref or head_ref.startswith("batch/")):
         return "complete"
     if draft == "true":
         return "draft"
-    return "labeled" if FULL_LINUX_LABEL in labels else "quick"
+    if FULL_LINUX_LABEL not in labels:
+        return "quick"
+    return "complete" if into_main else "labeled"
 
 
 def decide(
@@ -2015,7 +2020,7 @@ def decide(
         elif linux_set == "quick":
             run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
         elif linux_set == "draft":
-            run_builds, reason = False, "draft -> only the fast gate"
+            run_builds, reason = False, "draft -> no job"
             run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
         else:
             raise ValueError(f"unknown Linux set {linux_set!r}")
@@ -2079,6 +2084,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="Skip a scheduled run if an earlier one passed on this commit, and a push to main if the merged pull request passed on this tree.")
     ap.add_argument("--mac-ci", default="", help="Repository variable MAC_CI. Only `on` lets GitHub start Mac jobs.")
     ap.add_argument("--base-ref", default="", help="Branch that the pull request goes into. Without it the whole Linux set runs.")
+    ap.add_argument("--head-ref", default="", help="Branch of the pull request. Without it a pull request into main runs the whole Linux set.")
     ap.add_argument("--draft", default="", help="true or false, as in the pull request event.")
     ap.add_argument("--labels", default="[]", help="Names of the pull request's labels, as a JSON list.")
     ap.add_argument("--changed-files-stdin", action="store_true")
@@ -2118,7 +2124,7 @@ def main(argv: list[str] | None = None) -> int:
             already_tested=unchanged,
             already_tested_reason=unchanged_reason,
             mac_ci=args.mac_ci,
-            linux_set=linux_set_for(args.base_ref, args.draft, labels) if args.event == "pull_request" else "complete",
+            linux_set=linux_set_for(args.base_ref, args.head_ref, args.draft, labels) if args.event == "pull_request" else "complete",
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"ci-path-router: ERROR: {exc}\n")

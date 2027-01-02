@@ -1224,16 +1224,64 @@ sys.exit(rc)
                 self.assertEqual(text.count("resolution: null"), 1)
                 self.call("install", "--frozen")
         # The store has a copy of the lock. The next version of the store has a clean one, and rollback does not
-        # bring the old one back.
+        # bring the old one back: the install points past it, and a pointer of an older qpk is refused.
+        reason = "the address of 'dep' in its lock holds a login"
         installed.write_text(installed.read_text().replace(address, f"git+https://{secret}@fixture.local/dep.git"))
-        self.call("install", self.git_package("more", self.declared("  kind: lib\n", "more")))
-        self.assertNotIn(secret, installed.read_text())
-        self.assertNotIn(secret, lock.read_text())
+        r = self.call("install", self.git_package("more", self.declared("  kind: lib\n", "more")))
+        self.assertIn(reason, r.stderr)
+        self.assertNotIn(secret, r.stdout+r.stderr+installed.read_text()+lock.read_text())
+        slot, = (f.parents[1] for f in self.project.glob(".qpk-history/qpk-*/store/.qpk-lock") if secret in f.read_text())
+        pointer = self.project/".quickpack/.qpk-previous"
+        self.assertNotEqual(pointer.read_text() if pointer.exists() else None, slot.name)
         before = lock.read_bytes()
+        pointer.write_text(slot.name)
         r = self.call("rollback", reject=True)
-        self.assertIn("the address of 'dep' holds a login, so qpk does not go back to it", r.stderr)
+        self.assertIn(f"cannot go back to .qpk-history/{slot.name}: {reason}", r.stderr)
+        self.assertTrue(r.stderr.endswith("\nerror: AddressHoldsLogin\n"), r.stderr)
         self.assertNotIn(secret, r.stdout+r.stderr)
         self.assertEqual(lock.read_bytes(), before)
+
+    def test_the_commit_stays_when_the_login_goes(self):
+        """One place decides whether an address holds or held a login, and the entry keeps its commit."""
+        ident = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        base, lock = self.manifest.read_text(), self.project/"quickpack.lock"
+        for name, want in (("branch", "rev: main"), ("ranged", 'version: "^1.0.0"')):
+            with self.subTest(want=want):
+                address, _, commit = self.git_package(name, self.declared("  kind: lib\n", name))[4:].rpartition("@")
+                repo = self.root/name
+                subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True)
+                subprocess.run(["git", "tag", "v1.0.0"], cwd=repo, check=True)
+                self.manifest.write_text(base+f"libs:\n  {name}:\n    source: git\n    url: {address}\n    {want}\n")
+                lock.unlink(missing_ok=True)
+                self.call("lock")
+                good = lock.read_text()
+                self.assertIn(f"commit: {commit}", good)
+                # An entry with a login in its address, for this computer and for one of another kind.
+                real = re.search(r'base_identity_sha256: "?(\S+?)"?\n', good)[1]
+                here = re.search(r"(?m)^  (\S+/\S+/\S+):\n", good)
+                other = good[here.start():].replace(here[1], "cuda/linux/x86_64", 1)
+                for key, was, now in zip(("backend", "os", "arch"), here[1].split("/"), ("cuda", "linux", "x86_64")):
+                    other = other.replace(f"    {key}: {was}\n", f"    {key}: {now}\n", 1)
+                old = (good+other).replace(f"git+{address}", f"git+{address.replace('://', '://key@')}")
+                old = old.replace(real, "qpk-base-inputs-v1:"+"ab"*32)
+                lock.write_text(old)
+                (repo/"src.txt").write_text("newer\n")
+                subprocess.run(["git", *ident, "commit", "-qam", "newer"], cwd=repo, check=True)
+                subprocess.run(["git", "tag", "v1.1.0"], cwd=repo, check=True)
+                self.call("lock")
+                text = lock.read_text()
+                self.assertEqual(text.count(f"commit: {commit}"), 2, text)
+                self.assertNotIn("key@", text)
+                # Now the other computer. Its section has no login any more.
+                self.call("lock", "--endpoint", "cuda", "--device", self.device("cuda", "linux", "x86_64"))
+                text = lock.read_text()
+                self.assertEqual(text.count(f"commit: {commit}"), 2, text)
+                self.assertEqual(text.count(real), 2, text)
+
+    def device(self, endpoint, system, arch):
+        profile = self.root/f"{endpoint}-{system}.yaml"
+        profile.write_text(f"schema_version: 1\ndevice_id: test-{endpoint}\nvendor: nvidia\nos: {system}\narch: {arch}\nendpoints: [{endpoint}]\n")
+        return profile
 
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
@@ -1764,6 +1812,25 @@ sys.exit(rc)
         self.assertNotIn("does not fit", self.call("rollback").stderr)
         self.call("verify")
         self.manifest.write_bytes(before)
+
+    def test_rollback_names_the_commands_that_help(self):
+        """Only `qpk lock` selects a version for a package that the older lock does not have."""
+        self.package("kept", self.declared("  kind: lib\n", "kept"))
+        self.call("add", "../kept")
+        address = self.git_package("ranged", self.declared("  kind: lib\n", "ranged")).rpartition("@")[0]
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.root/"ranged", check=True)
+        self.call("add", address+"@^1.0.0")
+        self.assertIn("to complete it, run `qpk lock && qpk install`", self.call("rollback").stderr)
+        self.call("install", reject=True)
+        self.call("lock")
+        self.call("install")
+        self.call("verify")
+        # A local folder needs no version, so `qpk install` is enough.
+        self.package("near", self.declared("  kind: lib\n", "near"))
+        self.call("add", "../near")
+        self.assertIn("to complete it, run `qpk install`", self.call("rollback").stderr)
+        self.call("install")
+        self.call("verify")
 
     def test_add_says_what_it_replaces(self):
         for parent in ("x", "y"):

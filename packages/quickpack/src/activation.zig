@@ -1056,6 +1056,10 @@ fn reportRecoveryRequired(cfg: JournalConfig, hist_display: []const u8, file: []
     );
 }
 
+fn reportTakenBack(live_path: []const u8) void {
+    std.debug.print("qpk: an earlier command was stopped before its change of '{s}' was complete, so that change was taken back\n", .{live_path});
+}
+
 fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_target_path: ?[]const u8) !void {
     if (external_target_path) |ext| {
         const ext_z = try a.dupeSentinel(u8, ext, 0);
@@ -1313,6 +1317,7 @@ fn recoverTransaction(
                 };
             };
             try deleteFileDurable(a, io, pending);
+            reportTakenBack(live_path);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
             deleteFileDurable(a, io, journal_tmp) catch {};
@@ -1397,6 +1402,7 @@ fn recoverTransaction(
             try checkpoint("crash:restore-exchanged");
             if (restore_to) |ext_z| try moveFileDurable(a, restore_tmp, ext_z);
             try deleteFileDurable(a, io, pending);
+            reportTakenBack(live_path);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
             deleteFileDurable(a, io, journal_tmp) catch {};
@@ -1422,6 +1428,7 @@ fn recoverTransaction(
         try commitExternal(a, io, pending, if (external_path) |ep| ep else null);
     } else {
         try deleteFileDurable(a, io, pending);
+        reportTakenBack(live_path);
     }
 }
 

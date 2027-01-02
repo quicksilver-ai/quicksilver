@@ -800,6 +800,20 @@ for flag_args, want_key in [(['--feature', 'metal4'], 'features')] + ([(['--vram
     assert p.returncode != 0 and m is not None and m.group(1) == want_key, (flag_args, p.returncode, p.stderr)
     with open(t5_file) as fh:
         assert fh.read() == t5_text, flag_args
+# #2090: an empty, blank or spaced override key gets the same refusal for the user's file and a complete
+# profile, and neither file changes.
+t5_complete = os.path.join(t5_dir, 'complete-2090.yaml')
+t5_complete_text = 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\n'
+with open(t5_complete, 'w') as fh:
+    fh.write(t5_complete_text)
+for ov_arg in ['=1', '  =1', ' TILE=1']:
+    want_key = ov_arg.split('=', 1)[0]
+    for path, text in [(t5_file, t5_text), (t5_complete, t5_complete_text)]:
+        p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', path, '--override', ov_arg], cwd=t5_dir, env=t5_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        want = f"quickdevice declare: '{path}' was not changed (key '{want_key}'): invalid override key (must be a C identifier [A-Za-z_][A-Za-z0-9_]*)"
+        assert p.returncode == 1 and want in p.stderr.splitlines(), (ov_arg, path, p.returncode, p.stdout, p.stderr)
+        with open(path) as fh:
+            assert fh.read() == text, (ov_arg, path)
 # The same file under another path gets the same check, before and after it exists.
 t5_link = os.path.join(ov_base, 't5-link')
 os.symlink(t5_home, t5_link)

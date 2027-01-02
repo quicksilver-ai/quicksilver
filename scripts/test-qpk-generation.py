@@ -6,6 +6,8 @@ Each case runs a few qpk commands in a fresh project and then checks what the us
 All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -177,6 +179,95 @@ def rollback_past_damaged_files(p: Project) -> None:
             p.file("a", "data").write_text("damaged\n")
     p.ok("rollback")
     assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last good files"
+
+
+def previous_slot(p: Project, store: Path | None = None) -> Path:
+    """The folder that the pointer of `store`, or of the installed store, names."""
+    return p.dir / ".qpk-history" / ((store or p.dir / ".quickpack") / ".qpk-previous").read_text()
+
+
+def rollback_past_a_version_of_an_older_qpk(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    (p.dir / ".quickpack/.qpk-lock").write_text("version: 4\nsections: {}\n")
+    (pkg / "data").write_text("v3\n")
+    r = p.run("update")
+    assert r.returncode == 0 and "an older qpk wrote its lock" in r.stderr, r.stderr
+    r = p.run("gc")
+    assert r.returncode == 0 and r.stderr.count("qpk gc: kept") == 1, r.stderr
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last version that fits"
+
+
+def rollback_names_a_changed_version(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    slot = previous_slot(p)
+    (slot / "store/.DS_Store").write_text("x")
+    r = p.run("rollback")
+    assert r.returncode != 0 and "error: PreviousDamaged" in r.stderr, r.stderr
+    assert f"{slot.name}: its files changed" in r.stderr and "qpk lock" not in r.stderr, r.stderr
+    assert p.file("a", "data").read_text() == "v2\n", "a refused rollback changed the installed files"
+
+
+def uninstall_weight_points_to_a_version_that_fits(p: Project) -> None:
+    pkg = p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    changed = p.dir / ".quickpack/.qpk-lock"
+    second = changed.read_bytes()
+    p.ok("install", "--weight", "w")
+    slot = previous_slot(p)
+    assert (slot / "store/.qpk-lock").read_bytes() == second, "the pointer does not name the second version"
+    (slot / "store/.DS_Store").write_text("x")
+    p.ok("uninstall", "--weight", "w")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last version that fits"
+
+
+def uninstall_weight_with_a_broken_pointer(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("add", f"path:{p.package('b')}")
+    (previous_slot(p) / "store/.qpk-previous").write_text("../outside")
+    p.ok("uninstall", "--weight", "w")
+    assert not list(p.dir.glob(".qpk-history/*/store/weights/w")), "an older version with the weight is still there"
+    r = p.run("rollback")
+    assert r.returncode != 0 and "NoPreviousInstallation" in r.stderr, r.stderr
+
+
+def frozen_install_renews_the_lock_in_the_store(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    lock, copy = p.dir / "quickpack.lock", p.dir / ".quickpack/.qpk-lock"
+    before, inode = lock.read_bytes(), lock.stat().st_ino
+
+    def slots() -> list[str]:
+        return sorted(s.name for s in p.dir.glob(".qpk-history/*") if s.is_dir())
+
+    older = slots()
+    for option in ("--frozen", "--offline"):
+        copy.write_text("version: 4\nsections: {}\n")
+        p.ok("install", option)
+        assert copy.read_bytes() == before, f"{option} left an old lock in .quickpack"
+        assert slots() == older, f"{option} kept a second copy of the same files: {older} -> {slots()}"
+        assert (lock.read_bytes(), lock.stat().st_ino) == (before, inode), f"{option} wrote quickpack.lock"
+        installed = (p.dir / ".quickpack").stat().st_ino
+        p.ok("install", option)
+        assert (p.dir / ".quickpack").stat().st_ino == installed, f"{option} published a store that was good"
+        p.ok("verify")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "the way back is gone"
 
 
 def missing_older_version(p: Project) -> None:
@@ -913,12 +1004,17 @@ def two_versions_in_two_builds(p: Project) -> None:
     p.write()
     p.ok("lock")
     p.ok("install", "--no-build")
+    p.ok("install", "--no-build", "--frozen")
     p.ok("install", "--no-build", "left")
     p.install_built("left", "right")
     assert p.file("left", "marker").read_text() == "old\n"
     assert p.file("right", "marker").read_text() == "new\n"
     p.ok("install", "--frozen")
     p.ok("verify")
+    # The build of the project reads the files of `left` too, and there ../base is only one version.
+    neighbour(p.dir, ".quickpack/libs/left")
+    for command in (("lock",), ("install", "--frozen")):
+        refuses_two_versions(p, *command, users=("left", "right"))
 
 
 def lock_with_two_versions(p: Project) -> None:
@@ -930,6 +1026,79 @@ def lock_with_two_versions(p: Project) -> None:
     p.ok("update")
     p.ok("install", "--frozen")
     assert p.file("base", "data").read_text() == "new\n"
+
+
+def installed_two_versions(p: Project) -> None:
+    """An older qpk has installed both versions, so an install finds everything in place."""
+    repo = two_versions(p)
+    p.ok("install")
+    libs, kept = p.dir / ".quickpack/libs", p.root / "kept"
+    shutil.copytree(libs, kept)
+    one = p.deps["libs"].pop("one")
+    add_two(p, repo)
+    p.ok("lock")
+    p.ok("install")
+    second = next(line.strip(" :") for line in OLDER_TWO_VERSIONS_LOCK.splitlines() if line.startswith("      base__qpk_"))
+    (libs / "base").rename(libs / second)
+    for name in ("one", "base"):
+        shutil.copytree(kept / name, libs / name)
+    p.deps["libs"] = {"one": one, "two": p.deps["libs"]["two"]}
+    p.write()
+    (p.dir / "quickpack.lock").write_text(OLDER_TWO_VERSIONS_LOCK)
+    p.ok("verify")
+    for command in (("install", "--frozen"), ("install", "--offline"), ("install",)):
+        refuses_two_versions(p, *command)
+    p.ok("update")
+    p.ok("install", "--frozen")
+    assert p.file("base", "data").read_text() == "new\n"
+
+
+def only_version_gets_the_plain_name(p: Project) -> None:
+    """The last user of the locked base goes away or moves on. The new base then lies where its user looks for it."""
+    def slots(root: Path) -> list[str]:
+        return sorted(f.name for f in (root / ".quickpack/libs").iterdir())
+
+    q = Project(p.root / "replaced", p.qpk)
+    repo = two_versions(q)
+    q.ok("install")
+    del q.deps["libs"]["one"]
+    add_two(q, repo)
+    q.ok("lock")
+    q.ok("install")
+    q.ok("install", "--frozen")
+    assert slots(q.dir) == ["base", "two"], f"after another package: {slots(q.dir)}"
+    assert q.file("base", "data").read_text() == "new\n"
+
+    # A lock of an older qpk, which left the plain name to the version that is gone.
+    lock = q.dir / "quickpack.lock"
+    good = lock.read_text()
+    second = next(line.strip(" :") for line in OLDER_TWO_VERSIONS_LOCK.splitlines() if line.startswith("      base__qpk_"))
+    lock.write_text(good.replace("      base:\n", f"      {second}:\n").replace(".quickpack/libs/base\n", f".quickpack/libs/{second}\n"))
+    q.ok("lock")
+    assert lock.read_text() == good, f"qpk lock did not repair it:\n{lock.read_text()}"
+
+    for scope in ((), ("-g",)):
+        q = Project(p.root / f"moved{len(scope)}", p.qpk)
+        repo = two_versions(q)
+        root = q.dir
+        if scope:
+            root = q.root / "home/global"
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+            git(repo.dir, "tag", "-d", "base-v0.1.5")
+            q.ok("lock", *scope)
+            git(repo.dir, "tag", "base-v0.1.5")
+        q.ok("install", *scope)
+        repo.package("packages/one", repo.need("packages/base", version="^0.1.5"), version="0.1.1")
+        repo.release("packages/one", version="0.1.1")
+        q.ok("update", *scope, "one")
+        # An update of the user's own packages installs them too.
+        if not scope:
+            q.ok("install")
+        q.ok("install", *scope, "--frozen")
+        q.ok("verify", *scope)
+        assert slots(root) == ["base", "one"], f"after a new version {scope}: {slots(root)}"
+        assert (root / ".quickpack/libs/base/data").read_text() == "new\n"
 
 
 # Written by the qpk of commit 106c9341e for `lock_with_two_versions`.
@@ -1784,6 +1953,11 @@ CASES = (
     gc_after_clean,
     rollback_after_lock,
     rollback_past_damaged_files,
+    rollback_past_a_version_of_an_older_qpk,
+    rollback_names_a_changed_version,
+    uninstall_weight_points_to_a_version_that_fits,
+    uninstall_weight_with_a_broken_pointer,
+    frozen_install_renews_the_lock_in_the_store,
     missing_older_version,
     pinned_weight_stays,
     second_uninstall_frees_the_weight,
@@ -1824,6 +1998,8 @@ CASES = (
     two_versions_and_another_repository,
     two_versions_in_two_builds,
     lock_with_two_versions,
+    installed_two_versions,
+    only_version_gets_the_plain_name,
     failed_build_leaves_nothing,
     program_from_source,
     compiled_program_from_source,
