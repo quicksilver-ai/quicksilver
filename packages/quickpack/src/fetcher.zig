@@ -40,6 +40,7 @@ const binary_inspect = @import("binary_inspect.zig");
 const zig_preflight = @import("zig_preflight.zig");
 
 const Allocator = std.mem.Allocator;
+const registry = @import("registry.zig");
 
 var staging_counter: u64 = 0;
 
@@ -1169,6 +1170,7 @@ pub const SelectedWeight = struct {
 };
 
 pub const InstallOptions = struct {
+    ban_check: ?*registry.BanCheck = null,
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
     /// The dependency comes from the manifest of a package, not from the project's own.
@@ -3902,6 +3904,59 @@ fn slugOf(source: manifest.SourceKind, repo: ?[]const u8, url: ?[]const u8) ?[]c
         .git => if (url) |u| manifest.extractGithubSlug(std.mem.trimEnd(u8, u, "/")) else null,
         else => null,
     };
+}
+
+/// A pinned release stays banned even if the installed manifest has changed.
+/// Read the manifest at most once and only for packages with version restrictions.
+fn registryBanFor(a: Allocator, rules: []const registry.Ban, slug: []const u8, entry: *const manifest.LockEntry, tree: []const u8) FetchError!?registry.Ban {
+    var pkg: ?manifest.Manifest = null;
+    defer if (pkg) |*m| m.deinit();
+    for (rules) |rule| {
+        if (!rule.applies(slug, entry.subdir orelse "")) continue;
+        if (rule.blocksPin(entry.commit)) return rule;
+        if (pkg == null) {
+            pkg = dep_manifest.installedManifestAt(a, tree, entry) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidTransitiveManifest;
+        }
+        // A restricted package needs a verifiable version.
+        const m = pkg orelse return rule;
+        const v = m.version orelse return rule;
+        if (std.mem.eql(u8, v, rule.version.?)) return rule;
+    }
+    return null;
+}
+
+test "error-path: registryBanFor" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: inner\n  version: 1.2.3\n  license: MIT\n  standalone: false\n" });
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tree);
+    const qsgate = @import("qsgate");
+    _ = try qsgate.run(struct {
+        fn body(alloc: Allocator, path: []const u8) !void {
+            var entry: manifest.LockEntry = .{
+                .name = @constCast("alias"),
+                .source = .github,
+                .kind = .lib,
+                .resolved = @constCast("git+https://github.com/Org/Repo.git"),
+                .subdir = @constCast("inner"),
+                .sha256 = @constCast(""),
+            };
+            const slug = slugOf(entry.source, entry.resolved, entry.resolved).?;
+            var rule: registry.Ban = .{ .repo = "org/repo", .subdir = "inner", .version = "1.2.4", .commits = &.{"abcd"} };
+            try std.testing.expect(try registryBanFor(alloc, &.{rule}, slug, &entry, path) == null);
+            rule.version = "1.2.3";
+            try std.testing.expect(try registryBanFor(alloc, &.{rule}, slug, &entry, path) != null);
+            rule.version = "1.2.4";
+            entry.commit = @constCast("abcd");
+            try std.testing.expect(try registryBanFor(alloc, &.{rule}, slug, &entry, path) != null);
+            entry.subdir = @constCast("sibling");
+            try std.testing.expect(try registryBanFor(alloc, &.{rule}, slug, &entry, path) == null);
+        }
+    }.body, .{tree});
 }
 
 fn refuseUnsignedSource(dep: *const manifest.DepSpec, slug: []const u8, ref: []const u8, commit: []const u8, reason: []const u8) FetchError {
@@ -9332,6 +9387,21 @@ const GraphResolver = struct {
             const walked = self.resolved_nodes.getPtr(e.name);
             const root = try store.packagePath(a, self.options.store_root, e.kind, e.name);
             const tree = if (isClosure(e) and e.subdir != null) try childPath(a, root, e.subdir.?) else root;
+            if (self.options.ban_check) |check| {
+                if (slugOf(e.source, e.resolved, e.resolved)) |slug| {
+                    const rules = check.load(self.allocator, self.io, self.options.offline) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        std.debug.print("qpk: cannot validate registry bans: {s}\n", .{@errorName(err)});
+                        return error.SecurityScanFailed;
+                    };
+                    if (try registryBanFor(a, rules, slug, e, tree)) |rule| {
+                        std.debug.print("qpk: refusing {f} from {f}: registry ban (version {f})\n", .{
+                            manifest.ScreenText{ .text = e.name }, manifest.ScreenText{ .text = slug }, manifest.ScreenText{ .text = rule.version orelse "all" },
+                        });
+                        return error.SecurityScanFailed;
+                    }
+                }
+            }
             node.* = .{ .entry = e, .tree = tree };
             if (walked) |w| if (!w.kept) {
                 node.pending = self.pending_builds.map.getPtr(w.slot_key);

@@ -587,6 +587,13 @@ pub const rows = [_]Row{
         .scope = &.{"packages/quickpack/"},
         .allow = &.{
             .{
+                .site = .{ .path = "packages/quickpack/src/registry.zig", .decl = "BanCheck.load" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "RegistryUnreachable warns once per install and permits offline operation. Refusals and invalid responses remain fatal.",
+                .remover = "none: registry availability policy",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "catch",
                 .count = 27,

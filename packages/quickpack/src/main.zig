@@ -1270,6 +1270,11 @@ fn runInstallWithGen(
     };
     defer allocator.free(take_signed_files);
 
+    var bans: registry.BanCheck = .{
+        .configured_url = ctx.cli_env.cfg.get(.qpk_registry_url),
+        .env = ctx.cli_env.toolEnv(),
+    };
+    defer bans.deinit();
     const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
@@ -1279,6 +1284,7 @@ fn runInstallWithGen(
         filter_names.items,
         triple.backend,
         .{
+            .ban_check = &bans,
             .allow_update = allow_update,
             // A package that the command names for the first time is looked up, as in `qpk add`.
             .allow_resolution = allow_resolution or inline_specs.items.len > 0 or (resolved_weight != null and !offline),
@@ -5634,7 +5640,7 @@ fn addressOf(ctx: *Ctx, command: cli_args.CommandId, name: []const u8) !package_
     }
     const a = ctx.plain_names.arena.allocator();
     const answer = package_arg.askRegistry(a, ctx.io, ctx.cli_env.cfg.get(.qpk_registry_url), name, ctx.cli_env.toolEnv()) catch |err| {
-        if (err == error.OutOfMemory) return err;
+        if (err == error.OutOfMemory or err == error.RegistryRefused) return err;
         std.debug.print("qpk: '{s}' is not declared, and its address was not found; give the address:\n  {f}\n", .{
             name, process_scope.here(&.{.{ .id = command, .args = &.{"<owner>/<repo>"} }}).bare(),
         });

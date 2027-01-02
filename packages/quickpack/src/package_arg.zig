@@ -156,6 +156,10 @@ pub fn askRegistry(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: 
     defer a.free(path);
     var response = try registry.request(a, io, base, path, null, tool_env);
     defer response.deinit(a);
+    if (response.status == 403) {
+        std.debug.print("qpk: registry refused package '{s}' (HTTP 403)\n", .{name});
+        return error.RegistryRefused;
+    }
     var answer = parseAnswer(a, response.status, name, response.body) catch |err| {
         if (err == error.MalformedResponse) {
             std.debug.print("qpk: the registry ({s}{s}) gives no usable answer (HTTP {d})\n", .{ base, path, response.status });
@@ -458,6 +462,7 @@ test "error-path: askRegistry, parseAnswer" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "curl",
         .data = "#!/bin/sh\ncase \"$*\" in\n" ++
+            "*/blocked*) printf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n{}' ;;\n" ++
             "*/tool*) printf 'HTTP/1.1 404 Not Found\\r\\n\\r\\n{\"code\":\"unknown_package\",\"names\":[\"x\"],\"matches\":[{\"repo\":\"a/tool\",\"subdir\":\"\"}]}' ;;\n" ++
             "*) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{\"names\":[\"x\"],\"repo\":\"o/x\",\"subdir\":\"\"}' ;;\nesac\n",
         .flags = .{ .permissions = .executable_file },
@@ -466,6 +471,9 @@ test "error-path: askRegistry, parseAnswer" {
     defer a.free(bin);
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
+            if (askRegistry(alloc, io_h, null, "blocked", .{ .path_override = path })) |_| return error.TestUnexpectedResult else |err| {
+                if (err != error.RegistryRefused) return err;
+            }
             var found = try askRegistry(alloc, io_h, null, "x", .{ .path_override = path });
             defer found.deinit();
             try std.testing.expectEqualStrings("o/x", found.found.?.repo);

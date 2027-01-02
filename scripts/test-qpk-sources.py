@@ -980,12 +980,17 @@ sys.exit(rc)
     def registry(self, answers):
         """A stand-in for qsrv.ai. `answers` maps a plain name to (status, headers, body). Returns the names it was asked for."""
         asked = []
+        policy_requests = self.policy_requests = []
 
         class Serve(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                name = self.path.removeprefix("/api/packages/")
-                asked.append(name)
-                row = answers.get(name, (500, {}, "no such row"))
+                if self.path == "/api/bans":
+                    policy_requests.append(self.path)
+                    row = answers.get(self.path, (200, {}, '{"schema":1,"bans":[]}'))
+                else:
+                    name = self.path.removeprefix("/api/packages/")
+                    asked.append(name)
+                    row = answers.get(name, (500, {}, "no such row"))
                 status, headers, body = row() if callable(row) else row
                 if status is None:  # silent until the client leaves
                     self.connection.settimeout(60)
@@ -1010,6 +1015,22 @@ sys.exit(rc)
 
     def found(self, *names, repo, subdir=""):
         return 200, {}, json.dumps({"names": names, "repo": repo, "subdir": subdir, "kind": "lib", "description": "x"})
+
+    def test_direct_package_policy(self):
+        self.git_package("tool", self.declared("  kind: lib\n", "tool"), "https://github.com/fixture/tool.git")
+        rule = {"repo": "fixture/tool", "subdir": "", "version": "1.0.0", "commits": []}
+        answers = {"/api/bans": (200, {}, json.dumps({"schema": 1, "bans": [rule]}))}
+        asked = self.registry(answers)
+        refused = self.call("install", "fixture/tool", reject=True)
+        self.assertIn("registry ban", refused.stderr)
+        self.assertFalse((self.project/".quickpack/libs/tool").exists())
+        self.assertEqual(self.policy_requests, ["/api/bans"])
+        answers["/api/bans"] = (503, {}, "")
+        allowed = self.call("install", "fixture/tool")
+        self.assertEqual(allowed.stderr.count("continuing without checking package bans"), 1)
+        self.assert_installed("libs", "tool")
+        self.assertEqual(self.policy_requests, ["/api/bans"] * 2)
+        self.assertEqual(asked, [])
 
     def test_plain_name_from_the_registry(self):
         repo = self.git_package("hub", self.declared("  kind: lib\n", "hub"), "https://github.com/fixture/hub.git")
@@ -1048,7 +1069,7 @@ sys.exit(rc)
                 self.call(command, "0tool")
                 self.assertEqual(self.manifest.read_bytes(), before)
         self.assertEqual(asked, ["0tool", "0tool"])
-        # Nothing else asks, and a declared name needs no registry.
+        # Nothing else asks, and a declared name needs no name lookup.
         asked.clear()
         self.call("install", "tool")
         self.call("install", "--frozen")
@@ -1062,7 +1083,7 @@ sys.exit(rc)
         self.assertEqual(asked, [])
 
     def test_approval_of_a_plain_name(self):
-        """The commands that the refused install prints work, and need no registry."""
+        """The commands that the refused install prints work, and need no name lookup."""
         self.git_package("built", self.declared("  kind: lib\n", "built", self.BUILD), "https://github.com/fixture/built.git")
         subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"built", check=True)
         asked = self.registry({"0built": self.found("0built", "built", repo="fixture/built")})

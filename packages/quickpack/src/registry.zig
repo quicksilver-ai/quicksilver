@@ -793,3 +793,127 @@ test "error-path: baseUrlAlloc, request" {
     }.body, .{ io, bin });
     try std.testing.expect(runs >= 4);
 }
+
+pub const Ban = struct {
+    repo: []const u8,
+    subdir: ?[]const u8,
+    version: ?[]const u8,
+    commits: []const []const u8,
+
+    pub fn applies(self: Ban, slug: []const u8, folder: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(self.repo, slug) and
+            (self.subdir == null or std.mem.eql(u8, self.subdir.?, folder));
+    }
+
+    pub fn blocksPin(self: Ban, commit: ?[]const u8) bool {
+        if (self.version == null) return true;
+        const sha = commit orelse return false;
+        for (self.commits) |pin| if (std.ascii.eqlIgnoreCase(pin, sha)) return true;
+        return false;
+    }
+};
+
+/// One snapshot for all graph passes in this command. Never send dependency names.
+pub const BanCheck = struct {
+    const Feed = struct { schema: u32, bans: []const Ban };
+    configured_url: ?[]const u8 = null,
+    env: tools.EnvLookup,
+    policy: ?std.json.Parsed(Feed) = null,
+    unavailable: bool = false,
+
+    pub fn deinit(self: *BanCheck) void {
+        if (self.policy) |p| p.deinit();
+    }
+
+    fn warn(self: *BanCheck) []const Ban {
+        self.unavailable = true;
+        std.debug.print("qpk: warning: registry unavailable or offline, continuing without checking package bans\n", .{});
+        return &.{};
+    }
+
+    pub fn load(self: *BanCheck, a: Allocator, io: std.Io, offline: bool) Error![]const Ban {
+        if (self.policy) |p| return p.value.bans;
+        if (self.unavailable) return &.{};
+        if (offline) return self.warn();
+        const base = try baseUrlAlloc(a, self.configured_url);
+        defer a.free(base);
+        var response = request(a, io, base, "/api/bans", null, self.env) catch |err| switch (err) {
+            error.RegistryUnreachable => return self.warn(),
+            else => return err,
+        };
+        defer response.deinit(a);
+        switch (response.status) {
+            200 => {},
+            // Older registries do not serve the snapshot yet.
+            404, 408, 429, 500...599 => return self.warn(),
+            else => return error.RegistryRefused,
+        }
+        const parsed = qsyaml.json.parseFromSlice(Feed, a, response.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MalformedResponse,
+        };
+        errdefer parsed.deinit();
+        if (parsed.value.schema != 1) return error.MalformedResponse;
+        for (parsed.value.bans) |rule| {
+            if (rule.repo.len == 0 or (rule.version != null and (rule.subdir == null or rule.version.?.len == 0))) return error.MalformedResponse;
+        }
+        self.policy = parsed;
+        return parsed.value.bans;
+    }
+};
+
+test "error-path: BanCheck.load" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bin = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(bin);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "curl",
+        .data =
+        \\#!/bin/sh
+        \\for url; do :; done
+        \\answer() { printf "HTTP/1.1 $1 X\r\n\r\n%s" "$2"; }
+        \\case $url in
+        \\https://qsrv.ai/api/bans) answer 200 '{"schema":1,"bans":[{"repo":"org/r","subdir":"pkg","version":"1.2.3","commits":["abcd"]},{"repo":"org/root","subdir":"","version":null,"commits":[]},{"repo":"org/all","subdir":null,"version":null,"commits":[]}]}' ;;
+        \\https://busy.test/api/bans) answer 503 '' ;;
+        \\https://bad.test/api/bans) answer 200 '{"schema":2,"bans":[]}' ;;
+        \\https://deny.test/api/bans) answer 403 '' ;;
+        \\*) exit 6 ;;
+        \\esac
+        ,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const qsgate = @import("qsgate");
+    _ = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, path: []const u8) !void {
+            var check: BanCheck = .{ .env = .{ .path_override = path } };
+            defer check.deinit();
+            const rules = try check.load(alloc, io_arg, false);
+            try std.testing.expectEqual(3, rules.len);
+            try std.testing.expect(rules[0].applies("ORG/R", "pkg"));
+            try std.testing.expect(!rules[0].applies("org/r", "other"));
+            try std.testing.expect(rules[0].blocksPin("abcd"));
+            try std.testing.expect(!rules[0].blocksPin("ef01"));
+            try std.testing.expect(!rules[1].applies("org/root", "pkg"));
+            try std.testing.expect(rules[1].applies("org/root", ""));
+            try std.testing.expect(rules[2].applies("org/all", "pkg"));
+            try std.testing.expect(rules[2].blocksPin(null));
+            check.configured_url = "https://deny.test";
+            try std.testing.expectEqual(3, (try check.load(alloc, io_arg, false)).len);
+        }
+    }.body, .{ io, bin });
+    for ([_][]const u8{ "https://busy.test", "https://down.test", "https://qsrv.ai" }) |base| {
+        var check: BanCheck = .{ .configured_url = base, .env = .{ .path_override = bin } };
+        defer check.deinit();
+        try std.testing.expectEqual(0, (try check.load(a, io, std.mem.eql(u8, base, DEFAULT_URL))).len);
+        check.configured_url = "https://deny.test";
+        try std.testing.expectEqual(0, (try check.load(a, io, false)).len);
+    }
+    var denied: BanCheck = .{ .configured_url = "https://deny.test", .env = .{ .path_override = bin } };
+    defer denied.deinit();
+    try std.testing.expectError(error.RegistryRefused, denied.load(a, io, false));
+    denied.configured_url = "https://bad.test";
+    try std.testing.expectError(error.MalformedResponse, denied.load(a, io, false));
+}
