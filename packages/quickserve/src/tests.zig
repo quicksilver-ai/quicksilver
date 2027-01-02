@@ -8884,6 +8884,11 @@ test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reas
 
 // ── The life of a connection (#1969) ────────────────────────────────────────
 
+/// The memory of each `ConnServer`. The run under TSan does not look for leaks, the normal run of the same tests does:
+/// threads that wait for memory in `std.testing.allocator` try again without a pause, and with 256 connections under TSan
+/// that takes all processors for minutes (#2458).
+const conn_server_gpa = if (builtin.sanitize_thread) std.heap.c_allocator else std.testing.allocator;
+
 /// A server with the fake engine, for tests of slow, stopped and normal clients.
 const ConnServer = struct {
     fake: FakeEngineState,
@@ -8898,7 +8903,7 @@ const ConnServer = struct {
 
     /// Every event of a stream repeats the model name, so a long name makes a large stream.
     fn startNamed(self: *ConnServer, model_name: []const u8, mode: FakeEngineMode, config: qs.ServerConfig) !void {
-        const gpa = std.testing.allocator;
+        const gpa = conn_server_gpa;
         const io = std.testing.io;
         self.fake = .{ .gpa = gpa, .io = io, .initial_mode = mode };
         g_fake_state = &self.fake;
@@ -10256,9 +10261,9 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     shared.gate_cond.broadcast(io);
     shared.gate_mu.unlock(io);
 
-    // What was done at the end of each 10 s, for a failure: a count that stands still is a lost wake-up, and one that
-    // grows is a slow machine (#2458).
-    const Progress = struct { finished: u32 = 0, answered: usize = 0 };
+    // What was done at the end of each 10 s, for a failure: it shows how far the requests came (#2458). A count that
+    // stands still is not enough to say that a wake-up was lost, threads that hold each other up look the same.
+    const Progress = struct { submitted: u32 = 0, finished: u32 = 0, answered: usize = 0 };
     var progress: [ANSWER_LIMIT_MS / 10_000 + 1]Progress = @splat(.{});
     var progress_len: usize = 0;
     const burst_start_ms = testNowMs();
@@ -10267,7 +10272,11 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
             shared.send_errors.load(.acquire) + shared.read_errors.load(.acquire) + shared.read_timeouts.load(.acquire);
         const slot: usize = @intCast(@divFloor(testNowMs() - burst_start_ms, 10_000));
         if (slot < progress.len) {
-            progress[slot] = .{ .finished = server.fake.finished_count.load(.acquire), .answered = answered };
+            progress[slot] = .{
+                .submitted = server.fake.submit_count.load(.acquire),
+                .finished = server.fake.finished_count.load(.acquire),
+                .answered = answered,
+            };
             progress_len = slot + 1;
         }
         if (answered == N) break;
@@ -10279,7 +10288,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     opened = 0;
 
     errdefer for (progress[0..progress_len], 1..) |p, i| {
-        std.debug.print("  after {d} s: {d} finished in the engine, {d} clients done\n", .{ i * 10, p.finished, p.answered });
+        std.debug.print("  after {d} s: {d} sent to the engine, {d} finished in the engine, {d} clients done\n", .{ i * 10, p.submitted, p.finished, p.answered });
     };
     errdefer std.debug.print(
         "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} timeouts={d} submits={d} slowest={d} ms first_unexpected=\"{s}\"\n",
