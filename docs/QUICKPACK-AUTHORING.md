@@ -58,7 +58,8 @@ Key conventions:
 - `package.tags` is optional. It is a list of words that help users find the package in the search on [qsrv.ai](https://qsrv.ai). Give at most 10 tags. Each tag has 1 to 24 characters: lowercase letters `a-z`, digits `0-9` and `-`. It starts with a letter or a digit. Do not give a tag two times. `qpk` refuses a manifest that breaks these rules, and names the bad tag. Tags have no effect on how `qpk` resolves, locks, installs or publishes the package. `qpk publish --check` checks them as it checks all fields of the manifest.
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
 - Use `source_only: true` for a dependency that your build compiles itself. `qpk` gives your build the files as they are, and does not run a build of that package, unless your dependency has its own `build:` or another dependency needs the package built.
-- A package in a repository with several packages can use another one from there. Name it in `quickpack.yaml` with its `repo:`, its `subdir:` and a version range, and use its folder in `build.zig.zon`, for example `.path = "../qsyaml"`. `qpk publish` refuses every other path with `..` in `build.zig.zon`, and in `build.zig`. Only a dependency from another repository may be named in both files: it lies in `.quickpack/` at the top of the repository, for example `../../.quickpack/libs/<name>`.
+- A package in a repository with several packages can use another one from there. Name it in `quickpack.yaml` with its `repo:`, its `subdir:` and a version range, and write `.path = "../<name>"` in `build.zig.zon`, for example `../qsyaml`. In a user's project all packages of one kind lie side by side, each in a folder with its name in `quickpack.yaml`. So put packages that use each other side by side in your repository too, in folders with these names, and give them the same `kind:`. `qpk publish` refuses every other path with `..` in `build.zig.zon`, and in `build.zig`. Only a dependency from another repository may be named in both files, also as `../<name>`.
+- A package at the top of its repository has its dependencies in two places: below it, in `.quickpack/libs/<name>`, when you or `qpk` build it, and beside it, in `../<name>`, when a project uses its source. To allow both, name the dependency twice in `build.zig.zon`, for example `.dep = .{ .path = "../dep" }` and `.own_dep = .{ .path = ".quickpack/libs/dep" }`, and let `build.zig` take the one that is there. Zig does not complain about a path that `build.zig` does not use.
 - In a project, `files:` on a Git dependency lists the paths of the repository to install. For `backend:metal` and `backend:cuda` of Quicksilver, the list in the installed commit (`packages/quickpack/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
 - `qpk publish` checks such a neighbour (`../<folder>`) in the commit that you publish, so `quickpack.lock` need not name it. Its version there must fit your range, and it must not have `publish: false`. Only a dependency with `source_only: true` may have it, and only if you publish with a ready-built archive (`--asset`): users of that archive do not need the dependency. The test build takes its files from that commit. What the dependency itself takes from another repository comes from its own lock, so run `qpk install --frozen` in its folder before you publish. `qpk publish --apply` also stops if the dependency has no release tag yet, or if its folder changed since that tag. So publish it first. Then you can publish all packages of a repository from one commit. `release.json` names the version, tag and commit of each one. This does not apply with `files:`, `patches:`, an adapter or `rev:`, nor with `--source-archive`. If your lock names one of them, the lock counts as for every other dependency.
 - A dependency with `source: path` works in your own project, and in a package that is itself a local folder. There the path starts at the folder of that package. `qpk` refuses it in every other package.
@@ -211,7 +212,7 @@ entrypoints:
     build: zig build -Doptimize=ReleaseFast
 ```
 
-Backend plugins must export `qs_backend_plugin_init_v3` matching `QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`.
+Backend plugins must export `qs_backend_plugin_init_v3` matching `QS_BACKEND_ABI_VERSION` in `packages/quicksilver-core/include/quicksilver_backend.h`.
 
 ### Commands (`bin:`)
 
@@ -285,7 +286,7 @@ Header-only mode: if a project or installed package declares `package.header` (o
     "shutdown_symbol": "qs_ext_shutdown",
     "options_schema_symbol": null
   },
-  "headers": ["include/quicksilver.h", "include/quicksilver_backend.h", "include/quicksilver_ext.h"],
+  "headers": ["include/quicksilver.h", "packages/quicksilver-core/include/quicksilver_backend.h", "include/quicksilver_ext.h"],
   "summary": {
     "symbol_count": 42,
     "documented_count": 42,

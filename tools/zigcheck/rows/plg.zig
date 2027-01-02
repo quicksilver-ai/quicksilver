@@ -11,7 +11,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/fsopen/src/plugin_boundary.zig" },
-            .{ .path = "src/backend/cuda_api.zig" },
+            .{ .path = "packages/quicksilver-core/backend/cuda_api.zig" },
         },
         .allow = &.{
             .{
@@ -79,14 +79,14 @@ pub const rows = [_]Row{
                 .reason = "it passes them on to the graph audit and a compile test",
             },
             .{
-                .path = "src/build.zig",
+                .path = "packages/quicksilver-core/build.zig",
                 .names = &.{ "qs_metal_c", "qs_metal_objc_flags", "qs_metal_tc" },
                 .reason = "it builds the Metal C files and their module",
             },
         },
         .owners = &.{
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -174,7 +174,7 @@ test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOP
     var rep: zc.Report = .{};
     defer rep.deinit(a);
     try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
-    try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/x_test.zig", bad_test_file, &single, NO_ALLOW, &st, &rep);
     try st.finalize(a, &single, NO_ALLOW, &rep);
     try std.testing.expect(hasFindingId(&rep, "PLG-DLOPEN"));
@@ -194,7 +194,7 @@ test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOP
     var rep2: zc.Report = .{};
     defer rep2.deinit(a);
     try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
-    try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
     try zc.rules.checkBytes(a, "src/x_test.zig", inside_test_only, &single, NO_ALLOW, &st2, &rep2);
     try st2.finalize(a, &single, NO_ALLOW, &rep2);
     try std.testing.expectEqual(@as(usize, 0), rep2.findings.items.len);
@@ -223,12 +223,12 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
     try std.testing.expectEqualStrings("", dl_row.scope[0]);
     try std.testing.expectEqual(@as(usize, 2), dl_row.owners.len);
     try std.testing.expectEqualStrings("packages/fsopen/src/plugin_boundary.zig", dl_row.owners[0].path);
-    try std.testing.expectEqualStrings("src/backend/cuda_api.zig", dl_row.owners[1].path);
+    try std.testing.expectEqualStrings("packages/quicksilver-core/backend/cuda_api.zig", dl_row.owners[1].path);
 
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{""}), mc_row.scope);
     try std.testing.expectEqual(@as(usize, 2), mc_row.owners.len);
-    try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[0].path);
-    try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[1].path);
+    try std.testing.expectEqualStrings("packages/quicksilver-core/backend/backend.zig", mc_row.owners[0].path);
+    try std.testing.expectEqualStrings("packages/quicksilver-core/backend/metal.zig", mc_row.owners[1].path);
 
     // 1. PLG-DLOPEN: table-driven red case for EVERY rule.names entry (assert exact 1:1 count).
     {
@@ -242,34 +242,34 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         var r1: zc.Report = .{};
         defer r1.deinit(a);
         try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
-        try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
-        try zc.rules.checkBytes(a, "src/device.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/cuda_api.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/device.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try st1.finalize(a, &single, NO_ALLOW, &r1);
         try expectSingleFinding(&r1, "PLG-DLOPEN", 2, 42, "load");
 
         const bad_cases = [_]struct { path: []const u8, src: []const u8 }{
-            .{ .path = "src/device.zig", .src = bad_dlopen },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlerror() ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return dlerror(); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlmopen(c_long, [*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlmopen(0, \"x\", 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_preflight([*:0]const u8) bool;\npub fn f() bool { return dlopen_preflight(\"x\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_from([*:0]const u8, c_int, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_from(\"x\", 0, null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_audited([*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_audited(\"x\", 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = bad_dlopen },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlerror() ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return dlerror(); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlmopen(c_long, [*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlmopen(0, \"x\", 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlopen_preflight([*:0]const u8) bool;\npub fn f() bool { return dlopen_preflight(\"x\"); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlopen_from([*:0]const u8, c_int, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_from(\"x\", 0, null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlopen_audited([*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_audited(\"x\", 0); }\n" },
             .{ .path = "packages/quickpack/src/runner.zig", .src = "extern \"c\" fn dlsym(?*anyopaque, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlsym(null, \"x\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn f() c_int { return dlclose(null); }\n" },
-            .{ .path = "src/backend/registry.zig", .src = "extern \"c\" fn dladdr(?*const anyopaque, *anyopaque) c_int;\npub fn f(p: *anyopaque) c_int { return dladdr(p, p); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlinfo(?*anyopaque, c_int, *anyopaque) c_int;\npub fn f(p: *anyopaque) c_int { return dlinfo(null, 2, p); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dl_iterate_phdr(?*anyopaque, ?*anyopaque) c_int;\npub fn f() c_int { return dl_iterate_phdr(null, null); }\n" },
-            .{ .path = "src/ext/plugin_registry.zig", .src = "extern \"c\" fn _dyld_get_image_header(u32) ?*const anyopaque;\npub fn f() ?*const anyopaque { return _dyld_get_image_header(0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn _dyld_image_count() u32;\npub fn f() u32 { return _dyld_image_count(); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn _dyld_get_image_name(u32) ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return _dyld_get_image_name(0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn _availability_version_check(u32, *const anyopaque) bool;\npub fn f(v: *const anyopaque) bool { return _availability_version_check(1, v); }\n" },
-            .{ .path = "src/pool.zig", .src = "const std = @import(\"std\");\npub fn f() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn NSAddImage([*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSAddImage(\"x\", 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn NSLinkModule(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLinkModule(null, \"x\", 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn NSLookupSymbolInImage(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLookupSymbolInImage(null, \"x\", 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn CFBundleLoadExecutable(?*anyopaque) bool;\npub fn f() bool { return CFBundleLoadExecutable(null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn CFBundleGetFunctionPointerForName(?*anyopaque, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return CFBundleGetFunctionPointerForName(null, null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn f() c_int { return dlclose(null); }\n" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig", .src = "extern \"c\" fn dladdr(?*const anyopaque, *anyopaque) c_int;\npub fn f(p: *anyopaque) c_int { return dladdr(p, p); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dlinfo(?*anyopaque, c_int, *anyopaque) c_int;\npub fn f(p: *anyopaque) c_int { return dlinfo(null, 2, p); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn dl_iterate_phdr(?*anyopaque, ?*anyopaque) c_int;\npub fn f() c_int { return dl_iterate_phdr(null, null); }\n" },
+            .{ .path = "packages/quicksilver-core/ext/plugin_registry.zig", .src = "extern \"c\" fn _dyld_get_image_header(u32) ?*const anyopaque;\npub fn f() ?*const anyopaque { return _dyld_get_image_header(0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn _dyld_image_count() u32;\npub fn f() u32 { return _dyld_image_count(); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn _dyld_get_image_name(u32) ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return _dyld_get_image_name(0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn _availability_version_check(u32, *const anyopaque) bool;\npub fn f(v: *const anyopaque) bool { return _availability_version_check(1, v); }\n" },
+            .{ .path = "packages/quicksilver-core/pool.zig", .src = "const std = @import(\"std\");\npub fn f() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn NSAddImage([*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSAddImage(\"x\", 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn NSLinkModule(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLinkModule(null, \"x\", 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn NSLookupSymbolInImage(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLookupSymbolInImage(null, \"x\", 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn CFBundleLoadExecutable(?*anyopaque) bool;\npub fn f() bool { return CFBundleLoadExecutable(null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn CFBundleGetFunctionPointerForName(?*anyopaque, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return CFBundleGetFunctionPointerForName(null, null); }\n" },
         };
         try std.testing.expectEqual(dl_row.rule.names_only_in_owners.names.len, bad_cases.len);
         for (bad_cases) |bc| {
@@ -297,9 +297,9 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         defer st1.deinit(a);
         var r1: zc.Report = .{};
         defer r1.deinit(a);
-        try zc.rules.checkBytes(a, "src/backend/backend.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
-        try zc.rules.checkBytes(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
-        try zc.rules.checkBytes(a, "src/pool.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/backend.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/metal.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/pool.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try st1.finalize(a, &single, NO_ALLOW, &r1);
         try expectSingleFinding(&r1, "PLG-METAL-C", 1, 19, "c");
 
@@ -313,21 +313,21 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         try std.testing.expect(hasFindingId(&r_script, "PLG-METAL-C"));
 
         const bad_metal_cases = [_]struct { path: []const u8, src: []const u8 }{
-            .{ .path = "src/root.zig", .src = "const m = @import(\"backend/metal.zig\");\npub fn f() void { _ = m; }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_metal_last_error() ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return qs_metal_last_error(); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_queue_create(?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_queue_create(null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_buffer_alloc(?*anyopaque, usize) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_buffer_alloc(null, 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_library_precompiled_count() c_int;\npub fn f() c_int { return qs_library_precompiled_count(); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_precompiled_lang_ver_matches(u32, u32) c_int;\npub fn f() c_int { return qs_precompiled_lang_ver_matches(0, 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_pipeline_release(?*anyopaque) void;\npub fn f() void { qs_pipeline_release(null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_shared_event_create(?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_shared_event_create(null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_cmdbuf_begin(?*anyopaque, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_cmdbuf_begin(null, 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_encoder_end(?*anyopaque) void;\npub fn f() void { qs_encoder_end(null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_default() ?*anyopaque;\npub fn f() ?*anyopaque { return qs_device_default(); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_release(?*anyopaque) void;\npub fn f() void { qs_device_release(null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_info(?*anyopaque, ?*anyopaque) c_int;\npub fn f() c_int { return qs_device_info(null, null); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_arch_name(?*anyopaque, [*]u8, usize) c_int;\npub fn f() c_int { return qs_device_arch_name(null, undefined, 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_supports_residency_sets(?*anyopaque) c_int;\npub fn f() c_int { return qs_device_supports_residency_sets(null); }\n" },
+            .{ .path = "packages/quicksilver-core/root.zig", .src = "const m = @import(\"backend/metal.zig\");\npub fn f() void { _ = m; }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_metal_last_error() ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return qs_metal_last_error(); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_queue_create(?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_queue_create(null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_buffer_alloc(?*anyopaque, usize) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_buffer_alloc(null, 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_library_precompiled_count() c_int;\npub fn f() c_int { return qs_library_precompiled_count(); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_precompiled_lang_ver_matches(u32, u32) c_int;\npub fn f() c_int { return qs_precompiled_lang_ver_matches(0, 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_pipeline_release(?*anyopaque) void;\npub fn f() void { qs_pipeline_release(null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_shared_event_create(?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_shared_event_create(null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_cmdbuf_begin(?*anyopaque, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_cmdbuf_begin(null, 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_encoder_end(?*anyopaque) void;\npub fn f() void { qs_encoder_end(null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_device_default() ?*anyopaque;\npub fn f() ?*anyopaque { return qs_device_default(); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_device_release(?*anyopaque) void;\npub fn f() void { qs_device_release(null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_device_info(?*anyopaque, ?*anyopaque) c_int;\npub fn f() c_int { return qs_device_info(null, null); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_device_arch_name(?*anyopaque, [*]u8, usize) c_int;\npub fn f() c_int { return qs_device_arch_name(null, undefined, 0); }\n" },
+            .{ .path = "packages/quicksilver-core/device.zig", .src = "extern \"c\" fn qs_device_supports_residency_sets(?*anyopaque) c_int;\npub fn f() c_int { return qs_device_supports_residency_sets(null); }\n" },
         };
         try std.testing.expectEqual(mc_row.rule.names_only_in_owners.names.len, bad_metal_cases.len);
         for (bad_metal_cases) |bc| {
@@ -342,7 +342,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         try std.testing.expect(!hasFindingId(&r_qd, "PLG-METAL-C"));
 
         // Owner file produces zero PLG-METAL-C findings.
-        var r_ok = try zc.checkSource(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW);
+        var r_ok = try zc.checkSource(a, "packages/quicksilver-core/backend/metal.zig", bad_c, &single, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-METAL-C"));
     }
@@ -377,13 +377,13 @@ test "PLG-COPYIN (#896): bans direct field access and deref on plugin ABI pointe
         // Q3: V1SinkBridge.onEvent reads ev1.size in place
         .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn onEvent(ev1: *const qe.v1.Event) void { _ = ev1.size; }\n" },
         // Q4: implRegisterOp unwraps optional and dereferences d.*
-        .{ .path = "src/c_abi.zig", .src = "pub fn implRegisterOp(desc: ?*const ext.QsOpDesc) void { const d = desc orelse return; _ = d.*; }\n" },
+        .{ .path = "packages/quicksilver-core/c_abi.zig", .src = "pub fn implRegisterOp(desc: ?*const ext.QsOpDesc) void { const d = desc orelse return; _ = d.*; }\n" },
         // Nit 1: local typed pointer raw_v1.*
         .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn open(sym: *anyopaque) void { const raw_v1: *const qe.v1.Engine = @ptrCast(@alignCast(sym)); _ = raw_v1.*; }\n" },
         // Nit 6: ModelRegistry.register reads vt.validate() before copyIn
         .{ .path = "packages/quickengine/src/model_vtable.zig", .src = "pub const ModelRegistry = struct { pub fn register(vt: *const QsModelVtable) void { _ = vt.validate(); } };\n" },
         // Optional payload capture + @field bypasses
-        .{ .path = "src/c_abi.zig", .src = "pub fn f(desc: ?*const ext.QsOpDesc) void { if (desc) |d| _ = d.struct_size; }\n" },
+        .{ .path = "packages/quicksilver-core/c_abi.zig", .src = "pub fn f(desc: ?*const ext.QsOpDesc) void { if (desc) |d| _ = d.struct_size; }\n" },
         .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { _ = @field(ev, \"kind\"); }\n" },
         // B3-B: @as / @ptrCast on untyped var decl and inline expression
         .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(raw_ev: *const anyopaque) void { const p = @as(*const qe.Event, @ptrCast(raw_ev)); _ = p.kind; }\n" },

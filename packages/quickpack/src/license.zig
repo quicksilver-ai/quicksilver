@@ -3024,7 +3024,7 @@ pub fn generateNotices(
         };
         const ver = e.version orelse "-";
         const scope = if (e.transitive) "transitive" else "direct";
-        const display_hex = if (manifest.parseTreeDigest(e.sha256, null)) |td| td.hex else |_| e.sha256;
+        const display_hex = if (manifest.parseTreeDigest(e.sha256)) |td| td.hex else |_| e.sha256;
         const short_sha = display_hex[0..@min(display_hex.len, 16)];
         try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{f}` | `{s}` |\n", .{
             e.name, ver, spdx, scope, sourceOf(e), short_sha,
@@ -3794,7 +3794,7 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Real codegen and test string-literal patterns from packages/groups/{fusion,nax_bf16,nax_int8}
+    // 1. Real codegen and test string-literal patterns from packages/quickgroup-{fusion,nax-bf16,nax-int8}
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\");"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\"));"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\");"));

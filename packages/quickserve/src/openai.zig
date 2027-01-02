@@ -510,13 +510,46 @@ pub fn parseSamplingDefaultsFields(
 
 /// Check whether startup sampling defaults (`qe.Sampling`) require a capability not
 /// declared by `caps` (e.g. non-neutral penalties on an engine without `Caps.penalties`).
-pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: qe.Sampling) ?qe.Verdict {
+/// The message is the one that a request with the same values gets.
+pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: qe.Sampling) ?ErrorResponse {
     const probe_req: qe.Request = .{
         .prompt = .{},
         .max_tokens = 1,
         .sampling = defaults,
     };
-    return qe.refusal(caps, qe.needs(&probe_req));
+    return capabilityRefusal(caps, &probe_req);
+}
+
+/// The 400 for a request that needs a capability the engine does not declare for the model. `param` names
+/// the request field, and the message says to leave it out or to set its neutral value.
+pub fn capabilityRefusal(caps: qe.Caps, req: *const qe.Request) ?ErrorResponse {
+    const name = qe.missing(caps, qe.needs(req)) orelse return null;
+    const s = req.sampling;
+    const Field = struct { param: ?[]const u8, message: []const u8 };
+    const field: Field = if (std.mem.eql(u8, name, "penalties"))
+        (if (s.presence_penalty != 0)
+            .{ .param = "presence_penalty", .message = "the loaded model does not support presence_penalty; leave it out or set it to 0" }
+        else if (s.frequency_penalty != 0)
+            .{ .param = "frequency_penalty", .message = "the loaded model does not support frequency_penalty; leave it out or set it to 0" }
+        else
+            .{ .param = "repetition_penalty", .message = "the loaded model does not support repetition_penalty; leave it out or set it to 1" })
+    else if (std.mem.eql(u8, name, "logit_bias"))
+        .{ .param = "logit_bias", .message = "the loaded model does not support logit_bias; leave it out or set every bias to 0" }
+    else if (std.mem.eql(u8, name, "logprobs"))
+        .{ .param = "logprobs", .message = "the loaded model does not support logprobs; leave it out" }
+    else if (std.mem.eql(u8, name, "prompt_logprobs"))
+        .{ .param = "echo", .message = "the loaded model does not support logprobs of the prompt; leave out echo or logprobs" }
+    else if (std.mem.eql(u8, name, "tool_gate"))
+        .{ .param = "tool_choice", .message = "the loaded model does not support a forced tool call; leave out tool_choice or set it to \"auto\"" }
+    else
+        .{ .param = null, .message = "the loaded model does not support a feature that this request needs" };
+    return .{
+        .status = .bad_request,
+        .message = field.message,
+        .err_type = "invalid_request_error",
+        .param = field.param,
+        .code = "unsupported_capability",
+    };
 }
 
 pub const PartialSamplingDefaults = struct {
@@ -778,7 +811,8 @@ pub fn parseSamplingParams(
                         .err_type = "invalid_request_error",
                         .param = "logit_bias",
                     } };
-                    try biases.append(arena, .{ .token = tok_id, .bias = bias });
+                    // A bias of 0 changes nothing, so it needs no `Caps.logit_bias`.
+                    if (bias != 0) try biases.append(arena, .{ .token = tok_id, .bias = bias });
                 }
                 out.logit_bias = biases.items;
             },
@@ -1225,9 +1259,7 @@ pub const ActiveGeneration = struct {
             .prompt_logprobs = prompt_logprobs,
         };
 
-        if (qe.refusal(host.info.caps, qe.needs(&qe_req))) |cap_verdict| {
-            return .{ .err = mapVerdictError(arena, &cap_verdict) };
-        }
+        if (capabilityRefusal(host.info.caps, &qe_req)) |refused| return .{ .err = refused };
 
         var lp_ring_opt: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY) = null;
         if (req_logprobs > 0) {
@@ -1280,6 +1312,7 @@ pub const ActiveGeneration = struct {
                             .status = .service_unavailable,
                             .message = "server is shutting down",
                             .err_type = "server_error",
+                            .code = "server_shutting_down",
                         } };
                     },
                     error.OutOfMemory => .{ .err = .{

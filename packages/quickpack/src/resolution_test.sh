@@ -537,7 +537,7 @@ cp quickpack.lock valid.lock
 sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
 reject "$qpk" verify --endpoint cpu --device apple-m4
 grep -q UnsupportedDigestAlgorithm log
-grep -Fq "in quickpack.lock; remove that file and run \`qpk lock\` to refresh" log
+grep -Fq "this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk$remedy" log
 rm quickpack.lock && "$qpk" lock --endpoint cpu --device apple-m4
 "$qpk" verify --endpoint cpu --device apple-m4
 sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock

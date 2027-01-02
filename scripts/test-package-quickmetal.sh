@@ -34,7 +34,7 @@ fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
 
 HOST_KEY="$(uname -s)-$(uname -m)"
 VERSION="$(awk '/^  version: / {print $2; exit}' "$ROOT/packages/backends/quickmetal/quickpack.yaml")"
-BACKEND_ABI="$(awk '/^#define[[:space:]]+QS_BACKEND_ABI_VERSION[[:space:]]+/ { gsub(/u$/, "", $3); print $3; exit }' "$ROOT/include/quicksilver_backend.h")"
+BACKEND_ABI="$(awk '/^#define[[:space:]]+QS_BACKEND_ABI_VERSION[[:space:]]+/ { gsub(/u$/, "", $3); print $3; exit }' "$ROOT/packages/quicksilver-core/include/quicksilver_backend.h")"
 
 if [ "$HOST_KEY" != "Darwin-arm64" ]; then
   if [ "$MODE" = "native" ]; then
@@ -102,7 +102,7 @@ else
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-quickmetal.XXXXXX")"
 trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 SANDBOX="$TMP/repo"
-mkdir -p "$SANDBOX/scripts" "$SANDBOX/packages/backends/quickmetal" "$SANDBOX/include"
+mkdir -p "$SANDBOX/scripts" "$SANDBOX/packages/backends/quickmetal" "$SANDBOX/packages/quicksilver-core/include"
 cp "$ROOT/scripts/package-quickmetal.sh" "$SANDBOX/scripts/package-quickmetal.sh"
 cp "$ROOT/scripts/package-lib.sh" "$SANDBOX/scripts/package-lib.sh"
 chmod 755 "$SANDBOX/scripts/package-quickmetal.sh" "$SANDBOX/scripts/package-lib.sh"
@@ -110,7 +110,7 @@ cp "$ROOT/packages/backends/quickmetal/quickpack.yaml" "$SANDBOX/packages/backen
 cp "$ROOT/packages/backends/quickmetal/NOTICE" "$SANDBOX/packages/backends/quickmetal/NOTICE"
 cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
-cp "$ROOT/include/quicksilver_backend.h" "$SANDBOX/include/quicksilver_backend.h"
+cp "$ROOT/packages/quicksilver-core/include/quicksilver_backend.h" "$SANDBOX/packages/quicksilver-core/include/quicksilver_backend.h"
 
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"

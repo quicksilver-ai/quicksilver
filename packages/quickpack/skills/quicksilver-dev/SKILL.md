@@ -17,10 +17,10 @@ Use this guide when developing inside the `quicksilver` monorepo (`quicksilver-a
 
 | Path | Responsibility |
 | --- | --- |
-| `src/` & `include/` | Core `quicksilver` Zig runtime (`libquicksilver`), `MemPool`, `Device`, versioned C ABI headers |
+| `packages/quicksilver-core/` & `include/` | Core `quicksilver` Zig runtime (`libquicksilver`), `MemPool`, `Device`, versioned C ABI headers |
 | `packages/quickmlx/` | Partial `mlx-c` compatible C ABI layer (`libquicksilver` C exports) |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`) |
-| `packages/groups/` | Composable GPU kernel groups (`ops`, `llm`, `quickgroup-*`) and dispatchers |
+| `packages/quickgroup-*/` | Composable GPU kernel groups (`ops`, `llm`, `nax_int8`, ...), their dispatchers (`quickgroup-*-host`) and the list of all Metal units (`quickgroup-catalog`) |
 | `packages/quickpack/` | `qpk` package manager, resolver, paranoid scanner, lockfile, and bundled skills |
 | `packages/quickdevice/` | `quickdevice` hardware prober (`metal`, `cuda`, `rocm`, `cpu`), profiles, recipe matcher |
 | `packages/quickserve/` | `qsrv` OpenAI-compatible HTTP server, recipe loader, `kl-eval`, benchmark harness |
@@ -53,7 +53,7 @@ zig build qsenv-test -Dprecompile-metal=false
 zig build qpk-paths-check -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast
 zig build qpk-short-names-scan -Dprecompile-metal=false
 python3 scripts/check-skill-docs.py
-./zig-out/bin/qpk scan src/
+./zig-out/bin/qpk scan packages/quicksilver-core/
 ./zig-out/bin/qpk scan .agents/skills
 ```
 

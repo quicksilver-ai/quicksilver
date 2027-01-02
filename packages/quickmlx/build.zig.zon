@@ -1,0 +1,21 @@
+.{
+    .name = .quickmlx,
+    .version = "0.1.1",
+    .fingerprint = 0x715f1730215fe5ce,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "NOTICE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "quickpack.yaml",
+        "src",
+        "test",
+    },
+    .dependencies = .{
+        .mlx_stock_metal = .{ .path = "../mlx_stock_metal" },
+        .quickgroup_catalog = .{ .path = "../quickgroup-catalog" },
+        .quickgroup_ops_host = .{ .path = "../quickgroup-ops-host" },
+        .quicksilver_core = .{ .path = "../quicksilver-core" },
+    },
+}

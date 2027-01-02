@@ -836,7 +836,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
 
     for ([_][2][]const u8{ .{ metal_c, metal_out }, .{ cuda_c, cuda_out } }) |pair| {
         const res = try std.process.run(a, std.testing.io, .{
-            .argv = &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Iinclude", pair[0], "-o", pair[1] },
+            .argv = &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Ipackages/quicksilver-core/include", pair[0], "-o", pair[1] },
         });
         defer a.free(res.stdout);
         defer a.free(res.stderr);

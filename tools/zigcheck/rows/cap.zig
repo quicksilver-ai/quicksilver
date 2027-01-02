@@ -12,9 +12,9 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "packages/quickdevice/src/capability.zig" },
             .{ .path = "packages/quickdevice/src/probe.zig" },
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
             .{ .path = "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig" },
             .{ .path = "packages/quickgroup-ops-host/src/mlx_nax_gemm.zig" },
             .{ .path = "packages/quickgroup-ops-host/src/mlx_sdpa_stock.zig" },
@@ -104,63 +104,63 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/backend/cuda.zig", .decl = "attribute" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "attribute" },
                 .name = "cuDeviceGetAttribute",
                 .count = 1,
                 .reason = "deferred CUDA backend device query",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda.zig", .decl = "init" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "init" },
                 .name = "cuDriverGetVersion",
                 .count = 1,
                 .reason = "deferred CUDA backend device query",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda.zig", .decl = "init" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "init" },
                 .name = "cuDeviceTotalMem_v2",
                 .count = 1,
                 .reason = "deferred CUDA backend device query",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda.zig", .decl = "init" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "init" },
                 .name = "cuDeviceGetName",
                 .count = 1,
                 .reason = "deferred CUDA backend device query",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda_api.zig", .decl = "Driver" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .decl = "Driver" },
                 .name = "cuDriverGetVersion",
                 .count = 1,
                 .reason = "deferred CUDA backend FFI struct field",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda_api.zig", .decl = "Driver" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .decl = "Driver" },
                 .name = "cuDeviceGetName",
                 .count = 1,
                 .reason = "deferred CUDA backend FFI struct field",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda_api.zig", .decl = "Driver" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .decl = "Driver" },
                 .name = "cuDeviceGetAttribute",
                 .count = 1,
                 .reason = "deferred CUDA backend FFI struct field",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/cuda_api.zig", .decl = "Driver" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .decl = "Driver" },
                 .name = "cuDeviceTotalMem_v2",
                 .count = 1,
                 .reason = "deferred CUDA backend FFI struct field",
                 .remover = "issue #295 (CUDA/RDNA track)",
             },
             .{
-                .site = .{ .path = "src/backend/rdna4_hsa.zig", .decl = "isSupportedRdna4Isa" },
+                .site = .{ .path = "packages/quicksilver-core/backend/rdna4_hsa.zig", .decl = "isSupportedRdna4Isa" },
                 .name = "isSupportedRdna4Isa",
                 .count = 1,
                 .reason = "deferred RDNA4 backend ISA gate",
@@ -220,9 +220,9 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/capability.zig" },
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "packages/quickdevice/src/root.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/root.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/root.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -278,7 +278,7 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
         const single = [_]zc.Row{cap2};
         var r_bad = try zc.checkSource(
             a,
-            "src/device.zig",
+            "packages/quicksilver-core/device.zig",
             "pub fn bad(o: anytype, d: *anyopaque) void { _ = o.observeDevice(d); }\n",
             &single,
             NO_ALLOW,
@@ -288,7 +288,7 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
 
         var r_ok = try zc.checkSource(
             a,
-            "src/backend/metal.zig",
+            "packages/quicksilver-core/backend/metal.zig",
             "pub fn ok(o: anytype, d: *anyopaque) void { _ = o.observeDevice(d); }\n",
             &single,
             NO_ALLOW,
@@ -365,7 +365,7 @@ test "CAP-3/4/5 (#304): device capability queries, sysctls, SKU heuristics, and 
         const bad = "const std = @import(\"std\");\npub fn f() c_int { var v: u64 = 0; var l: usize = 8; return std.c.sysctlbyname(\"hw.memsize\", &v, &l, null, 0); }\n";
         try expectCleanParse(a, bad);
         const rows_4 = [_]zc.Row{ cap4, cap4b };
-        var r_bad = try zc.checkSource(a, "src/device.zig", bad, &rows_4, NO_ALLOW);
+        var r_bad = try zc.checkSource(a, "packages/quicksilver-core/device.zig", bad, &rows_4, NO_ALLOW);
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "CAP-4"));
         try std.testing.expect(hasFindingId(&r_bad, "CAP-4b"));
@@ -378,7 +378,7 @@ test "CAP-3/4/5 (#304): device capability queries, sysctls, SKU heuristics, and 
         const bad = try std.fmt.allocPrint(a, "pub const k = \"{s}\";\n", .{key});
         defer a.free(bad);
         const single = [_]zc.Row{cap4b};
-        var r = try zc.checkSource(a, "src/device.zig", bad, &single, NO_ALLOW);
+        var r = try zc.checkSource(a, "packages/quicksilver-core/device.zig", bad, &single, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "CAP-4b"));
     }

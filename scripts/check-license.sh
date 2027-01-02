@@ -9,6 +9,12 @@ if [[ ! -f LICENSE ]] || ! grep -Fq 'Apache License' LICENSE || ! grep -Fq 'Vers
   echo "Missing Apache-2.0 LICENSE at repository root" >&2
   fail=1
 fi
+# Only the manifests that git knows: a test or a build can leave others below a package.
+manifests="$(git ls-files -- ':(glob)**/quickpack.yaml' | LC_ALL=C sort)"
+if [[ -z "$manifests" ]]; then
+  echo "git knows no quickpack.yaml" >&2
+  exit 1
+fi
 while IFS= read -r manifest; do
   if awk '
     /^[^ #]/ { in_package = ($0 == "package:") }
@@ -26,5 +32,5 @@ while IFS= read -r manifest; do
     echo "Missing 'license: Apache-2.0' (or 'Apache-2.0 AND MIT' with NOTICE) in the package block of $manifest" >&2
     fail=1
   fi
-done < <(find . -name quickpack.yaml -not -path './.git/*' -not -path './.quickpack/*' -not -path './zig-out/*' -not -path './.zig-cache/*' -not -path './zig-cache/*' | LC_ALL=C sort)
+done <<< "$manifests"
 [ "$fail" -eq 0 ]

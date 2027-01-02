@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single route & encoder owner for Stock MLX v0.33.0 copy, cast, fill, slice-update, and
-//! concatenate Metal kernels (`packages/groups/elem/kernels/qs_mlx_copy_*.metal`, #1369).
+//! concatenate Metal kernels (`packages/quickgroup-elem/kernels/qs_mlx_copy_*.metal`, #1369).
 //!
 //! Structure follows the two-stage Stock MLX routing contract:
 //! 1. Stock MLX v0.33.0 decision functions ported 1-to-1 with original names, inputs, order, and

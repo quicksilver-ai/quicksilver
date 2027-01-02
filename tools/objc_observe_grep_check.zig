@@ -3,7 +3,7 @@
 //!
 //! Poison headers cannot catch string-based ObjC dispatch (`NSSelectorFromString`,
 //! `sel_registerName`, `valueForKey:`) or `@available(macOS 26...` checks.
-//! This host-independent test scans every `*.m` file under `src/` and `packages/`
+//! This host-independent test scans every `*.m` file under the source roots of `tools/zigcheck/roots.tsv`
 //! outside the single observer (`packages/quickdevice/src/c/qd_observe.m`) and fails
 //! closed on any forbidden bypass pattern.
 
@@ -182,7 +182,7 @@ fn walkDirForObjc(
                 summary.seen_observer = true;
                 continue;
             }
-            if (std.mem.eql(u8, rel, "src/c/qs_metal.m")) {
+            if (std.mem.eql(u8, rel, "packages/quicksilver-core/c/qs_metal.m")) {
                 summary.seen_qs_metal = true;
             }
             const bytes = try fsopen.readAlloc(allocator, dir_fd, ent.name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
@@ -275,7 +275,7 @@ test "objc-observe-grep-check: all repo .m files outside qd_observe.m are clean"
 
 // ── fc-specialize single-owner scan over all .m / .mm / .swift files ──────────
 
-const FC_SPECIALIZE_OWNER = "src/c/qs_metal.m";
+const FC_SPECIALIZE_OWNER = "packages/quicksilver-core/c/qs_metal.m";
 /// Developer tools outside the library, by exact path.
 const FC_SPECIALIZE_EXCEPTIONS = [_][]const u8{
     "scripts/qpk-metal-probe.m",
@@ -308,7 +308,7 @@ pub fn scanFcSpecializeSource(src: []const u8) ?Violation {
             if (std.mem.indexOf(u8, line, needle) != null) {
                 return .{
                     .line = line_no,
-                    .reason = "forbidden Metal function lookup or pipeline creation outside src/c/qs_metal.m (fc-specialize)",
+                    .reason = "forbidden Metal function lookup or pipeline creation outside packages/quicksilver-core/c/qs_metal.m (fc-specialize)",
                 };
             }
         }

@@ -5,7 +5,7 @@
 //!    `version.zig` constant, or an explicit exemption reason), parses every manifest via
 //!    `qsyaml`, and compares against live library exports and imported package version modules.
 //! 2. Kernel language enum: `backend.KernelLanguage` owns it; translated
-//!    `include/quicksilver_backend.h` (`b.addTranslateC`, no `@cImport`) must match
+//!    `packages/quicksilver-core/include/quicksilver_backend.h` (`b.addTranslateC`, no `@cImport`) must match
 //!    bidirectionally (`QS_LANG_*` <-> `KernelLanguage`).
 
 const std = @import("std");
@@ -159,43 +159,47 @@ test "package versions agree with quickpack.yaml" {
             .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
         },
         .{
-            .manifest_rel = "packages/groups/common/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-catalog/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickgroup-common/quickpack.yaml",
             .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/elem/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-elem/quickpack.yaml",
             .source = .{ .exempt = "Metal elementwise kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/formats/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-formats/quickpack.yaml",
             .source = .{ .exempt = "portable quickformats kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/fusion/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-fusion/quickpack.yaml",
             .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/gather/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-gather/quickpack.yaml",
             .source = .{ .exempt = "Metal gather kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/llm/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-llm/quickpack.yaml",
             .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/nax_bf16/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-nax-bf16/quickpack.yaml",
             .source = .{ .exempt = "composable Apple10 BF16 NAX kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/nax_int8/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-nax-int8/quickpack.yaml",
             .source = .{ .exempt = "composable Apple10 INT8 NAX kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/ops/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-ops/quickpack.yaml",
             .source = .{ .exempt = "foundation ops kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/nax/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-nax/quickpack.yaml",
             .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
         },
         .{
@@ -215,27 +219,27 @@ test "package versions agree with quickpack.yaml" {
             .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/rdna_sampling/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-rdna-sampling/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly sampling kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/rdna_attn/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-rdna-attn/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly attention kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/rdna_drafter/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-rdna-drafter/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly DFlash-2 drafter kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/rdna_recurrent/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-rdna-recurrent/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly recurrent kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/rdna_matmul/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-rdna-matmul/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly matmul kernel group package; no Zig/C package semver constant" },
         },
         .{
-            .manifest_rel = "packages/groups/rdna_moe/quickpack.yaml",
+            .manifest_rel = "packages/quickgroup-rdna-moe/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly MoE kernel group package; no Zig/C package semver constant" },
         },
         .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
@@ -293,6 +297,10 @@ test "package versions agree with quickpack.yaml" {
         },
         .{
             .manifest_rel = "packages/quickserve/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quicksilver-core/quickpack.yaml",
             .source = .{ .exempt = "no package semver constant in code" },
         },
         .{
@@ -401,7 +409,7 @@ test "package versions agree with quickpack.yaml" {
 
 fn cLangOrdinal(lang: qs.KernelLanguage) u32 {
     // Exhaustive switch: adding a field to `backend.KernelLanguage` fails to compile until
-    // mapped to its `QS_LANG_*` constant in `include/quicksilver_backend.h`.
+    // mapped to its `QS_LANG_*` constant in `packages/quicksilver-core/include/quicksilver_backend.h`.
     return switch (lang) {
         .msl => @intCast(c_backend.QS_LANG_MSL),
         .cuda_c => @intCast(c_backend.QS_LANG_CUDA_C),
@@ -413,7 +421,7 @@ fn cLangOrdinal(lang: qs.KernelLanguage) u32 {
     };
 }
 
-test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLang bidirectionally" {
+test "KernelLanguage matches translated packages/quicksilver-core/include/quicksilver_backend.h QsKernelLang bidirectionally" {
     const enum_info = @typeInfo(qs.KernelLanguage).@"enum";
 
     // Direction 1 (Zig -> C): every `KernelLanguage` variant matches its `QS_LANG_*` ordinal.
@@ -686,14 +694,14 @@ fn expectNamedCConstantsMatchPrefix(
     return expectNamedCConstantsMatchPrefixIn(c_backend, prefix, &.{}, expected);
 }
 
-test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI structs/constants match include/quicksilver_backend.h" {
+test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI structs/constants match packages/quicksilver-core/include/quicksilver_backend.h" {
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
     const assertSameLayout = qs.backend.metal.comptimeAssertSameLayout;
 
     comptime {
         @setEvalBranchQuota(200_000);
-        // Struct layout parity against translated `include/quicksilver_backend.h`.
+        // Struct layout parity against translated `packages/quicksilver-core/include/quicksilver_backend.h`.
         assertSameLayout(reg.QsBackendConfig, c_backend.QsBackendConfig);
         assertSameLayout(reg.QsBackendDeviceInfo, c_backend.QsBackendDeviceInfo);
         assertSameLayout(reg.QsBackendRawBuffer, c_backend.QsBackendRawBuffer);
@@ -1049,7 +1057,7 @@ test "abi-facts (#337): quicksilver.h, quicksilver_ext.h, and c_abi match Zig ow
     try expectEnumCDeclSweepIn(c_umbrella, qs.MathOrder, "QS_MATH_ORDER_", &.{}, ExtOrd.mathOrder);
 
     // #337 C7 #3: `QsBackendKind` is guarded by `QS_BACKEND_KIND_DEFINED` in both
-    // `include/quicksilver_ext.h` and `include/quicksilver_backend.h`. Sweep `c_ext`
+    // `include/quicksilver_ext.h` and `packages/quicksilver-core/include/quicksilver_backend.h`. Sweep `c_ext`
     // (translated standalone, independent of `quicksilver_backend.h`) so any divergence
     // between the two headers fails regardless of include order.
     const ExtBackendOrd = struct {
@@ -1080,13 +1088,13 @@ test "abi-facts (#337 C7 #4): root quickpack.yaml owns version across Zig, C hea
     const root_ver = try readManifestVersion(a, io, "quickpack.yaml");
     defer a.free(root_ver);
 
-    // 1. Single Zig owner (`src/version.zig`), C ABI export, and `include/quicksilver.h`.
+    // 1. Single Zig owner (`packages/quicksilver-core/version.zig`), C ABI export, and `include/quicksilver.h`.
     try std.testing.expectEqualStrings(root_ver, qs.version.VERSION);
     try std.testing.expectEqualStrings(root_ver, c_abi.QUICKSILVER_VERSION_STRING);
     try std.testing.expectEqualStrings(root_ver, std.mem.span(c_abi.qs_version_string()));
     try std.testing.expectEqualStrings(root_ver, c_umbrella.QUICKSILVER_VERSION_STRING);
 
-    // 2. `mlx_version` derives `"quicksilver-" ++ version` from `src/version.zig`.
+    // 2. `mlx_version` derives `"quicksilver-" ++ version` from `packages/quicksilver-core/version.zig`.
     var mstr = quickmlx.mlx.mlx_string_new();
     defer _ = quickmlx.mlx.mlx_string_free(mstr);
     try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_version(&mstr));

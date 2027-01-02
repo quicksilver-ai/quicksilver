@@ -57,7 +57,7 @@ The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback
 - If a future LLM needs a name from the `mlx-non-llm` candidate list, promote that use to native review.
 - Do not send Quicksilver-owned handles into upstream functions, and do not switch providers inside a captured graph.
 
-Inside Quicksilver, the `mlx_*` exports and the native operations call the same [backend vtable](ARCHITECTURE.md#layer-1-multi-backend-hardware-abstraction-layer-srcbackend). [ARCHITECTURE.md](ARCHITECTURE.md#one-image-one-set-of-c-globals) explains why a handle stays with the backend that created it.
+Inside Quicksilver, the `mlx_*` exports and the native operations call the same [backend vtable](ARCHITECTURE.md#layer-1-multi-backend-hardware-abstraction-layer-packagesquicksilver-corebackend). [ARCHITECTURE.md](ARCHITECTURE.md#one-image-one-set-of-c-globals) explains why a handle stays with the backend that created it.
 
 ## Evidence and limits
 

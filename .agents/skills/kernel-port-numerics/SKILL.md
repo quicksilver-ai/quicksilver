@@ -42,7 +42,7 @@ If you cannot name the rounding point of a step, you have not read enough of the
 | F9 | **Scale applied in bf16.** | An NVFP4 global scale was multiplied into bf16 weights: large scales gave inf and NaN, tiny ones gave 0. | Apply it in f32 after the matmul. Test the largest and smallest scale. |
 | F10 | **f16 in place of bf16.** f16 ends at 65504; bf16 has the range of f32 but fewer bits. They are not exchangeable. | An input was served in f16, and no test covered that dtype. | The type is part of the kernel's name, contract and test operand. |
 | F11 | **A wrong dtype label.** | f32 scores were bound as f16; a filter looked for `"float"` where the table says `"float32"`, so it tested 0 rows. | Never re-label a buffer. A filter that matches 0 rows must fail. |
-| F12 | **Only the NaN rule differs.** | Stock's host cast writes every bf16 NaN as `0x7FC0` (`__MLX_BFLOAT_NAN__`). On the GPU, `qs_f32_to_bf16_rne` keeps the quiet-NaN payload, while the native `bfloat(...)` gives `0x7FC0` on native-BF16 Apple GPUs (`packages/groups/common/include/qs_kernel.h`). | Decide which side makes the value, host or GPU, and use that side's rule. |
+| F12 | **Only the NaN rule differs.** | Stock's host cast writes every bf16 NaN as `0x7FC0` (`__MLX_BFLOAT_NAN__`). On the GPU, `qs_f32_to_bf16_rne` keeps the quiet-NaN payload, while the native `bfloat(...)` gives `0x7FC0` on native-BF16 Apple GPUs (`packages/quickgroup-common/include/qs_kernel.h`). | Decide which side makes the value, host or GPU, and use that side's rule. |
 
 A separate cast dispatch (round to bf16, then cast to f32) is often not needed: a store hook that rounds to bf16 and writes f32 gives the same bits. Do not drop the round with the dispatch.
 
@@ -51,14 +51,14 @@ A separate cast dispatch (round to bf16, then cast to f32) is often not needed: 
 | # | Error | Do this |
 |---|---|---|
 | O1 | **Another reduction order.** Lane count, simdgroups per row, unroll factor, or `simd_sum` instead of a loop all change the f32 sum. In one MoE port, 16 lanes instead of 32 changed the text. | Same lanes, same tree, same order of terms. If the port needs more parallelism, keep the leaves and the tree and only spread them. |
-| O2 | **FMA added or lost.** `a*b + c` and `fma(a,b,c)` differ. | Same contraction as the reference. `.mlx_safe` and `.mlx_stock` contract (`QS_FP_CONTRACT_ON`); `.precise` does not (`src/backend/math_mode.zig`). |
+| O2 | **FMA added or lost.** `a*b + c` and `fma(a,b,c)` differ. | Same contraction as the reference. `.mlx_safe` and `.mlx_stock` contract (`QS_FP_CONTRACT_ON`); `.precise` does not (`packages/quicksilver-core/backend/math_mode.zig`). |
 | O3 | **Fast-math removes a check.** `isnan`, `isfinite` and clamps can be folded away. | Test the bits of an f32: `(as_type<uint>(x) & 0x7FFFFFFFu) >= 0x7F800000u` is true for inf and NaN; `>` is true for NaN only. The helpers in `packages/qs_nonfinite/qs_nonfinite.h` do this. |
 | O4 | **`fmax`/`fmin`/`max` swallow NaN.** A NaN gate became 0.5; a NaN logit became -inf and the error check saw nothing. `air.fast_fmax` and `air.fmax` both drop NaN; the zero-overhead checker refuses both in `qs_nonfinite.h`. | Check the bits for NaN before the max (O3), and let it through, as `qs_max_nan_f32` does. Changing `max` to `fast::max` is no test mutant if both compile to the same AIR. Check the unit's math mode too. |
 | O5 | **Overflow in a helper.** softplus via `log1p(exp(x))` gives inf for large x and poisoned the whole state. | Clamp exactly as the reference does, and test above the limit. |
 | O6 | **Float atomics.** The order of completion changes the sum from run to run. | Forbidden. Fixed point or a sorted sum. |
 | O7 | **Signed zero from the start of a sum.** `acc = a*b` first gives -0 when every product is -0; `acc = 0.0f; acc += a*b` gives +0. | Start the sum as the reference does. Add a row where every product is -0. |
 | O8 | **Lanes hold different sums.** On AMD, a wave sum made with `row_ror` steps can leave groups of lanes with different bits. | Follow the sum to where it is used. If it is not broadcast, the CPU reference models every lane. |
-| O9 | **Ties.** | Argmax: the lowest index wins (`packages/groups/common/include/qs_kernel.h`). For top-k and routing, read the reference's tie rule. Test a tie at the last place, across lanes, simdgroups and threadgroups. |
+| O9 | **Ties.** | Argmax: the lowest index wins (`packages/quickgroup-common/include/qs_kernel.h`). For top-k and routing, read the reference's tie rule. Test a tie at the last place, across lanes, simdgroups and threadgroups. |
 
 ## 4. One row must equal the same row among several
 

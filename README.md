@@ -24,7 +24,7 @@ qpk install -g qwen4
 qsrv qwen4
 ```
 
-`qsrv` 0.1.3 first lists the serving recipes: press Enter to take the one for your Mac. At the first start, it then offers the largest Qwen4 weight pack that fits the memory of your Mac: answer `y`, and it downloads the pack from Hugging Face. The third command puts `~/.local/bin` on `PATH` in this terminal; new terminals have it already. The [quickpack README](packages/quickpack/README.md#install) explains the first three commands, and the [quickserve README](packages/quickserve/README.md#with-a-real-model) the last three.
+`qsrv` starts with the serving recipe for your Mac. At the first start, it offers the largest Qwen4 weight pack that fits the memory of your Mac: answer `y`, and it downloads the pack from Hugging Face. The third command puts `~/.local/bin` on `PATH` in this terminal; new terminals have it already. The [quickpack README](packages/quickpack/README.md#install) explains the first three commands, and the [quickserve README](packages/quickserve/README.md#with-a-real-model) the last three.
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
@@ -64,7 +64,7 @@ TurboNAX at this commit installs no engine library, so `qsrv` has no model to se
 
 ## Core Runtime and MLX-Compatible ABI
 
-The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `packages/quickgroup-ops-host/src/ops.zig`, and the fused LLM operations are in `packages/quickgroup-llm-host/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
+The `quicksilver` module (`packages/quicksilver-core/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `packages/quickgroup-ops-host/src/ops.zig`, and the fused LLM operations are in `packages/quickgroup-llm-host/src/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
 
 ## MemPool Warmbuffer
 

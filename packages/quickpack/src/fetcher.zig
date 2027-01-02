@@ -1560,6 +1560,33 @@ pub fn assertNoGitMetadataFd(allocator: Allocator, dir_fd: fsopen.Fd) FetchError
     return assertNoGitMetadataFdRec(allocator, dir_fd, 0);
 }
 
+/// Names each link below `dir_fd` whose target is an absolute path: a package keeps only relative links.
+fn printAbsoluteLinks(allocator: Allocator, dir_fd: fsopen.Fd, rel_prefix: []const u8, dep_name: []const u8, depth: usize) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    var it = fsopen.iterate(allocator, dir_fd) catch |err| return hashMapFsErr(err);
+    defer it.deinit();
+    while (try nextDirEntry(&it)) |ent| {
+        if (ent.kind != .symlink and ent.kind != .directory) continue;
+        const child_rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, ent.name });
+        defer allocator.free(child_rel);
+        if (ent.kind == .directory) {
+            var sub = fsopen.openDirBeneath(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+            defer sub.close();
+            try printAbsoluteLinks(allocator, sub.fd, child_rel, dep_name, depth + 1);
+            continue;
+        }
+        const target = fsopen.readLinkAt(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+        defer allocator.free(target);
+        if (target.len == 0 or target[0] == '/') std.debug.print(
+            "qpk: [HIGH] {f} (symlink-detected): the build of '{s}' left a link to '{f}'; a package may keep only links with a relative target inside it\n",
+            .{ manifest.ScreenText{ .text = child_rel }, dep_name, manifest.ScreenText{ .text = target } },
+        );
+    }
+}
+
 fn nextDirEntry(it: *fsopen.Iterator) FetchError!?fsopen.Entry {
     if (builtin.is_test and test_fail_readdir) {
         return FetchError.IoFailed;
@@ -1889,6 +1916,8 @@ pub fn printNotBuilt(cmd: []const u8, entries: []const manifest.LockEntry, recei
 /// confirming `receipt.prepared_sha256 == lock.prepared_sha256`).
 /// Maps unreadable content to `.unreadable` and special files / depth escapes to
 /// `.wrong_type`, both carrying the package's store-relative path.
+/// A bad pin is an error without a message. For an entry of `quickpack.lock`, call
+/// `lock_reader.requirePin` first.
 pub fn verifyLockedDigest(
     allocator: Allocator,
     pkg: *const store.Dir,
@@ -1896,7 +1925,7 @@ pub fn verifyLockedDigest(
     section: ?[]const u8,
     receipt_opt: ?*const receipt_mod.Receipt,
 ) !DigestOutcome {
-    const expected_prepared = try manifest.validateLockedPin(entry, process_scope.get());
+    const expected_prepared = try manifest.validateLockedPin(entry);
     const not_built = lacksBuild(entry, receipt_opt);
     const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
         // Built entry in Lock v5: when a matching `.quickpack/.qpk-receipt` entry exists,
@@ -3581,6 +3610,7 @@ pub fn trustAcceptedNativeFiles(
             .wrong_type => return error.PathEscape,
             .unreadable => return error.IoFailed,
         };
+        _ = try lock_reader.requirePin(e, process_scope.get());
         var digest = try verifyLockedDigest(a, pkg, e, section.key, &rec);
         defer digest.deinit(a);
         switch (digest) {
@@ -3722,15 +3752,7 @@ pub fn findMatchingRecord(
                 if (!rec.isRange()) continue;
                 if (dep.source == .github or dep.source == .git) {
                     const tag = rec.tag orelse continue;
-                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse blk_custom: {
-                        // A release-pinned lock entry (`entry.tag == rec.tag` + `archive_sha256`)
-                        // may carry a custom `package.tag_prefix` (e.g. `qpk-v0.7.0` for `quickpack`).
-                        const locked_tag = entry.tag orelse break :blk_custom null;
-                        if (entry.archive_sha256 == null or !std.mem.eql(u8, locked_tag, tag)) break :blk_custom null;
-                        const dash_v = std.mem.lastIndexOf(u8, tag, "-v") orelse break :blk_custom null;
-                        if (dash_v == 0) break :blk_custom null;
-                        break :blk_custom semver.parseTagVersion(tag, &.{tag[0..dash_v]}, false);
-                    } orelse continue;
+                    const parsed = entry.edgeTagVersion(tag, scope_names, dep.subdir == null) orelse continue;
                     var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
                     defer parsed_range.deinit(allocator);
                     if (!parsed_range.matches(parsed.version)) continue;
@@ -3750,10 +3772,10 @@ pub fn findMatchingRecord(
 }
 
 /// The base identity under which `snapshot` holds the commit of the edge from `from` to `dep`: that of
-/// the lock entry which differs from `dep` only in its patches, otherwise `base_id`. A patch never
-/// chooses the commit, so everything that looks for a locked commit asks here first. The lock does not
-/// have the file that a patch replaces, so the identity of the old patches cannot be computed again.
-/// Instead, the entry must have the same name and source location.
+/// the lock entry which differs from `dep` only in its patches or in a login in its address, otherwise
+/// `base_id`. Neither chooses the commit, so everything that looks for a locked commit asks here first.
+/// The lock does not have the file that a patch replaces, or the whole old request, so the identity cannot
+/// be computed again. Instead, the entry must have the same name and source location.
 fn commitIdentity(
     a: Allocator,
     snapshot: *const manifest.Lockfile,
@@ -3768,10 +3790,12 @@ fn commitIdentity(
         const id = e.base_identity_sha256 orelse continue;
         if (e.kind != dep.kind or e.source != dep.source or !e.hasRequester(from)) continue;
         if (std.mem.eql(u8, id, base_id)) return base_id;
-        if (dep.patches.items.len == 0 and e.patches.items.len == 0) continue;
         if (!std.mem.eql(u8, manifest.packageBaseName(e.name), dep.name) or !optStrEql(e.subdir, dep.subdir)) continue;
+        const after_login = try e.addressAfterLoginAlloc(a);
+        defer if (after_login) |text| a.free(text);
+        if (after_login == null and dep.patches.items.len == 0 and e.patches.items.len == 0) continue;
         if (location == null) location = try depNormalizedLocationAlloc(a, dep);
-        if (std.mem.eql(u8, e.resolved, location.?)) found = id;
+        if (std.mem.eql(u8, after_login orelse e.resolved, location.?)) found = id;
     }
     return found orelse base_id;
 }
@@ -3805,6 +3829,11 @@ test "error-path: commitIdentity" {
             dep.subdir = null;
             // Without patches on either side, something else changed.
             entries[0].patches = .empty;
+            try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            // Only a login was in the address.
+            entries[0].resolved = @constCast("git+https://key@github.com/acme/demo.git");
+            try std.testing.expectEqualStrings("old", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            dep.repo = @constCast("other/demo");
             try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
         }
     }.body, .{});
@@ -4165,7 +4194,7 @@ pub fn bindEdge(
             });
             return FetchError.UnboundEdge;
         };
-        _ = try manifest.validateLockedPin(mrec.entry, process_scope.get());
+        _ = try lock_reader.requirePin(mrec.entry, process_scope.get());
         const commit_l = try lowerHexAlloc(allocator, mrec.entry.commit.?);
         errdefer allocator.free(commit_l);
         const fetch_r = try allocator.dupe(u8, commit_l);
@@ -4184,7 +4213,7 @@ pub fn bindEdge(
     if (dep.source == .hf or dep.version == null) {
         if (!tiers.update_skip) {
             if (findMatchingRecord(allocator, snapshot, dep, base_id, from)) |mrec| {
-                if (manifest.validateLockedPin(mrec.entry, process_scope.get())) |_| {
+                if (manifest.validateLockedPin(mrec.entry)) |_| {
                     if (mrec.entry.commit) |c| {
                         const commit_l = try lowerHexAlloc(allocator, c);
                         errdefer allocator.free(commit_l);
@@ -4255,7 +4284,7 @@ pub fn bindEdge(
 
     const valid_mrec: ?MatchedRecord = if (!tiers.update_skip) blk_mr: {
         const mr = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse break :blk_mr null;
-        _ = manifest.validateLockedPin(mr.entry, process_scope.get()) catch break :blk_mr null;
+        _ = manifest.validateLockedPin(mr.entry) catch break :blk_mr null;
         if (mr.entry.commit == null or mr.edge.tag == null) break :blk_mr null;
         break :blk_mr mr;
     } else null;
@@ -5025,7 +5054,7 @@ fn validatePublishSection(
         .entries = borrowedEntryList(entries),
     };
     for (entries) |*entry| {
-        _ = manifest.validateLockedPin(entry, process_scope.get()) catch return FetchError.UnpinnedDependency;
+        _ = lock_reader.requirePin(entry, process_scope.get()) catch return FetchError.UnpinnedDependency;
     }
     for (m.deps.items) |*dep| {
         const entry_opt = view.findEntry(dep.name);
@@ -5620,7 +5649,7 @@ pub fn installDepWithOptions(
                                     &pb_m,
                                     sel.os orelse options.target_triple.os,
                                     sel.arch orelse options.target_triple.arch,
-                                    sel.backend,
+                                    release_fetch.archiveEntrypoint(sel.backend, sel.library_default),
                                     sel.abi,
                                     .{
                                         .backend_abi = eff_host.host_backend_abi,
@@ -6694,7 +6723,7 @@ pub const PendingBuilds = struct {
 };
 
 /// Puts the package at `own_place` and every input at its place into the empty folder `root`, as they
-/// lie in their repository. Two packages at one place, or one inside another, are refused.
+/// lie in a project. Two packages at one place, or one inside another, are refused.
 pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
     for (inputs, 0..) |*input, i| {
         const clash: ?[]const u8 = if (own_place.len > 0 and (isSameOrInside(own_place, input.place) or isSameOrInside(input.place, own_place)))
@@ -6703,7 +6732,10 @@ pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tre
             if (isSameOrInside(other.place, input.place) or isSameOrInside(input.place, other.place)) break other.place;
         } else null;
         if (clash) |place| {
-            std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
+            if (std.mem.eql(u8, place, input.place))
+                std.debug.print("qpk: cannot build '{s}': it needs two different packages with the name '{s}', and both would lie in '{s}'\n", .{ name, std.fs.path.basename(place), place })
+            else
+                std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
             return FetchError.DuplicateDependency;
         }
     }
@@ -6886,7 +6918,10 @@ fn runPackageBuild(
                     {
                         var clean_dir_h = store.Dir.openPath(allocator, build_clean) catch |err| return hashMapErr(err);
                         defer clean_dir_h.close();
-                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| {
+                            if (err == fsopen.Error.IsSymlink) try printAbsoluteLinks(allocator, work_dir_h.fd, "", dep.name, 0);
+                            return hashMapFsErr(err);
+                        };
                     }
                     try replaceDirFromStaging(allocator, build_clean, install_rel);
                     keep_build_clean = true;
@@ -7416,6 +7451,8 @@ const GraphResolver = struct {
     /// Slots (by hex slot key) that need a signed release, with its tag, because one of their
     /// dependencies does. It only grows, so the walks that it starts again come to an end.
     signed_slots: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Plain names whose version in the old lock nobody needs any more. It only grows, as `signed_slots` does.
+    free_names: std.StringHashMapUnmanaged(void) = .empty,
     pending_builds: PendingBuilds = .{},
 
     // Per-walk mutable state (cleared on each restart walk):
@@ -7484,6 +7521,9 @@ const GraphResolver = struct {
         self.options.request = null;
         self.clearWalkState();
         self.pending_builds.deinit(a);
+        var names = self.free_names.keyIterator();
+        while (names.next()) |name| a.free(name.*);
+        self.free_names.deinit(a);
         {
             var sit = self.signed_slots.iterator();
             while (sit.next()) |kv| {
@@ -7733,6 +7773,14 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(new_requester), new_want });
     }
 
+    fn refuseLongSlotName(dep: *const manifest.DepSpec, holder: []const u8, requester: []const u8) FetchError {
+        std.debug.print(
+            "qpk: '{s}/{s}' is needed in two versions, by '{s}' and by '{s}'. A name that needs a second version may have at most {d} bytes, and this one has {d}. Use a shorter name, or let both ask for the same version\n",
+            .{ dep.kind.sectionPrefix(), dep.name, manifest.displayFrom(holder), manifest.displayFrom(requester), manifest.MAX_SUFFIXED_BASE_NAME_LEN, dep.name.len },
+        );
+        return FetchError.DependencyVersionConflict;
+    }
+
     fn snapshotHasOptionalDep(self: *const GraphResolver, dep: *const manifest.DepSpec, requester_from: []const u8) bool {
         if (self.snapshot.isLegacy()) return false;
         for (self.snapshot.entries.items) |*e| {
@@ -7885,6 +7933,10 @@ const GraphResolver = struct {
                 return FetchError.DependencyVersionConflict;
             }
             if (isMultiSlotKind(dep.kind)) {
+                if (dep.name.len > manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
+                    const holder = if (occupant.requirements.items.len > 0) occupant.requirements.items[0].requester else occupant.name;
+                    return refuseLongSlotName(dep, holder, requester);
+                }
                 const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                 if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
             }
@@ -7910,16 +7962,18 @@ const GraphResolver = struct {
         if (is_root) {
             return .{ .use = dep.name };
         }
-        if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !(self.options.allow_update and self.update_filter.len == 0)) {
+        if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !self.free_names.contains(dep.name) and !(self.options.allow_update and self.update_filter.len == 0)) {
             if (self.snapshot.findEntry(dep.name)) |snap_holder| {
                 if (snap_holder.slotKey()) |holder_key| {
-                    if (!std.mem.eql(u8, &holder_key, &slot_key)) {
+                    // A name too long for a suffix takes the plain name: if the old version is still needed, its
+                    // requester meets the refusal of a second version.
+                    if (!std.mem.eql(u8, &holder_key, &slot_key) and dep.name.len <= manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
                         // Yield plain name to the lock's existing holder so partial and full runs agree (M17).
                         const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                         if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
                     }
                 }
-            } else {
+            } else if (dep.name.len <= manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
                 // If snapshot holds THIS exact slot_key under its suffixed name (e.g. after `qpk remove`
                 // dropped the plain-name sibling), keep its suffixed name for stability.
                 const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
@@ -8067,6 +8121,30 @@ const GraphResolver = struct {
         }
         self.signed_slots.putAssumeCapacity(key, tag_d);
         self.start_over = true;
+    }
+
+    /// During a walk, the version in the old lock keeps the plain name, because someone may still need it. If
+    /// nobody did, the version that is left must have that name: build files look for it there. True: walk again.
+    fn freeUnusedNames(self: *GraphResolver) FetchError!bool {
+        const a = self.allocator;
+        var again = false;
+        for (self.walk_lock.entries.items) |*e| {
+            const name = manifest.packageBaseName(e.name);
+            if (!isSecondVersion(e) or self.free_names.contains(name)) continue;
+            // A partial run does not rename what it keeps.
+            if (self.resolved_nodes.getPtr(e.name)) |node| if (node.kept) continue;
+            if (self.walk_lock.findEntry(name)) |plain| if (plain.edges.items.len > 0) continue;
+            try self.free_names.ensureUnusedCapacity(a, 1);
+            self.free_names.putAssumeCapacity(try a.dupe(u8, name), {});
+            again = true;
+            if (self.stagesInCache()) continue;
+            // This walk has put the files into the stage already, under the name that they lose.
+            const path = try store.packagePath(a, self.options.store_root, e.kind, e.name);
+            defer a.free(path);
+            try deleteRelTreeFsopen(a, path);
+            if (self.options.stage_receipt) |rec| rec.remove(e.kind, e.name);
+        }
+        return again;
     }
 
     /// The manifest that counts, by its lock entry, for the package `slot_name` in `store_root` that
@@ -8755,7 +8833,7 @@ const GraphResolver = struct {
         errdefer if (!node_transferred) node.deinit(a);
         try node.appendRequirement(a, requester_from, want);
 
-        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256, process_scope.get())) |td| td.hex else |_| lock_ent.sha256;
+        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256)) |td| td.hex else |_| lock_ent.sha256;
         if (self.options.look_only) {
             // Nothing is installed.
         } else if (bound.tag) |t| {
@@ -9123,14 +9201,18 @@ const GraphResolver = struct {
         build: PackageBuild = undefined,
         machine: approval.Machine = .{},
 
-        /// Where the package lies in the build folder of `user`.
-        fn placeFor(self: *const BuildNode, a: Allocator, user: *const manifest.LockEntry) FetchError![]const u8 {
+        /// Where the package lies in the build folder of every user: where a project has it.
+        fn place(self: *const BuildNode, a: Allocator) FetchError![]const u8 {
+            return store.lockInstallPath(a, self.entry.kind, manifest.packageBaseName(self.entry.name));
+        }
+
+        /// Where the package lies in its own build folder. One from a folder of its repository lies beside
+        /// the others, as in a project, so `../<name>` is right in both. One at the top of its repository
+        /// has them below itself, as when its author builds it.
+        fn ownPlace(self: *const BuildNode, a: Allocator) FetchError![]const u8 {
             const e = self.entry;
-            const from_git = e.source == .github or e.source == .git;
-            if (from_git and e.source == user.source and std.ascii.eqlIgnoreCase(e.resolved, user.resolved)) {
-                if (e.subdir) |sub| return manifest.normalizeRelativeSubdir(sub) orelse FetchError.InvalidSubdir;
-            }
-            return store.lockInstallPath(a, e.kind, manifest.packageBaseName(e.name));
+            if (self.inputs.len == 0 or e.subdir == null or (e.source != .github and e.source != .git)) return "";
+            return self.place(a);
         }
     };
 
@@ -9178,6 +9260,41 @@ const GraphResolver = struct {
         return true;
     }
 
+    /// Refuses what `findWrongNeighbour` finds. False: only a run over the whole project knows whether the user
+    /// has a build.
+    fn requireOneVersionBesideUsers(self: *GraphResolver, a: Allocator) FetchError!bool {
+        const entries = self.walk_lock.entries.items;
+        const has_build = try a.alloc(bool, entries.len);
+        for (entries, has_build) |*e, *built| {
+            const node = self.resolved_nodes.getPtr(e.name);
+            built.* = e.built or (node != null and self.pending_builds.map.contains(node.?.slot_key));
+        }
+        const found = (try findWrongNeighbour(a, entries, has_build, ".", self.options.store_root)) orelse return true;
+        const user = self.resolved_nodes.getPtr(entries[found.user].name);
+        if (!has_build[found.user] and self.walk_filter.len > 0 and user != null and user.?.kept) return false;
+        const first = &entries[found.version];
+        const name = manifest.packageBaseName(first.name);
+        for (entries) |*other| {
+            if (other != first and isSamePackage(other, first) and other.edges.items.len > 0) break;
+        } else {
+            // An older qpk left the plain name to a version that nobody needed any more.
+            std.debug.print("qpk: '{s}' takes '{s}' from '{s}', but {s} has it in the folder '{s}'; run {f}\n", .{
+                entries[found.user].name, name, found.place, manifest.LOCK_FILE, first.name, process_scope.here(&.{.{ .id = .lock }}),
+            });
+            return FetchError.ResolutionDrift;
+        }
+        std.debug.print("qpk: this project would get two versions of '{s}', but '{s}' takes it from '{s}', where only one can be:\n", .{ name, entries[found.user].name, found.place });
+        for (entries) |*version| {
+            if (!isSamePackage(version, first)) continue;
+            for (version.edges.items) |*edge| {
+                const got = edge.tag orelse version.commit orelse version.resolved;
+                std.debug.print("  - '{s}' requires '{s}' and gets {s}\n", .{ manifest.displayFrom(edge.from), edge.want, got });
+            }
+        }
+        std.debug.print("  If a newer version fits all of them, {f} takes it.\n", .{process_scope.here(&.{.{ .id = .update }})});
+        return FetchError.DependencyVersionConflict;
+    }
+
     /// Runs the builds of the finished walk, each after the builds of everything that it needs. All keys are
     /// known, and all permits are there, before the first one runs. False: a package that stays as it is was
     /// built with one that this run replaced, or this is the first build, so the run must cover the whole
@@ -9188,6 +9305,7 @@ const GraphResolver = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        if (!try self.requireOneVersionBesideUsers(a)) return false;
 
         const entries = self.walk_lock.entries.items;
         const nodes = try a.alloc(BuildNode, entries.len);
@@ -9237,7 +9355,7 @@ const GraphResolver = struct {
                 const inputs = try a.alloc(BuildInput, needs.len);
                 for (needs, inputs) |i, *input| {
                     const key = nodes[i].key orelse continue :next;
-                    const place = try nodes[i].placeFor(a, node.entry);
+                    const place = try nodes[i].place(a);
                     input.* = .{ .place = place, .tree = nodes[i].tree, .key = key };
                 }
                 std.mem.sort(BuildInput, inputs, {}, BuildInput.lessThan);
@@ -9280,15 +9398,10 @@ const GraphResolver = struct {
             try requirePermits(a, self.io, &self.options, builds);
         }
         for (order.items) |node| {
-            const own_place = if (node.inputs.len == 0) "" else try ownPlace(node.entry);
+            const own_place = try node.ownPlace(a);
             try runPackageBuild(self.allocator, self.io, &node.build, self.active_endpoint, &self.options, node.key.?, &node.machine, own_place, node.inputs);
         }
         return true;
-    }
-
-    fn ownPlace(e: *const manifest.LockEntry) FetchError![]const u8 {
-        if (e.source != .github and e.source != .git) return "";
-        return manifest.normalizeRelativeSubdir(e.subdir orelse return "") orelse FetchError.InvalidSubdir;
     }
 
     /// What stands for a package without a pending build in the keys of the builds that use it.
@@ -9544,6 +9657,11 @@ const GraphResolver = struct {
             freeCommitMap(a, &self.tier_a);
             self.tier_a = next_tier_a;
             self.seen_vectors.appendAssumeCapacity(next_vec);
+        }
+
+        while (self.conflicts.items.len == 0 and (self.start_over or try self.freeUnusedNames())) {
+            try self.runSingleWalk();
+            if (self.needs_escalation) return .{ .escalate = true };
         }
 
         // On stop: keep the last walk if conflict-free; otherwise conflict is final.
@@ -10500,6 +10618,122 @@ fn storeHasExtraPackages(
     return false;
 }
 
+/// A package whose build files name the place of a package that the project has in two versions.
+const WrongNeighbour = struct { user: usize, version: usize, place: []const u8 };
+
+fn isSamePackage(a: *const manifest.LockEntry, b: *const manifest.LockEntry) bool {
+    return a.kind == b.kind and std.mem.eql(u8, manifest.packageBaseName(a.name), manifest.packageBaseName(b.name));
+}
+
+/// Whether the lock has the package in another folder than that of its name. During a partial run, an entry that
+/// nobody needs any more is still there, without edges, and does not count.
+fn isSecondVersion(e: *const manifest.LockEntry) bool {
+    return e.edges.items.len > 0 and manifest.packageBaseName(e.name).len != e.name.len;
+}
+
+/// Finds a package with two versions if the build files of one of its users name its place, such as `../base`.
+/// Only one version can lie there, so a user of the other one would get wrong files without a word. The order of
+/// the walk decides which one that is, so it does not matter here.
+/// A user from another repository that qpk builds is no such user, because its build folder has the right version.
+/// Nor is one whose release has a ready-built archive. Each is one again if a build in the project reads its
+/// files: that of the project, or of a package that is read. A ready-built archive can hold the source too.
+/// `has_build` says for each entry whether qpk builds it. `a` must be an arena.
+fn findWrongNeighbour(
+    a: Allocator,
+    entries: []const manifest.LockEntry,
+    has_build: []const bool,
+    project_root: []const u8,
+    store_root: []const u8,
+) FetchError!?WrongNeighbour {
+    for (entries) |*e| {
+        if (isSecondVersion(e)) break;
+    } else return null;
+
+    const Package = struct { place: []const u8, paths: []const []const u8 = &.{}, is_read: bool = false };
+    const packages = try a.alloc(Package, entries.len);
+    const project_paths = try buildFilePaths(a, project_root, ".");
+    for (packages, entries, has_build) |*p, *e, built| {
+        const place = try store.lockInstallPath(a, e.kind, e.name);
+        p.* = .{ .place = place };
+        if (e.edges.items.len == 0) continue;
+        var tree: []const u8 = try store.packagePath(a, store_root, e.kind, e.name);
+        var at = p.place;
+        if (GraphResolver.isClosure(e)) if (e.subdir) |subdir| {
+            tree = try childPath(a, tree, subdir);
+            at = try childPath(a, at, subdir);
+        };
+        p.paths = try buildFilePaths(a, tree, at);
+        p.is_read = (!built and e.archive_kind != .prebuilt) or namesPlace(project_paths, p.place);
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (packages) |*reader| {
+            if (!reader.is_read) continue;
+            for (packages) |*p| {
+                if (p.is_read or !namesPlace(reader.paths, p.place)) continue;
+                p.is_read = true;
+                changed = true;
+            }
+        }
+    }
+
+    for (entries) |*second| {
+        if (!isSecondVersion(second)) continue;
+        const place = try store.lockInstallPath(a, second.kind, manifest.packageBaseName(second.name));
+        for (entries, 0..) |*version, i| {
+            if (!isSamePackage(version, second)) continue;
+            for (version.edges.items) |*edge| for (packages, entries, 0..) |*p, *user, u| {
+                if (!std.mem.eql(u8, user.name, edge.from) or !namesPlace(p.paths, place)) continue;
+                const same_repository = user.source == version.source and std.mem.eql(u8, user.resolved, version.resolved);
+                if (p.is_read or (same_repository and user.archive_kind != .prebuilt)) return .{ .user = u, .version = i, .place = place };
+            };
+        }
+    }
+    return null;
+}
+
+fn namesPlace(paths: []const []const u8, place: []const u8) bool {
+    for (paths) |path| if (isSameOrInside(path, place)) return true;
+    return false;
+}
+
+/// The paths in the build files of the folder `tree`, as they lead on from `at`, its place in a project. None if
+/// there is no such folder: a package that is not installed.
+fn buildFilePaths(a: Allocator, tree: []const u8, at: []const u8) FetchError![]const []const u8 {
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    var dir = (fsopen.openDirOptional(a, fsopen.CWD, tree, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err)) orelse return &.{};
+    defer dir.close();
+    for ([_][]const u8{ "build.zig.zon", "build.zig" }) |file| {
+        const text = (fsopen.readOptional(a, dir.fd, file, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 }) catch |err| return hashMapFsErr(err)) orelse continue;
+        const src = try a.dupeSentinel(u8, text, 0);
+        var tokens = std.zig.Tokenizer.init(src);
+        while (true) {
+            const token = tokens.next();
+            if (token.tag == .eof) break;
+            if (token.tag != .string_literal) continue;
+            const literal = std.mem.trim(u8, src[token.loc.start..token.loc.end], "\"");
+            if (literal.len == 0 or std.fs.path.isAbsolutePosix(literal)) continue;
+            try paths.append(a, try std.fs.path.resolvePosix(a, &.{ at, literal }));
+        }
+    }
+    return paths.items;
+}
+
+/// For an install that finds everything in place: whether an older qpk may have left two versions beside a user
+/// that takes the wrong one. The lock does not say whether a package has a build that did not run, so the install
+/// must then go through the whole project, which knows it and refuses.
+pub fn mayHaveWrongNeighbour(allocator: Allocator, project_root: []const u8, sec: *const manifest.LockSection) FetchError!bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = sec.entries.items;
+    const has_build = try a.alloc(bool, entries.len);
+    for (entries, has_build) |*e, *built| built.* = e.built;
+    const store_root = try store.storeRootPath(a, project_root);
+    return try findWrongNeighbour(a, entries, has_build, project_root, store_root) != null;
+}
+
 /// For an install that finds everything in place: refuses packages in the store `root` that `sec` does
 /// not name, as `verifySection` does.
 pub fn refuseExtraPackages(a: Allocator, root: []const u8, sec: *const manifest.LockSection, cmd: []const u8) !void {
@@ -10543,6 +10777,7 @@ fn liveStoreMatchesTargetSection(
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return false,
         };
+        _ = try lock_reader.requirePin(e, process_scope.get());
         var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -10572,6 +10807,27 @@ fn dropLeftoversAtTop(a: Allocator, stage: []const u8) FetchError!void {
         defer a.free(name);
         _ = fsopen.removeTreeAt(a, dir.fd, name) catch |err| return hashMapFsErr(err);
     }
+}
+
+test "error-path: printAbsoluteLinks" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/sub/file", .data = "x" });
+    try tmp.dir.symLink(io, "/tmp", "pkg/sub/abs", .{});
+    try tmp.dir.symLink(io, "file", "pkg/sub/rel", .{});
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    var pkg = store.Dir.openPath(std.testing.allocator, root) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, fd: fsopen.Fd) !void {
+            try printAbsoluteLinks(a, fd, "", "p", 0);
+        }
+    }.body, .{pkg.fd});
+    try std.testing.expect(runs >= 3);
 }
 
 test "error-path: refuseExtraPackages" {
@@ -10633,7 +10889,7 @@ pub const SectionCheck = struct {
     report_extra: bool = true,
     /// Also compare the flat runtime libraries.
     libraries: bool = false,
-    /// Print each failure as `<cmd>: FAIL ...`.
+    /// Print each failure as `<cmd>: FAIL ...`. Only for entries of `quickpack.lock`.
     cmd: ?[]const u8 = null,
     /// The key of the section, for messages.
     section: ?[]const u8 = null,
@@ -10726,6 +10982,7 @@ pub fn verifySection(
             return err;
         };
         if (@TypeOf(visitor) != void) try visitor.beforeDigest(st, e, pkg);
+        if (check.cmd != null) _ = try lock_reader.requirePin(e, process_scope.get());
         var digest_out = try verifyLockedDigest(a, pkg, e, check.section, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -10795,14 +11052,14 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
     _ = try installedSection(a, live_dir, &lf, true);
 }
 
-const InstalledSection = struct {
+pub const InstalledSection = struct {
     entries: []const manifest.LockEntry,
     /// Null for a legacy lock, which has no sections.
     key: ?[]const u8,
 };
 
 /// The section of `lf` that describes the files in `store_root`. A store holds one section (#953 R2).
-fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
+pub fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
     if (lf.isLegacy()) {
         try verifySection(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), .{ .report_extra = report, .libraries = true }, {});
         return .{ .entries = lf.entries.items, .key = null };
@@ -10820,46 +11077,6 @@ fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lo
         std.debug.print("qpk: the files in {s} do not match any section of their lock\n", .{store_root});
     }
     return error.HashMismatch;
-}
-
-/// The digest of the store at `store_root`, or null if it is not a complete generation, that is, if
-/// it has no lock of its own or the lock does not describe the files. `history.zig` keeps only
-/// complete generations reachable. `a` is an arena.
-pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
-    const lf = blk: {
-        var dir = fsopen.openDir(a, fsopen.CWD, store_root, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        defer dir.close();
-        const read = lock_reader.read(a, dir.fd, ".qpk-lock", ".qpk-lock", .{
-            .command = "",
-            .scope = process_scope.get(),
-            .missing = .empty,
-            .legacy_v1 = .allow,
-            .v4 = .allow,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                printDamaged(store_root, err);
-                return null;
-            },
-        };
-        if (!read.wasPresent()) return null;
-        break :blk read.lock;
-    };
-    _ = installedSection(a, store_root, &lf, false) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            printDamaged(store_root, err);
-            return null;
-        },
-    };
-    return hashPriorLiveStoreOptional(a, store_root);
-}
-
-fn printDamaged(store_root: []const u8, err: anyerror) void {
-    std.debug.print("qpk: the files in {s} do not match their lock ({s}), so {f} will not go back to them\n", .{ store_root, @errorName(err), process_scope.here(&.{.{ .id = .rollback }}) });
 }
 
 // The lock inside the directory is authoritative during publication. The
@@ -10889,14 +11106,21 @@ pub fn reconcileUserScopeFromLiveStore(
         return true;
     }
 
-    var live_read = try lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
-        .command = "recover",
+    var live_read = lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
+        .command = "",
         .scope = process_scope.get(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,
         .earlier_v4 = .rewrite,
-    });
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        // `quickpack.lock` is not the problem, so the error is not one of that file.
+        std.debug.print("qpk: cannot read {s} ({s}), so the command links cannot be checked; run {f}\n", .{
+            store.STORE_LOCK_DISPLAY_PATH, @errorName(err), process_scope.here(&.{ .{ .id = .clean }, .{ .id = .install } }),
+        });
+        return error.ModifiedInstallation;
+    };
     defer live_read.deinit(a);
     if (!live_read.wasPresent()) {
         _ = try bin_links.reconcileGlobalBins(a, io, home_env, gdir, &.{});
@@ -11921,16 +12145,6 @@ fn lookForTakenNames(
     try deleteRelTreeFsopen(allocator, dir);
 }
 
-/// Hashes the prior live store for rollback history. Returns `null` when the prior live
-/// store itself is unreadable or contains special files so a clean-walk install can replace
-/// a corrupt store without recording a broken rollback target.
-fn hashPriorLiveStoreOptional(allocator: Allocator, live_path: []const u8) Allocator.Error!?[64]u8 {
-    return sha256Path(allocator, live_path) catch |err| switch (err) {
-        FetchError.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-}
-
 pub fn installTransactionalWithGen(
     allocator: Allocator,
     io: std.Io,
@@ -12154,7 +12368,7 @@ pub fn installTransactional(
     try checkpoint("enospc:stage");
     // Unfinished until `finishTemp` gives it the name of a slot, just before the publish.
     var slot = try gen.makeTemp(a);
-    var stage = try childPath(a, slot, "store");
+    const stage = try childPath(a, slot, "store");
     var retain = false;
     defer {
         if (!retain) gen.discardTemp(a, slot);
@@ -12436,8 +12650,13 @@ pub fn installTransactional(
 
     // Promote `no_build` -> `build` BEFORE receipt pruning whenever a full default-build
     // `qpk install` executed at least one build (#1271), and stamp root edges with `"build"`.
+    // A package with a build that is ready-built here counts too. Otherwise a machine that has no
+    // archive for it, or an older qpk, would leave its library out of a `--frozen` install without a word.
+    const has_build = any_ran_build_flag or (options.run_builds and for (working_lock.entries.items) |*entry| {
+        if (entry.built) break true;
+    } else false);
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
-    if (did_full_walk and !preserve_mode and section_mode == .no_build and any_ran_build_flag) {
+    if (did_full_walk and !preserve_mode and section_mode == .no_build and has_build) {
         if (filter.len != 0 and prior_mode_opt == .no_build) {
             std.debug.print(
                 "qpk: switching section '{s}' from no-build to build mode (running full install for section)\n",
@@ -12459,8 +12678,7 @@ pub fn installTransactional(
     }
 
     // The walk marks entries before it knows if any build runs. The section mode is final here,
-    // so derive the marks from it, as `verify` does. Without a build the section stays
-    // `no-build`, also when a ready-built package has a build command (#1836).
+    // so derive the marks from it, as `verify` does (#1836).
     for (working_lock.entries.items) |*entry| {
         entry.built = manifest.deriveEntryBuilt(section_mode, entry.built, false);
     }
@@ -12526,6 +12744,17 @@ pub fn installTransactional(
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
     try dropLeftoversAtTop(allocator, stage);
     try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse, .cmd = "qpk" }, {});
+    if (options.expected_fingerprint != null and !options.report_skipped_builds) {
+        const view: manifest.LockSection = .{
+            .key = section_key,
+            .backend = @constCast(triple.backend),
+            .os = @constCast(triple.os),
+            .arch = @constCast(triple.arch),
+            .build_mode = section_mode,
+            .entries = working_lock.entries,
+        };
+        try @import("resolution.zig").requireLibraries(allocator, io, stage, &view, m, triple);
+    }
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
@@ -12690,43 +12919,19 @@ pub fn installTransactional(
         return count;
     }
 
-    try activation.writeFileDurable(a, io, try childPath(a, stage, store.LOCK_NAME), lock);
-    // Recovery puts these bytes back if the new generation turns out to be broken.
-    if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot, "lock"), bytes);
-    try history_mod.displaced(allocator, io, stage, slot);
-    try checkpoint("crash:slot-written");
-    slot = try gen.finishTemp(a, slot);
-    stage = try childPath(a, slot, "store");
-    const prior_lock_path: ?[]const u8 = if (old != null) try childPath(a, slot, "lock") else null;
-
-    const bin_links = @import("bin_links.zig");
+    // Frozen CI only publishes the verified store. Preserve the existing
+    // lock bytes, metadata and inode, even for a cold installation.
+    const keep_lock = options.expected_fingerprint != null;
+    if (keep_lock and !std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
     const active_entries: []const manifest.LockEntry = if (lf.sectionFor(triple)) |sec|
         sec.entries.items
     else
         &.{};
-    const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, active_entries);
-
-    const lock_change: activation.Generation.LockChange = if (options.expected_fingerprint != null) blk: {
-        // Frozen CI only publishes the verified store. Preserve the existing
-        // lock bytes, metadata and inode, even for a cold installation.
-        if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
-        break :blk .{ .keep = lock };
-    } else .{ .replace = .{ .bytes = lock, .prior_payload_path = prior_lock_path } };
-
-    _ = try publishGeneration(
-        allocator,
-        io,
-        gen,
-        stage,
-        lock_change,
-        pkgPublishHooks(),
-        options.home_env,
-        options.explicit_global_dir,
-        root_bin_targets,
-        options.no_modify_path,
-        &retain,
-    );
-    try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", process_scope.here(&.{.{ .id = .gc }}));
+    try publishStage(a, io, gen, &slot, &retain, .older_version, lock, old, keep_lock, active_entries, .{
+        .home_env = options.home_env,
+        .explicit_global_dir = options.explicit_global_dir,
+        .no_modify_path = options.no_modify_path,
+    });
 
     // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
     if (gs_opt) |*gs| {
@@ -12765,6 +12970,147 @@ pub fn installTransactional(
         lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.get());
     }
     return count;
+}
+
+pub const LinkOptions = struct {
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+    no_modify_path: bool,
+};
+
+/// Makes the finished files in `<slot>/store` the installed version, with `lock` inside. `old` is
+/// `quickpack.lock` as it is now; `keep_lock` leaves that file as it is. `slot` comes from
+/// `gen.makeTemp` and gets its final name here. The caller discards it, unless `retain` is set. The store
+/// that is replaced stays in the slot as an older version, or goes if it has the same files. `a` is an arena.
+fn publishStage(
+    a: Allocator,
+    io: std.Io,
+    gen: *activation.Generation,
+    slot: *[:0]u8,
+    retain: *bool,
+    replaced: enum { older_version, same_files },
+    lock: []const u8,
+    old: ?[]const u8,
+    keep_lock: bool,
+    entries: []const manifest.LockEntry,
+    links: LinkOptions,
+) !void {
+    const unfinished = try childPath(a, slot.*, "store");
+    try activation.writeFileDurable(a, io, try childPath(a, unfinished, store.LOCK_NAME), lock);
+    // Recovery puts these bytes back if the new generation turns out to be broken.
+    if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot.*, "lock"), bytes);
+    switch (replaced) {
+        .older_version => try history_mod.displaced(a, io, unfinished, slot.*),
+        .same_files => try history_mod.passOn(a, io, unfinished, slot.*),
+    }
+    try checkpoint("crash:slot-written");
+    slot.* = try gen.finishTemp(a, slot.*);
+    _ = try publishGeneration(
+        a,
+        io,
+        gen,
+        try childPath(a, slot.*, "store"),
+        if (keep_lock) .{ .keep = lock } else .{ .replace = .{
+            .bytes = lock,
+            .prior_payload_path = if (old != null) try childPath(a, slot.*, "lock") else null,
+        } },
+        pkgPublishHooks(),
+        links.home_env,
+        links.explicit_global_dir,
+        try @import("bin_links.zig").extractRootEntriesAlloc(a, entries),
+        links.no_modify_path,
+        retain,
+    );
+    const removed = switch (replaced) {
+        .older_version => discardUnusedSlot(a, slot.*),
+        .same_files => history_mod.discard(a, slot.*),
+    };
+    try afterCommit(removed, "could not remove an unused history folder", process_scope.here(&.{.{ .id = .gc }}));
+}
+
+/// For an install that finds every file of `sec` in place: if the lock inside the installed store does not
+/// have `sec`, publishes the same files again with the present `quickpack.lock` inside. The files are good
+/// without that, so an error before the publish starts is only a note. After that, recovery may be needed.
+pub fn refreshStoreLock(gpa: Allocator, io: std.Io, gen: *activation.Generation, sec: *const manifest.LockSection, links: LinkOptions) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var opened = try store.Store.openOptional(a, ".", .live);
+    defer opened.deinit(a);
+    if (opened == .missing) return;
+    if (try @import("resolution.zig").isInstalled(a, fsopen.CWD, sec)) return;
+    var retain = false;
+    const renewed = publishSameFiles(a, io, gen, sec, links, &retain);
+    if (retain) return renewed;
+    try afterCommit(renewed, "the files are good, but " ++ store.STORE_LOCK_DISPLAY_PATH ++ " is old and could not be written again", process_scope.here(&.{.{ .id = .install }}));
+}
+
+fn publishSameFiles(a: Allocator, io: std.Io, gen: *activation.Generation, sec: *const manifest.LockSection, links: LinkOptions, retain: *bool) !void {
+    const lock = try gen.lock() orelse return error.MissingLock;
+    try checkpoint("enospc:refresh");
+    var slot = try gen.makeTemp(a);
+    defer if (!retain.*) gen.discardTemp(a, slot);
+    const stage = try childPath(a, slot, "store");
+    try cloneStoreToStage(a, io, stage, null);
+    try dropLeftoversAtTop(a, stage);
+    try verifySection(a, stage, sec.entries.items, sec.os, .{ .top_level = .refuse, .libraries = true, .cmd = "qpk install", .section = sec.key }, {});
+    try publishStage(a, io, gen, &slot, retain, .same_files, lock, lock, true, sec.entries.items, links);
+    std.debug.print("qpk: {s} was older than {s}, so it was written again\n", .{ store.STORE_LOCK_DISPLAY_PATH, manifest.LOCK_FILE });
+}
+
+test "error-path: publishStage, publishSameFiles, refreshStoreLock" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(old_cwd);
+    const project = try std.fmt.allocPrintSentinel(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer gpa.free(project);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(project.ptr));
+    defer _ = std.c.chdir(old_cwd.ptr);
+
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    try lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/linux/x86_64", "cpu", "linux", "x86_64"));
+    const lock = try lf.serialize(gpa);
+    defer gpa.free(lock);
+
+    const runs = try @import("qsgate").run(struct {
+        const links: LinkOptions = .{ .home_env = .{}, .explicit_global_dir = null, .no_modify_path = true };
+
+        fn expectLock(h: std.Io, want: []const u8) !void {
+            const got = try std.Io.Dir.cwd().readFileAlloc(h, store.STORE_LOCK_DISPLAY_PATH, std.testing.allocator, .limited(4096));
+            defer std.testing.allocator.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+
+        fn body(a: Allocator, h: std.Io, sec: *const manifest.LockSection, text: []const u8) !void {
+            const cwd = std.Io.Dir.cwd();
+            try cwd.deleteTree(h, ".quickpack");
+            try cwd.deleteTree(h, history);
+            try cwd.createDirPath(h, ".quickpack");
+            try cwd.writeFile(h, .{ .sub_path = store.STORE_LOCK_DISPLAY_PATH, .data = "version: 4\nsections: {}\n" });
+            try cwd.writeFile(h, .{ .sub_path = manifest.LOCK_FILE, .data = text });
+            var gen = try openGenerationWrite(a, h, .{}, null);
+            defer gen.deinit();
+            try refreshStoreLock(a, h, &gen, sec, links);
+            try expectLock(h, text);
+
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var retain = false;
+            try publishSameFiles(arena.allocator(), h, &gen, sec, links, &retain);
+            try std.testing.expect(retain);
+            retain = false;
+            var slot = try gen.makeTemp(arena.allocator());
+            defer if (!retain) gen.discardTemp(arena.allocator(), slot);
+            try cwd.createDirPath(h, try childPath(arena.allocator(), slot, "store"));
+            try publishStage(arena.allocator(), h, &gen, &slot, &retain, .older_version, text, text, true, &.{}, links);
+            try expectLock(h, text);
+        }
+    }.body, .{ io, &lf.sections.items[0], lock });
+    try std.testing.expect(runs >= 2);
 }
 
 /// Boundary for a step after a committed change (#1809): the change stands, so every error of the
@@ -12827,28 +13173,16 @@ pub fn rollback(
     defer gen.deinit();
     const slot = try history_mod.next(a) orelse return error.NoPreviousInstallation;
     const stage = try childPath(a, slot, "store");
-    var slot_dir = try fsopen.openDir(a, fsopen.CWD, slot, .{ .source = .project, .max_bytes = 0 });
-    defer slot_dir.close();
-    const digest = try fsopen.readAlloc(a, slot_dir.fd, "digest", .{
-        .source = .walk,
-        .max_bytes = manifest.lock_max_bytes,
-    });
-    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot, process_scope.get());
-    const actual = try sha256Path(allocator, stage);
-    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
-
+    // The slot can have changed since an install pointed to it, and a restored store still has its old pointer.
+    var why: []const u8 = "";
+    var target = history_mod.slotFit(a, slot, &why) catch |err| {
+        if (err != error.OutOfMemory) std.debug.print("qpk rollback: cannot go back to {s}: {s}\n", .{ slot, why });
+        return err;
+    };
     // The lock inside the store describes its files. `quickpack.lock` can be newer than the store
     // that it replaced, for example after `qpk lock` or `git pull` (#1801).
-    var stage_dir = try fsopen.openDir(a, fsopen.CWD, stage, .{ .source = .project, .max_bytes = 0 });
-    defer stage_dir.close();
-    var restored = try lock_reader.read(a, stage_dir.fd, ".qpk-lock", try childPath(a, stage, ".qpk-lock"), lock_reader.policyFor(.rollback, process_scope.get()));
-    defer restored.deinit(a);
-    if (!restored.wasPresent()) return error.NoPreviousInstallation;
-    if (restored.lock.entryWithLogin()) |entry| {
-        std.debug.print("qpk rollback: in the version in {s}, the address of '{s}' holds a login, so qpk does not go back to it\n", .{ slot, entry.name });
-        return error.AddressHoldsLogin;
-    }
-    const section = try installedSection(a, stage, &restored.lock, true);
+    const restored = &target.read;
+    const section = target.section;
 
     // Recovery puts the present lock back if the crash leaves a broken generation. The slot's own
     // `lock` file is free for that: the swap does not move it.
@@ -12890,16 +13224,63 @@ fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *man
     var m = try manifest.Manifest.parseFromYaml(a, text);
     defer m.deinit();
     var changed = false;
+    var lacks = false;
     for (lf.sections.items) |*sec| {
         if (sec.resolution == null or try @import("resolution.zig").fitsProject(a, sec, &m, fsopen.CWD)) continue;
         sec.resolution = null;
         changed = true;
+        if (try lacksCommit(a, sec, &m)) lacks = true;
     }
     if (!changed) return;
     try gen.writeLockOnly(try lf.serialize(a));
     std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
-        manifest.LOCK_FILE, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}),
+        manifest.LOCK_FILE,
+        manifest.MANIFEST_FILE,
+        if (lacks) process_scope.here(&.{ .{ .id = .lock }, .{ .id = .install } }) else process_scope.here(&.{.{ .id = .install }}),
     });
+}
+
+/// Whether `m` asks for a package whose version `sec` does not have. `qpk install` then stops, because only
+/// `qpk lock` selects versions. A local folder has none.
+fn lacksCommit(a: Allocator, sec: *const manifest.LockSection, m: *const manifest.Manifest) !bool {
+    const view: manifest.Lockfile = .{ .allocator = a, .entries = sec.entries };
+    const root = try manifest.formatRootFromAlloc(a, m.name);
+    defer a.free(root);
+    for (m.deps.items) |*dep| {
+        if (dep.optional or dep.source == .path or !dep.matchesEndpoint(sec.backend)) continue;
+        const base_id = try manifest.baseIdentitySha256(a, dep);
+        defer a.free(base_id);
+        if (findMatchingRecord(a, &view, dep, base_id, root) == null) return true;
+    }
+    return false;
+}
+
+test "error-path: lacksCommit" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  near:\n    source: path\n    path: near\n  far:\n    source: git\n    url: https://host/far.git\n    rev: v1\n");
+            defer m.deinit();
+            var edges = [_]manifest.LockEdge{.{ .from = @constCast("root:app"), .want = @constCast("rev:v1") }};
+            var entries = [_]manifest.LockEntry{.{
+                .name = @constCast("far"),
+                .kind = .lib,
+                .source = .git,
+                .resolved = @constCast("git+https://host/far.git"),
+                .base_identity_sha256 = try manifest.baseIdentitySha256(a, m.findDepConst("far").?),
+                .sha256 = @constCast(""),
+                .edges = .fromOwnedSlice(&edges),
+            }};
+            defer a.free(entries[0].base_identity_sha256.?);
+            var sec: manifest.LockSection = .{ .key = @constCast("cpu/linux/x86_64"), .backend = @constCast("cpu"), .os = @constCast("linux"), .arch = @constCast("x86_64") };
+            try std.testing.expect(try lacksCommit(a, &sec, &m));
+            sec.entries = .fromOwnedSlice(&entries);
+            try std.testing.expect(!try lacksCommit(a, &sec, &m));
+            // The lock has another version than quickpack.yaml asks for.
+            edges[0].want = @constCast("rev:v0");
+            try std.testing.expect(try lacksCommit(a, &sec, &m));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lockfile, section: InstalledSection) !void {
@@ -13107,7 +13488,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try rollback(a, io, .{}, null);
 
     // 2. Rollback to a zero-entry history slot whose store holds a planted package MUST fail
-    //    with error.HashMismatch (even when slot/digest matches the forged store; kills M1).
+    //    with error.PreviousDamaged (even when slot/digest matches the forged store; kills M1).
     try tmp.dir.createDirPath(io, ".qpk-history/qpk-000002/store/libs/pkg_a");
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/store/libs/pkg_a/f.txt", .data = "ok\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/store/.qpk-lock", .data = empty_lock_bytes });
@@ -13117,10 +13498,10 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/lock", .data = empty_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/digest", .data = forged_empty_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000002" });
-    try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
+    try std.testing.expectError(error.PreviousDamaged, rollback(a, io, .{}, null));
 
     // 3. Rollback to an earlier-v4 history slot (gpu_family / '+' section key) MUST refuse
-    //    with error.LockFromEarlierQpk (R1 owner ruling a; kills M2).
+    //    with error.PreviousTooOld (R1 owner ruling a; kills M2).
     const earlier_v4_lock =
         \\version: 4
         \\sections:
@@ -13140,10 +13521,10 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/lock", .data = earlier_v4_lock });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/digest", .data = old_v4_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000003" });
-    try std.testing.expectError(error.LockFromEarlierQpk, rollback(a, io, .{}, null));
+    try std.testing.expectError(error.PreviousTooOld, rollback(a, io, .{}, null));
 
     // 3b. Rollback to a non-empty section whose store also carries a planted extra package MUST
-    //     fail closed with error.HashMismatch (even when slot/digest matches).
+    //     fail closed with error.PreviousDamaged (even when slot/digest matches).
     try tmp.dir.createDirPath(io, ".qpk-history/qpk-000004/store/libs/pkg_a");
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/store/libs/pkg_a/f.txt", .data = "ok\n" });
     try tmp.dir.createDirPath(io, ".qpk-history/qpk-000004/store/libs/extra_pkg");
@@ -13155,7 +13536,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/lock", .data = pkg_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/digest", .data = extra_stage_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000004" });
-    try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
+    try std.testing.expectError(error.PreviousDamaged, rollback(a, io, .{}, null));
 
     // 4. Recovery entry point (`openGeneration`) on a real interrupted publish exchange:
     //    (a) empty store + zero-entry lock commits cleanly;
@@ -15543,7 +15924,7 @@ test "error-path: lookForTakenNames" {
     try std.testing.expect(statKindNoFollow(gpa, dir) == null);
 }
 
-test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
+test "error-path: hasPermit, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -15570,25 +15951,18 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
     defer lf.deinit();
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
 
-    // A complete generation without packages.
     var old_lf = manifest.Lockfile.init(gpa);
     defer old_lf.deinit();
     try old_lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64"));
     const old_bytes = try old_lf.serialize(gpa);
     defer gpa.free(old_bytes);
-    try tmp.dir.createDirPath(io, "generation");
-    try tmp.dir.writeFile(io, .{ .sub_path = "generation/.qpk-lock", .data = old_bytes });
-    const gen_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/generation", .{&tmp.sub_path});
-    defer gpa.free(gen_rel);
 
     const runs = try qsgate.run(struct {
-        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8, gen: []const u8, old_lock: []const u8) !void {
+        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8, old_lock: []const u8) !void {
             _ = try history_mod.drop(a, io_in, "nonexistent-weight");
             {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
-                try std.testing.expect(try completeGenerationDigest(arena.allocator(), stg) == null);
-                try std.testing.expect(try completeGenerationDigest(arena.allocator(), gen) != null);
                 try reportOtherSections(arena.allocator(), old_lock, lock, null);
                 try std.testing.expect(!try hasPermit(arena.allocator(), .{ .quickpack_home = "/nonexistent-qpk-home" }, @splat('a')));
             }
@@ -15609,7 +15983,7 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
             var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
             rw.deinit(a);
         }
-    }.runCheck, .{ io, &m, &lf, triple, stage_rel, gen_rel, old_bytes });
+    }.runCheck, .{ io, &m, &lf, triple, stage_rel, old_bytes });
     try std.testing.expect(runs >= 2);
 }
 
@@ -16045,6 +16419,208 @@ test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
             try std.testing.expect(!inner.standalone);
         }
     }.body, .{ &inner_m, store_root });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: GraphResolver.freeUnusedNames" {
+    const qsgate = @import("qsgate");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(store_root);
+    for ([_][]const u8{ "left", "both" }) |name| {
+        var buf: [64]u8 = undefined;
+        try tmp.dir.createDirPath(std.testing.io, try std.fmt.bufPrint(&buf, "libs/{s}" ++ manifest.SLOT_MARKER ++ "00", .{name}));
+    }
+    var m = try manifest.Manifest.parseFromYaml(std.testing.allocator, "package:\n  name: app\n  version: 0.1.0\n");
+    defer m.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, root_manifest: *const manifest.Manifest, sroot: []const u8) !void {
+            var resolver: GraphResolver = .{
+                .allocator = alloc,
+                .io = std.testing.io,
+                .root_manifest = root_manifest,
+                .active_endpoint = "cpu",
+                // With builds, a walk puts its files straight into the stage.
+                .options = .{ .store_root = sroot, .run_builds = true, .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" } },
+                .snapshot = manifest.Lockfile.init(alloc),
+                .walk_filter = &.{},
+                .update_filter = &.{},
+                .walk_lock = manifest.Lockfile.init(alloc),
+            };
+            defer resolver.deinit();
+            var entries: [6]manifest.LockEntry = undefined;
+            const second = manifest.SLOT_MARKER ++ "00";
+            const names = [_][]const u8{ "left" ++ second, "both", "both" ++ second, "one", "gone" ++ second, "left" };
+            var edges: [4][1]manifest.LockEdge = undefined;
+            for (&entries, names, 0..) |*e, name, i| {
+                e.* = .{ .name = @constCast(name), .kind = .lib, .source = .github, .resolved = @constCast(""), .sha256 = @constCast("") };
+                // Nobody needs the last two any more.
+                if (i >= edges.len) continue;
+                edges[i] = .{.{ .from = @constCast("root:app"), .want = @constCast("^0.1.0") }};
+                e.edges = .fromOwnedSlice(&edges[i]);
+            }
+            resolver.walk_lock.entries = .fromOwnedSlice(&entries);
+            defer resolver.walk_lock.entries = .empty;
+            try std.testing.expect(try GraphResolver.freeUnusedNames(&resolver));
+            try std.testing.expectEqual(@as(usize, 1), resolver.free_names.count());
+            try std.testing.expect(resolver.free_names.contains("left"));
+            // The same name does not start a third walk.
+            try std.testing.expect(!try GraphResolver.freeUnusedNames(&resolver));
+        }
+    }.body, .{ &m, store_root });
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "libs/left" ++ manifest.SLOT_MARKER ++ "00", .{}));
+    try tmp.dir.access(std.testing.io, "libs/both" ++ manifest.SLOT_MARKER ++ "00", .{});
+}
+
+test "error-path: GraphResolver.requireOneVersionBesideUsers, findWrongNeighbour, buildFilePaths, mayHaveWrongNeighbour" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\n  version: 0.1.0\n");
+    defer m.deinit();
+
+    const Case = struct {
+        file: []const u8 = "build.zig.zon",
+        text: []const u8 = ".{ .path = \"../base\" }",
+        source: manifest.SourceKind = .github,
+        repo: []const u8 = "mono",
+        built: bool = false,
+        ready_built: bool = false,
+        /// The run keeps the user and names only one package.
+        kept: bool = false,
+        want: ?bool = null,
+        /// The build files of the project, and of `reader`, a package without a build.
+        project: []const u8 = "",
+        reader: []const u8 = "",
+        /// The only version has the other folder, as an older qpk could leave it.
+        alone: bool = false,
+        /// Nobody needs the other version any more.
+        unused: bool = false,
+    };
+    const cases = [_]Case{
+        .{},
+        .{ .file = "build.zig", .text = "const x = \"../base/src/a.metal\";" },
+        .{ .text = "\"../../libs/base\"" },
+        .{ .text = "\"../base2\", \".quickpack/libs/base\", \"/base\", \"\" // \"../base\"", .want = true },
+        .{ .file = "other.zig", .want = true },
+        .{ .repo = "far" },
+        .{ .repo = "far", .built = true, .want = true },
+        .{ .built = true },
+        .{ .source = .git, .built = true, .want = true },
+        .{ .ready_built = true, .want = true },
+        .{ .kept = true, .want = false },
+        .{ .kept = true, .built = true },
+        .{ .repo = "far", .built = true, .project = "\".quickpack/libs/one\"" },
+        .{ .repo = "far", .built = true, .project = "\".quickpack/libs/on\"", .want = true },
+        .{ .repo = "far", .built = true, .reader = "\"../one\"" },
+        .{ .alone = true },
+        .{ .unused = true, .want = true },
+        .{ .alone = true, .repo = "far", .built = true, .want = true },
+        .{ .repo = "far", .ready_built = true, .project = "\".quickpack/libs/one\"" },
+        .{ .ready_built = true, .reader = "\"../one\"" },
+    };
+    for (&cases, 0..) |*case, i| {
+        const sub = try std.fmt.allocPrint(a, "{d}/.quickpack/libs/one", .{i});
+        defer a.free(sub);
+        try tmp.dir.createDirPath(io, sub);
+        const file = try std.fmt.allocPrint(a, "{s}/{s}", .{ sub, case.file });
+        defer a.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = case.text });
+        const reader = try std.fmt.allocPrint(a, "{d}/.quickpack/libs/reader", .{i});
+        defer a.free(reader);
+        try tmp.dir.createDirPath(io, reader);
+        const project_file = try std.fmt.allocPrint(a, "{d}/build.zig", .{i});
+        defer a.free(project_file);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_file, .data = case.project });
+        const reader_file = try std.fmt.allocPrint(a, "{s}/build.zig", .{reader});
+        defer a.free(reader_file);
+        try tmp.dir.writeFile(io, .{ .sub_path = reader_file, .data = case.reader });
+    }
+    // `one` has the plain version, so the rule does not depend on which user got the other folder.
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, root_manifest: *const manifest.Manifest, top: []const u8, all: []const Case) !void {
+            for (all, 0..) |*c, i| {
+                const project_root = try std.fmt.allocPrint(alloc, "{s}/{d}", .{ top, i });
+                defer alloc.free(project_root);
+                const sroot = try store.storeRootPath(alloc, project_root);
+                defer alloc.free(sroot);
+                var resolver: GraphResolver = .{
+                    .allocator = alloc,
+                    .io = std.testing.io,
+                    .root_manifest = root_manifest,
+                    .active_endpoint = "cpu",
+                    .options = .{ .store_root = sroot, .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" } },
+                    .snapshot = manifest.Lockfile.init(alloc),
+                    .walk_filter = if (c.kept) &.{"two"} else &.{},
+                    .update_filter = &.{},
+                    .walk_lock = manifest.Lockfile.init(alloc),
+                };
+                defer resolver.deinit();
+                var of_one = [_]manifest.LockEdge{.{ .from = @constCast("one"), .want = @constCast("^0.1.0") }};
+                var of_two = [_]manifest.LockEdge{.{ .from = @constCast("two"), .want = @constCast("^0.2.0") }};
+                var of_root = [_]manifest.LockEdge{.{ .from = @constCast("root:app"), .want = @constCast("^0.1.0") }};
+                const base: manifest.LockEntry = .{ .name = @constCast("base"), .kind = .lib, .source = .github, .resolved = @constCast("mono"), .sha256 = @constCast("") };
+                var entries = [_]manifest.LockEntry{ base, base, base, base };
+                entries[3].name = @constCast("reader");
+                entries[3].edges = .fromOwnedSlice(&of_root);
+                entries[0].edges = .fromOwnedSlice(&of_one);
+                entries[1].name = @constCast("base" ++ manifest.SLOT_MARKER ++ "00");
+                entries[1].edges = .fromOwnedSlice(&of_two);
+                entries[2] = .{
+                    .name = @constCast("one"),
+                    .kind = .lib,
+                    .source = c.source,
+                    .resolved = @constCast(c.repo),
+                    .sha256 = @constCast(""),
+                    .built = c.built,
+                    .archive_kind = if (c.ready_built) .prebuilt else null,
+                    .edges = .fromOwnedSlice(&of_root),
+                };
+                if (c.unused) entries[1].edges = .empty;
+                if (c.alone) {
+                    entries[0].edges = .empty;
+                    entries[1].edges = .fromOwnedSlice(&of_one);
+                }
+                resolver.walk_lock.entries = .fromOwnedSlice(&entries);
+                defer resolver.walk_lock.entries = .empty;
+                {
+                    const key = try alloc.dupe(u8, "one");
+                    errdefer alloc.free(key);
+                    const name = try alloc.dupe(u8, "one");
+                    errdefer alloc.free(name);
+                    const base_id = try alloc.dupe(u8, "");
+                    errdefer alloc.free(base_id);
+                    try resolver.resolved_nodes.put(alloc, key, .{ .slot_key = @splat(0), .base_id = base_id, .name = name, .kind = .lib, .source = c.source, .kept = c.kept });
+                }
+                var arena: std.heap.ArenaAllocator = .init(alloc);
+                defer arena.deinit();
+                const has_build = [_]bool{ false, false, c.built, false };
+                const found = try findWrongNeighbour(arena.allocator(), &entries, &has_build, project_root, sroot);
+                try std.testing.expectEqual(c.want != true, found != null);
+                if (found) |f| try std.testing.expectEqualStrings("one", entries[f.user].name);
+                var sec: manifest.LockSection = undefined;
+                sec.entries = .fromOwnedSlice(&entries);
+                try std.testing.expectEqual(found != null, try mayHaveWrongNeighbour(alloc, project_root, &sec));
+                // The resolver looks for the build files of the project in the working folder.
+                if (c.project.len > 0) continue;
+                const got = GraphResolver.requireOneVersionBesideUsers(&resolver, arena.allocator());
+                if (c.want) |want| {
+                    try std.testing.expectEqual(want, try got);
+                    continue;
+                }
+                if (got) |_| return error.TestUnexpectedResult else |err| if (err != if (c.alone) FetchError.ResolutionDrift else FetchError.DependencyVersionConflict) return err;
+                const tree = try store.packagePath(arena.allocator(), sroot, .lib, "one");
+                const paths = try buildFilePaths(arena.allocator(), tree, ".quickpack/libs/one");
+                try std.testing.expect(namesPlace(paths, ".quickpack/libs/base"));
+            }
+        }
+    }.body, .{ &m, root, &cases });
     try std.testing.expect(runs >= 2);
 }
 

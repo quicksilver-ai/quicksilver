@@ -99,6 +99,8 @@ pub const DEFAULT_FINISH_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_SHUTDOWN_DRAIN_MS: u32 = 10_000;
 /// Refused connections that may finish at the same time. Beyond that, a refused connection closes at once.
 const MAX_FINISHING_REFUSALS: u32 = 8;
+/// The reason of a 503 while the server stops. Its code is `server_shutting_down`.
+pub const SHUTTING_DOWN_REASON = "server is shutting down";
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_CHUNK_TRAILER_BYTES: usize = READ_HEADER_BUF_BYTES;
@@ -563,7 +565,7 @@ pub const HttpServer = struct {
     fn admit(self: *HttpServer, fd: std.posix.fd_t) ?[]const u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        if (self.shutting_down.load(.acquire)) return "server is shutting down";
+        if (self.shutting_down.load(.acquire)) return SHUTTING_DOWN_REASON;
         if (self.active_connections >= @max(self.config.max_connections, 1)) return "too many concurrent connections";
         self.live_sockets.append(self.allocator, .{ .fd = fd }) catch return "out of memory tracking connection";
         self.active_connections += 1;
@@ -572,11 +574,12 @@ pub const HttpServer = struct {
 
     /// Answers a connection that has no slot. A thread of its own finishes it, so the accept loop never waits for the
     /// client. Beyond `MAX_FINISHING_REFUSALS` the connection closes right after the answer, as an overload limit.
-    fn refuse(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
-        const code = if (self.shutting_down.load(.acquire)) "server_shutting_down" else "server_busy";
+    /// The log and the answer carry the same code, which follows `reason`.
+    pub fn refuse(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
+        const code = if (std.mem.eql(u8, reason, SHUTTING_DOWN_REASON)) "server_shutting_down" else "server_busy";
         self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, code, self.host);
         if (self.admitRefusal(fd)) {
-            if (std.Thread.spawn(.{}, refusalThreadMain, .{ self, fd, reason })) |t| {
+            if (std.Thread.spawn(.{}, refusalThreadMain, .{ self, fd, reason, code })) |t| {
                 t.detach();
                 return;
             } else |_| {
@@ -588,7 +591,7 @@ pub const HttpServer = struct {
         limits.write_stall_ms = 0;
         var write_buf: [512]u8 = undefined;
         var conn = Connection.init(fd, self.io, limits, null, &.{}, &write_buf);
-        writeErrorAnswer(&conn.writer, "503 Service Unavailable", reason, "server_error", "\"server_busy\"");
+        writeErrorAnswer(&conn.writer, "503 Service Unavailable", reason, "server_error", code);
         conn.close();
     }
 
@@ -601,10 +604,10 @@ pub const HttpServer = struct {
         return true;
     }
 
-    fn refusalThreadMain(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
+    fn refusalThreadMain(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8, code: []const u8) void {
         var write_buf: [512]u8 = undefined;
         var conn = Connection.init(fd, self.io, self.config.connectionLimits(), null, &.{}, &write_buf);
-        writeErrorAnswer(&conn.writer, "503 Service Unavailable", reason, "server_error", "\"server_busy\"");
+        writeErrorAnswer(&conn.writer, "503 Service Unavailable", reason, "server_error", code);
         conn.finish();
         self.unregisterSocket(fd);
         conn.close();
@@ -741,7 +744,7 @@ pub const HttpServer = struct {
                         break :blk .{ "408 Request Timeout", "request header read timed out" };
                     },
                 };
-                writeErrorAnswer(&conn.writer, status_line, message, "invalid_request_error", "null");
+                writeErrorAnswer(&conn.writer, status_line, message, "invalid_request_error", null);
                 return .after_last_answer;
             };
 
@@ -868,8 +871,9 @@ pub const HttpServer = struct {
             self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, "server_shutting_down", self.host);
             openai.respondError(req, arena, .{
                 .status = .service_unavailable,
-                .message = "server is shutting down",
+                .message = SHUTTING_DOWN_REASON,
                 .err_type = "server_error",
+                .code = "server_shutting_down",
             });
             return;
         }
@@ -1028,11 +1032,12 @@ const BodyReadError = error{
     OutOfMemory,
 };
 
-/// Writes an error answer for a connection that has no parsed request. `code_json` is a JSON value.
-/// A client that does not take it is the business of `Connection`, which remembers that the client is gone.
-fn writeErrorAnswer(w: *std.Io.Writer, status_line: []const u8, message: []const u8, err_type: []const u8, code_json: []const u8) void {
-    const body_fmt = "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\",\"param\":null,\"code\":{s}}}}}\n";
-    const body_args = .{ message, err_type, code_json };
+/// Writes an error answer for a connection that has no parsed request. `code` is written as a JSON string, or
+/// as `null`. A client that does not take it is the business of `Connection`, which remembers that the client is gone.
+fn writeErrorAnswer(w: *std.Io.Writer, status_line: []const u8, message: []const u8, err_type: []const u8, code: ?[]const u8) void {
+    const body_fmt = "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\",\"param\":null,\"code\":{s}{s}{s}}}}}\n";
+    const quote: []const u8 = if (code != null) "\"" else "";
+    const body_args = .{ message, err_type, quote, code orelse "null", quote };
     w.print(
         "HTTP/1.1 {s}\r\n" ++
             "content-type: application/json\r\n" ++

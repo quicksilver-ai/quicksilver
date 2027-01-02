@@ -164,6 +164,7 @@ pub const AssetSpec = struct {
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    library_default: bool = false,
     gpu_families: [][]u8 = &.{},
     min_metal: ?[]u8 = null,
     required_features: [][]u8 = &.{},
@@ -443,6 +444,9 @@ pub fn formatReleaseJsonAlloc(
         if (asset.backend) |b_s| {
             w.writeAll(",\n      \"backend\": ") catch return error.OutOfMemory;
             writeJsonString(w, b_s) catch return error.OutOfMemory;
+        }
+        if (asset.library_default) {
+            w.writeAll(",\n      \"library\": \"" ++ release_fetch.LIBRARY_DEFAULT ++ "\"") catch return error.OutOfMemory;
         }
         if (asset.gpu_families.len > 0) {
             w.writeAll(",\n      \"gpu_families\": [") catch return error.OutOfMemory;
@@ -1919,6 +1923,7 @@ const PrebuiltMeta = struct {
     arch: []u8,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    library_default: bool = false,
     gpu_families: [][]u8 = &.{},
     min_metal: ?[]u8 = null,
     required_features: [][]u8 = &.{},
@@ -1984,6 +1989,7 @@ pub fn parsePrebuiltMetaJsonAlloc(
     errdefer if (min_os_opt) |s| a.free(s);
     var backend_opt: ?[]u8 = null;
     errdefer if (backend_opt) |s| a.free(s);
+    var library_default = false;
     var gpu_fams: [][]u8 = &.{};
     errdefer release_fetch.freeOwnedStrings(a, gpu_fams);
     var min_metal_opt: ?[]u8 = null;
@@ -2027,6 +2033,9 @@ pub fn parsePrebuiltMetaJsonAlloc(
         } else if (std.mem.eql(u8, k, "backend")) {
             if (v != .string or !isAllowedPrebuiltBackend(v.string)) return error.InvalidAsset;
             backend_opt = try a.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "library")) {
+            if (v != .string or !std.mem.eql(u8, v.string, release_fetch.LIBRARY_DEFAULT)) return error.InvalidAsset;
+            library_default = true;
         } else if (std.mem.eql(u8, k, "min_metal")) {
             if (v != .string or (!std.mem.eql(u8, v.string, "3.2") and !std.mem.eql(u8, v.string, "4.0"))) {
                 return error.InvalidAsset;
@@ -2153,6 +2162,10 @@ pub fn parsePrebuiltMetaJsonAlloc(
         std.debug.print("qpk publish: prebuilt receipt for '{s}' missing required 'binaries'\n", .{expected_name});
         return error.InvalidAsset;
     }
+    if (library_default and backend_opt != null) {
+        std.debug.print("qpk publish: prebuilt receipt for '{s}' has both 'backend' and 'library'; keep the one that names its library\n", .{expected_name});
+        return error.InvalidAsset;
+    }
     if (std.mem.eql(u8, os_s, "macos")) {
         if (min_os_opt == null) {
             std.debug.print("qpk publish: macOS prebuilt receipt for '{s}' requires 'min_os'\n", .{expected_name});
@@ -2168,6 +2181,7 @@ pub fn parsePrebuiltMetaJsonAlloc(
         .arch = arch_s,
         .min_os = min_os_opt,
         .backend = backend_opt,
+        .library_default = library_default,
         .gpu_families = gpu_fams,
         .min_metal = min_metal_opt,
         .required_features = req_feats,
@@ -2470,7 +2484,7 @@ fn stageAndValidateExtraAssets(
                 &pkg_m,
                 pm.os,
                 pm.arch,
-                pm.backend,
+                release_fetch.archiveEntrypoint(pm.backend, pm.library_default),
                 pm.abi,
                 null,
                 pm.min_os,
@@ -2550,6 +2564,7 @@ fn stageAndValidateExtraAssets(
                 .arch = pm.arch,
                 .min_os = pm.min_os,
                 .backend = pm.backend,
+                .library_default = pm.library_default,
                 .gpu_families = pm.gpu_families,
                 .min_metal = pm.min_metal,
                 .required_features = pm.required_features,
@@ -3318,7 +3333,7 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             try std.testing.expect(std.mem.indexOf(u8, j, "\"dependencies\"") == null);
 
             var with_dep = p;
-            with_dep.commit_deps = &.{.{ .name = "near", .version = "0.2.0", .tag = "near-v0.2.0", .folder = "packages/near" }};
+            with_dep.commit_deps = &.{.{ .name = "near", .version = "0.2.0", .tag = "near-v0.2.0", .folder = "packages/near", .place = ".quickpack/libs/near" }};
             with_dep.dep_commits = &.{"fedcba9876543210fedcba9876543210fedcba98"};
             const jd = try formatReleaseJsonAlloc(alloc, with_dep, "demo-0.1.0-source.tar.gz", as_slice);
             defer alloc.free(jd);
@@ -3798,6 +3813,43 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     ;
     try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_key, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
 
+    // `"library": "default"` names a library without a backend, and release.json keeps it.
+    const lib_meta =
+        \\{"os": "linux", "arch": "x86_64", "library": "default", "binaries": [{"path": "zig-out/lib/libdemo.so", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    ;
+    {
+        var pm = try parsePrebuiltMetaJsonAlloc(a, lib_meta, "demo-0.1.0-linux-x86_64.tar.gz", &dummy_sha);
+        defer pm.deinit(a);
+        try std.testing.expect(pm.library_default and pm.backend == null);
+        const plan: PackagePlan = .{
+            .rel = "packages/demo",
+            .name = "demo",
+            .version = "0.1.0",
+            .tag = "demo-v0.1.0",
+            .commit = "0123456789abcdef0123456789abcdef01234567",
+            .pkg_dir = "/tmp",
+            .repo_root_tree = "/tmp",
+        };
+        const lib_assets = [_]AssetSpec{
+            .{ .name = @constCast("demo-0.1.0-source.tar.gz"), .path = @constCast("s"), .sha256 = dummy_sha, .kind = .source },
+            .{ .name = @constCast("demo-0.1.0-linux-x86_64.tar.gz"), .path = @constCast("p"), .sha256 = dummy_sha, .kind = .prebuilt, .os = pm.os, .arch = pm.arch, .library_default = true, .binaries = pm.binaries },
+        };
+        const rj = try formatReleaseJsonAlloc(a, plan, "demo-0.1.0-source.tar.gz", &lib_assets);
+        defer a.free(rj);
+        var meta = try release_fetch.parseReleaseMetadataJsonAlloc(a, rj);
+        defer meta.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), meta.assets.items.len);
+        for (meta.assets.items) |*asset| {
+            try std.testing.expectEqual(asset.is_prebuilt, asset.library_default);
+            try std.testing.expect(!asset.has_unknown_constraint);
+        }
+    }
+    for ([_][]const u8{ "\"cpu\"", "1", "\"default\", \"backend\": \"cuda\"" }) |value| {
+        const bad = try std.fmt.allocPrint(a, "{{\"os\": \"linux\", \"arch\": \"x86_64\", \"library\": {s}, \"binaries\": [{{\"path\": \"zig-out/lib/libdemo.so\", \"sha256\": \"{s}\"}}]}}", .{ value, dummy_sha });
+        defer a.free(bad);
+        try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad, "demo-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
+    }
+
     // Filename vs metadata validation: exact match on os/arch/backend/gpu_families.
     const empty_fams: []const []const u8 = &.{};
     const apple10_fams = [_][]const u8{"apple10"};
@@ -4144,7 +4196,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             if (verifySuppliedSourceArchive(alloc, io_h, odb_p, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &.{}, st_p, tar_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
-            const neighbours: publish_gate.Neighbours = .{ .repo = null, .pkg_rel = "packages/demo", .deps = &.{} };
+            const neighbours: publish_gate.Neighbours = .{ .repo = null, .pkg_rel = "packages/demo", .name = "demo", .deps = &.{} };
             if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", &neighbours, "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
