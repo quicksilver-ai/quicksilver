@@ -1722,10 +1722,11 @@ sys.exit(rc)
         text = lock.read_text()
         wrong = text.replace(good, git("rev-parse", "HEAD"))
         lock.write_text(wrong)
-        for args in (["approve"], ["approve", "dep"]):
+        # Named, it keeps the other entries, so it stops before the compare and says where the compare is.
+        for args, error in ((["approve"], "LockedCommitMismatch"), (["approve", "dep"], "IncompleteResolution")):
             with self.subTest(args=args):
                 r = self.call(*args, reject=True)
-                self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                self.assertTrue(r.stderr.endswith(f"\nerror: {error}\n"), r.stderr[-600:])
                 self.assertNotIn("approved", r.stderr)
                 self.assertEqual(lock.read_text(), wrong)
         # A new package is approved with the other entries as they are, so they must be confirmed.
@@ -1735,7 +1736,9 @@ sys.exit(rc)
         self.assertTrue(r.stderr.endswith("\nerror: IncompleteResolution\n"), r.stderr[-600:])
         self.assertEqual(lock.read_text(), wrong)
         lock.write_text(text)
-        self.assertIn("approved dep", self.call("approve").stderr)
+        r = self.call("approve")
+        self.assertIn("\nqpk: dep build ", r.stderr)
+        self.assertIn("\nqpk: approved the builds above.", r.stderr)
         self.call("install")
         self.assertIn("approved extra", self.call("approve", "../extra").stderr)
 
