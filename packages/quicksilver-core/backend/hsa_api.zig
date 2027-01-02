@@ -352,17 +352,121 @@ fn bindRuntime(img: plugin_boundary.Image) Error!HsaRuntime {
     };
 }
 
-pub fn openLiveRuntime() Error!OpenedHsaLib {
-    if (comptime builtin.os.tag != .linux or @sizeOf(usize) != 8) {
-        return fail(Error.UnsupportedOperation, "Direct ROCr HSA backend requires 64-bit Linux", .{});
-    }
-    for (DEFAULT_HSA_LIB_PATHS) |cand| {
-        const img = plugin_boundary.open(cand) catch continue;
-        const rt = bindRuntime(img) catch {
-            plugin_boundary.closeUnused(img);
+pub fn openLiveRuntimeFromOps(
+    paths: []const [:0]const u8,
+    comptime open_fn: anytype,
+    comptime close_fn: anytype,
+    comptime bind_fn: anytype,
+) Error!OpenedHsaLib {
+    var last_bind_err: ?Error = null;
+    var last_bind_path: []const u8 = "";
+    var last_bind_msg_buf: [512]u8 = @splat(0);
+    var last_bind_msg_len: usize = 0;
+
+    for (paths) |cand| {
+        const img = open_fn(cand) catch continue;
+        const rt = bind_fn(img) catch |err| {
+            last_bind_err = err;
+            last_bind_path = cand;
+            const detail = lastError();
+            last_bind_msg_len = @min(detail.len, last_bind_msg_buf.len);
+            @memcpy(last_bind_msg_buf[0..last_bind_msg_len], detail[0..last_bind_msg_len]);
+            close_fn(img);
             continue;
         };
         return .{ .image = img, .rt = rt };
     }
+    if (last_bind_err) |err| {
+        const detail = last_bind_msg_buf[0..last_bind_msg_len];
+        if (detail.len > 0) {
+            return fail(err, "{s} in {s} (install a newer ROCm/ROCr runtime)", .{ detail, last_bind_path });
+        }
+        return fail(err, "ROCr HSA runtime {s} failed to bind required symbols (install a newer ROCm/ROCr runtime)", .{last_bind_path});
+    }
     return fail(Error.UnsupportedOperation, "ROCr HSA runtime (libhsa-runtime64.so.1) not found in standard system paths", .{});
+}
+
+pub fn openLiveRuntime() Error!OpenedHsaLib {
+    if (comptime builtin.os.tag != .linux or @sizeOf(usize) != 8) {
+        return fail(Error.UnsupportedOperation, "Direct ROCr HSA backend requires 64-bit Linux", .{});
+    }
+    return openLiveRuntimeFromOps(
+        &DEFAULT_HSA_LIB_PATHS,
+        plugin_boundary.open,
+        plugin_boundary.closeUnused,
+        bindRuntime,
+    );
+}
+
+test "hsa_api: openLiveRuntimeFromOps keeps missing-symbol error when a ROCr library opened but could not bind" {
+    const t = std.testing;
+    const paths = [_][:0]const u8{ "/opt/rocm/lib/libhsa-runtime64.so.1", "/usr/lib/libhsa-runtime64.so.1" };
+    const dummy_img: plugin_boundary.Image = .{ .handle = @ptrFromInt(0x1000) };
+
+    // 1. No candidate opens -> UnsupportedOperation "not found in standard system paths".
+    {
+        clearError();
+        const Ops = struct {
+            fn open(_: [:0]const u8) error{NotFound}!plugin_boundary.Image {
+                return error.NotFound;
+            }
+            fn close(_: plugin_boundary.Image) void {}
+            fn bind(_: plugin_boundary.Image) Error!HsaRuntime {
+                unreachable;
+            }
+        };
+        try t.expectError(Error.UnsupportedOperation, openLiveRuntimeFromOps(&paths, Ops.open, Ops.close, Ops.bind));
+        try t.expect(std.mem.indexOf(u8, lastError(), "not found in standard system paths") != null);
+    }
+
+    // 2. First candidate opens, misses a symbol, second fails to open -> preserves missing-symbol reason + path + next step.
+    {
+        clearError();
+        const State = struct {
+            var closed: usize = 0;
+            fn open(path: [:0]const u8) error{NotFound}!plugin_boundary.Image {
+                if (std.mem.eql(u8, path, "/opt/rocm/lib/libhsa-runtime64.so.1")) return dummy_img;
+                return error.NotFound;
+            }
+            fn close(_: plugin_boundary.Image) void {
+                closed += 1;
+            }
+            fn bind(_: plugin_boundary.Image) Error!HsaRuntime {
+                return fail(Error.BackendUnavailable, "ROCr HSA missing symbol {s}", .{"hsa_amd_memory_pool_get_info"});
+            }
+        };
+        State.closed = 0;
+        try t.expectError(Error.BackendUnavailable, openLiveRuntimeFromOps(&paths, State.open, State.close, State.bind));
+        try t.expectEqual(@as(usize, 1), State.closed);
+        try t.expect(std.mem.indexOf(u8, lastError(), "ROCr HSA missing symbol hsa_amd_memory_pool_get_info") != null);
+        try t.expect(std.mem.indexOf(u8, lastError(), "/opt/rocm/lib/libhsa-runtime64.so.1") != null);
+        try t.expect(std.mem.indexOf(u8, lastError(), "install a newer ROCm/ROCr runtime") != null);
+        try t.expect(std.mem.indexOf(u8, lastError(), "not found in standard system paths") == null);
+    }
+
+    // 3. First candidate misses a symbol, second candidate binds cleanly -> succeeds and closes first.
+    {
+        clearError();
+        const good_img: plugin_boundary.Image = .{ .handle = @ptrFromInt(0x2000) };
+        const State = struct {
+            var closed: usize = 0;
+            fn open(path: [:0]const u8) error{NotFound}!plugin_boundary.Image {
+                if (std.mem.eql(u8, path, "/opt/rocm/lib/libhsa-runtime64.so.1")) return dummy_img;
+                return good_img;
+            }
+            fn close(_: plugin_boundary.Image) void {
+                closed += 1;
+            }
+            fn bind(img: plugin_boundary.Image) Error!HsaRuntime {
+                if (@intFromPtr(img.handle.?) == 0x1000) {
+                    return fail(Error.BackendUnavailable, "ROCr HSA missing symbol {s}", .{"hsa_init"});
+                }
+                return undefined;
+            }
+        };
+        State.closed = 0;
+        const opened = try openLiveRuntimeFromOps(&paths, State.open, State.close, State.bind);
+        try t.expectEqual(@as(usize, 1), State.closed);
+        try t.expectEqual(@as(usize, 0x2000), @intFromPtr(opened.image.handle.?));
+    }
 }

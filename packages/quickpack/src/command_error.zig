@@ -563,6 +563,11 @@ const rows = [_]Row{
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
     },
     .{
+        .names = &.{"UnconfirmedLockEntries"},
+        .what = "quickpack.lock has entries that nothing confirms, and this command does not compare them",
+        .next = &.{.{ .id = .install }},
+    },
+    .{
         .names = &.{ "PackageNotInstalled", "StoreMismatch" },
         .what = "the installed packages are not those of quickpack.lock",
         .next = &.{.{ .id = .install }},
@@ -696,6 +701,11 @@ const rows = [_]Row{
         .names = &.{"NotOnDefaultBranch"},
         .what = "the commit is not the newest one of the default branch",
         .tip = "switch to that branch, then pull or push",
+    },
+    .{
+        .names = &.{"RemoteQueryFailed"},
+        .what = "git could not read the remote",
+        .tip = "check the network, the name of the remote and your access to it, then run the command again",
     },
     .{
         .names = &.{"GhNotAvailable"},

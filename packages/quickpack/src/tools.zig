@@ -2269,6 +2269,51 @@ pub fn runVoid(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) E
     res.deinit(allocator);
 }
 
+test "QPK-TOOL-1 lists each row that gives its exit code to the caller" {
+    // The row in tools/zigcheck/rows/qpk.zig names the same rows.
+    const listed = [_]Purpose{ .github_api, .registry_api, .git_publish, .git_publish_remote, .gh_release, .tar_create, .openssl_sign, .ssh_keygen_sign, .ssh_keygen_verify, .xcode_select, .runner_script, .runner_argv };
+    for (std.enums.values(Purpose)) |purpose| {
+        errdefer std.debug.print("{t}\n", .{purpose});
+        try std.testing.expectEqual(SPEC_TABLE.get(purpose).return_nonzero_status, std.mem.indexOfScalar(Purpose, &listed, purpose) != null);
+    }
+}
+
+pub fn exitedZero(res: RunResult) bool {
+    return res.status == .exited and res.status.exited == 0;
+}
+
+/// Runs a program that must succeed. If it does not, prints the line `what`, how the program ended and what it
+/// said, and returns `Error.Exited`. `what` says what failed, with its `qpk ...:` prefix.
+pub fn runRequired(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args, comptime what: []const u8, what_args: anytype) Error!RunResult {
+    var res = try run(allocator, io, purpose, args);
+    if (exitedZero(res)) return res;
+    defer res.deinit(allocator);
+    try printRunFailure(allocator, purpose, res, what, what_args);
+    return Error.Exited;
+}
+
+/// Runs a program whose exit code 1 is the answer "no": null then. Exit code 0 gives the result. Any other end
+/// fails as in `runRequired`.
+pub fn runProbe(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args, comptime what: []const u8, what_args: anytype) Error!?RunResult {
+    var res = try run(allocator, io, purpose, args);
+    if (exitedZero(res)) return res;
+    defer res.deinit(allocator);
+    if (res.status == .exited and res.status.exited == 1) return null;
+    try printRunFailure(allocator, purpose, res, what, what_args);
+    return Error.Exited;
+}
+
+/// Prints `what`, how the program ended, and its stderr, or its stdout if the stderr is empty: some programs give
+/// the reason there. Each goes through the address owner. A probe calls it for an end that is no answer.
+pub fn printRunFailure(allocator: Allocator, purpose: Purpose, res: RunResult, comptime what: []const u8, what_args: anytype) Allocator.Error!void {
+    const line = try std.fmt.allocPrint(allocator, what, what_args);
+    defer allocator.free(line);
+    std.debug.print("{f}\n", .{address.WithoutLogins{ .text = line }});
+    var said: StderrTail = .{};
+    said.append(if (std.mem.trim(u8, res.stderr, " \t\r\n").len > 0) res.stderr else res.stdout);
+    printFailureStderr(SPEC_TABLE.get(purpose).tool, &said, res.status);
+}
+
 test "error-path: spawnAndRun" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -2425,5 +2470,39 @@ test "error-path: isToolAvailable" {
             _ = try isToolAvailable(a, .ssh_keygen_verify, .{ .path_override = "/nonexistent:/bin:/usr/bin" });
         }
     }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: runRequired, runProbe" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(repo);
+    const env: EnvLookup = .{ .path_override = "/usr/bin:/bin" };
+    var made = try runRequired(gpa, io, .git_publish, .{ .git_dir = repo, .git_args = &.{ "init", "-q" }, .env_lookup = env }, "qpk: git init in {s} failed", .{repo});
+    made.deinit(gpa);
+    const runs = try qsgate.run(struct {
+        fn expectExited(got: anytype) !void {
+            if (got) |_| return error.TestUnexpectedResult else |err| {
+                if (err == Error.OutOfMemory) return err;
+                try std.testing.expectEqual(Error.Exited, err);
+            }
+        }
+
+        fn body(a: Allocator, io_arg: std.Io, dir: []const u8, lookup: EnvLookup) !void {
+            var yes = try runRequired(a, io_arg, .git_publish, .{ .git_dir = dir, .git_args = &.{ "rev-parse", "--git-dir" }, .env_lookup = lookup }, "qpk: git rev-parse in {s} failed", .{dir});
+            defer yes.deinit(a);
+            try std.testing.expect(yes.stdout.len > 0);
+            var found = (try runProbe(a, io_arg, .git_publish, .{ .git_dir = dir, .git_args = &.{ "rev-parse", "--git-dir" }, .env_lookup = lookup }, "qpk: {s}", .{dir})) orelse return error.TestUnexpectedResult;
+            defer found.deinit(a);
+            try std.testing.expectEqualStrings(yes.stdout, found.stdout);
+            try std.testing.expect((try runProbe(a, io_arg, .git_publish, .{ .git_dir = dir, .git_args = &.{ "rev-parse", "--verify", "--quiet", "refs/heads/none" }, .env_lookup = lookup }, "qpk: {s}", .{dir})) == null);
+            try expectExited(runProbe(a, io_arg, .git_publish, .{ .git_dir = dir, .git_args = &.{ "rev-parse", "--verify", "refs/heads/none" }, .env_lookup = lookup }, "qpk: no branch in {s}", .{dir}));
+            try expectExited(runRequired(a, io_arg, .git_publish, .{ .git_dir = dir, .git_args = &.{ "rev-parse", "--verify", "--quiet", "refs/heads/none" }, .env_lookup = lookup }, "qpk: no branch in {s}", .{dir}));
+        }
+    }.body, .{ io, repo, env });
     try std.testing.expect(runs >= 2);
 }

@@ -2254,6 +2254,24 @@ fn selectTargetLockSection(
     return .{ .entries = sec.entries.items, .section_key = sec.key, .target_os = sec.os };
 }
 
+/// Notices and citations are published, so the commands that write them refuse a lock section that nothing confirms.
+fn refuseUnprovenSection(
+    ctx: *Ctx,
+    gen: *const activation.Generation,
+    lf: *const manifest.Lockfile,
+    section_key: ?[]const u8,
+    cmd: []const u8,
+) !void {
+    var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena.deinit();
+    const sec = if (section_key) |key| lf.findSection(key) else null;
+    if (try fetcher.keptEntriesProven(arena.allocator(), ctx.io, gen, lf, sec, ctx.cli_env.toolEnv())) return;
+    std.debug.print("{s}: qpk cannot confirm the entries of {s}, so it writes nothing from them; run {f} first, which compares them\n", .{
+        cmd, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}),
+    });
+    return error.UnconfirmedLockEntries;
+}
+
 fn printDigestMismatch(cmd: []const u8, e: *const manifest.LockEntry, mm: fetcher.DigestMismatch) void {
     if (mm.section) |sk| {
         std.debug.print("{s}: FAIL {s}: installed package does not match locked digest for section {s} (expected {s}, got {s}{s})\n", .{
@@ -2387,6 +2405,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         "qpk licenses",
         true,
     );
+    if (write_notices) try refuseUnprovenSection(ctx, &gen, &lf, sel.section_key, "qpk licenses");
     const entries = sel.entries;
     var opened_st = try store.Store.openOptional(allocator, ".", .live);
     defer opened_st.deinit(allocator);
@@ -2487,6 +2506,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         "qpk notices",
         true,
     );
+    try refuseUnprovenSection(ctx, &gen, &lf, sel.section_key, "qpk notices");
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
@@ -2571,6 +2591,7 @@ fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         "qpk citations",
         true,
     );
+    try refuseUnprovenSection(ctx, &gen, &lf, sel.section_key, "qpk citations");
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
@@ -2633,43 +2654,14 @@ fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 }
 
-fn runPublishGit(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    base_env: *const std.process.Environ.Map,
-    dir: []const u8,
-    extra_args: []const []const u8,
-    stdout_cap: usize,
-) !tools.RunResult {
-    return tools.run(allocator, io, .git_publish, .{
+/// The arguments of a `.git_publish` run in `dir`, with `stdin_data` on its stdin.
+fn publishGitArgs(base_env: *const std.process.Environ.Map, dir: []const u8, git_args: []const []const u8, stdout_cap: usize, stdin_data: ?[]const u8) tools.Args {
+    return .{
         .git_dir = dir,
-        .git_args = extra_args,
+        .git_args = git_args,
+        .stdin_data = stdin_data,
         .stdout_cap_override = stdout_cap,
         .env_lookup = tools.EnvLookup.fromEnvironMap(base_env),
-    });
-}
-
-fn runPublishGitWithStdin(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    base_env: *const std.process.Environ.Map,
-    dir: []const u8,
-    extra_args: []const []const u8,
-    stdin_bytes: []const u8,
-) !tools.RunResult {
-    return tools.run(allocator, io, .git_publish, .{
-        .git_dir = dir,
-        .git_args = extra_args,
-        .stdin_data = stdin_bytes,
-        .stdout_cap_override = 64 * 1024,
-        .env_lookup = tools.EnvLookup.fromEnvironMap(base_env),
-    });
-}
-
-fn gitRunSucceeded(res: tools.RunResult) bool {
-    return switch (res.status) {
-        .exited => |code| code == 0,
-        else => false,
     };
 }
 
@@ -2685,9 +2677,9 @@ fn hasLocalGitConfig(
     repo_dir: []const u8,
     key: []const u8,
 ) bool {
-    var res = runPublishGit(allocator, io, env_map, repo_dir, &.{ "config", "--local", "--get", key }, 256) catch return false;
+    var res = tools.run(allocator, io, .git_publish, publishGitArgs(env_map, repo_dir, &.{ "config", "--local", "--get", key }, 256, null)) catch return false;
     defer res.deinit(allocator);
-    return gitRunSucceeded(res) and std.mem.trim(u8, res.stdout, " \t\r\n").len > 0;
+    return tools.exitedZero(res) and std.mem.trim(u8, res.stdout, " \t\r\n").len > 0;
 }
 
 /// Resolves the sanitized tagger identity line (`Name <email> epoch tz`) through git itself
@@ -2709,11 +2701,12 @@ fn resolvePublishTaggerIdent(
     }
     try args.appendSlice(allocator, &.{ "var", "GIT_COMMITTER_IDENT" });
 
-    var res = try runPublishGit(allocator, io, env_map, repo_dir, args.items, 4096);
+    var res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, repo_dir, args.items, 4096, null), "qpk publish: git var GIT_COMMITTER_IDENT failed", .{}) catch |err|
+        return if (err == tools.Error.Exited) error.CommandFailed else err;
     defer res.deinit(allocator);
     const ident = stripSingleTrailingNewline(res.stdout);
-    if (!gitRunSucceeded(res) or ident.len == 0) {
-        std.debug.print("qpk publish: git var GIT_COMMITTER_IDENT failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
+    if (ident.len == 0) {
+        std.debug.print("qpk publish: git var GIT_COMMITTER_IDENT printed no identity\n", .{});
         return error.CommandFailed;
     }
     return allocator.dupe(u8, ident);
@@ -2736,12 +2729,9 @@ fn createAnnotatedTagObject(
     );
     defer allocator.free(payload);
 
-    var res = try runPublishGitWithStdin(allocator, io, env_map, repo_dir, &.{"mktag"}, payload);
+    var res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, repo_dir, &.{"mktag"}, 64 * 1024, payload), "qpk publish: git mktag failed for package '{s}' (tag '{s}')", .{ pkg_name, git_tag }) catch |err|
+        return if (err == tools.Error.Exited) error.CommandFailed else err;
     defer res.deinit(allocator);
-    if (!gitRunSucceeded(res)) {
-        std.debug.print("qpk publish: git mktag failed for package '{s}' (tag '{s}'): {s}\n", .{ pkg_name, git_tag, std.mem.trim(u8, res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
     const oid = std.mem.trim(u8, res.stdout, " \t\r\n");
     if (!manifest.isFullCommitSha(oid)) {
         std.debug.print("qpk publish: git mktag returned invalid OID '{s}' for package '{s}' (tag '{s}')\n", .{ oid, pkg_name, git_tag });
@@ -2785,10 +2775,10 @@ fn runPublishRefTransaction(
     };
     try tx_buf.appendSlice(allocator, end_cmd);
 
-    var res = try runPublishGitWithStdin(allocator, io, env_map, repo_dir, &.{ "update-ref", "--stdin" }, tx_buf.items);
+    var res = try tools.run(allocator, io, .git_publish, publishGitArgs(env_map, repo_dir, &.{ "update-ref", "--stdin" }, 64 * 1024, tx_buf.items));
     defer res.deinit(allocator);
 
-    if (!gitRunSucceeded(res)) {
+    if (!tools.exitedZero(res)) {
         const err_msg = std.mem.trim(u8, res.stderr, " \t\r\n");
         var matched: ?RefTxEntry = null;
         for (entries) |entry| {
@@ -2833,7 +2823,7 @@ fn rollbackCreatedTags(
         tx_buf.appendSlice(allocator, line) catch return;
     }
     tx_buf.appendSlice(allocator, "prepare\ncommit\n") catch return;
-    var res = runPublishGitWithStdin(allocator, io, env_map, repo_dir, &.{ "update-ref", "--stdin" }, tx_buf.items) catch null;
+    var res = tools.run(allocator, io, .git_publish, publishGitArgs(env_map, repo_dir, &.{ "update-ref", "--stdin" }, 64 * 1024, tx_buf.items)) catch null;
     if (res) |*r| r.deinit(allocator);
 }
 
@@ -2942,6 +2932,10 @@ fn validatePublishPackage(
             .tag = null,
         };
     }
+    if (m.package_kind_text == null) std.debug.print(
+        "qpk publish: warning: '{s}' names no kind, so a project that needs it under `libs:` can get it twice; write `kind: kernel` under `package:` in {s} to keep its place under `kernels:`, or the kind that it is\n",
+        .{ m.name, manifest.MANIFEST_FILE },
+    );
 
     for (m.deps.items) |*dep| {
         if (fetcher.releaseInputError(allocator, dep)) |why| {
@@ -3460,35 +3454,31 @@ fn resolvePublishWorktree(
     io: std.Io,
     env_map: *const std.process.Environ.Map,
 ) !PublishWorktree {
-    var inside_res = runPublishGit(allocator, io, env_map, ".", &.{ "rev-parse", "--is-inside-work-tree" }, 64) catch |err| {
-        std.debug.print("qpk publish: failed to inspect git worktree ({s})\n", .{@errorName(err)});
+    var inside_res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, ".", &.{ "rev-parse", "--is-inside-work-tree" }, 64, null), "qpk publish: git cannot read the current directory", .{}) catch |err| {
+        if (err != tools.Error.Exited) std.debug.print("qpk publish: failed to inspect git worktree ({s})\n", .{@errorName(err)});
         return error.CommandFailed;
     };
     defer inside_res.deinit(allocator);
-    if (!gitRunSucceeded(inside_res) or !std.mem.eql(u8, stripSingleTrailingNewline(inside_res.stdout), "true")) {
+    if (!std.mem.eql(u8, stripSingleTrailingNewline(inside_res.stdout), "true")) {
         std.debug.print("qpk publish: current directory is not inside a git worktree\n", .{});
         return error.CommandFailed;
     }
 
-    var pref_res = runPublishGit(allocator, io, env_map, ".", &.{ "rev-parse", "--show-prefix" }, 4096) catch |err| {
-        std.debug.print("qpk publish: failed to inspect worktree prefix ({s})\n", .{@errorName(err)});
+    var pref_res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, ".", &.{ "rev-parse", "--show-prefix" }, 4096, null), "qpk publish: git cannot read the folder of the current directory in its worktree", .{}) catch |err| {
+        if (err != tools.Error.Exited) std.debug.print("qpk publish: failed to inspect worktree prefix ({s})\n", .{@errorName(err)});
         return error.CommandFailed;
     };
     defer pref_res.deinit(allocator);
-    if (!gitRunSucceeded(pref_res) or stripSingleTrailingNewline(pref_res.stdout).len != 0) {
+    if (stripSingleTrailingNewline(pref_res.stdout).len != 0) {
         std.debug.print("qpk publish: must run from the top of the git worktree (subdirectory refused)\n", .{});
         return error.CommandFailed;
     }
 
-    var top_res = runPublishGit(allocator, io, env_map, ".", &.{ "rev-parse", "--show-toplevel" }, 4096) catch |err| {
-        std.debug.print("qpk publish: failed to resolve worktree top ({s})\n", .{@errorName(err)});
+    var top_res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, ".", &.{ "rev-parse", "--show-toplevel" }, 4096, null), "qpk publish: cannot resolve git worktree top", .{}) catch |err| {
+        if (err != tools.Error.Exited) std.debug.print("qpk publish: failed to resolve worktree top ({s})\n", .{@errorName(err)});
         return error.CommandFailed;
     };
     defer top_res.deinit(allocator);
-    if (!gitRunSucceeded(top_res)) {
-        std.debug.print("qpk publish: cannot resolve git worktree top: {s}\n", .{std.mem.trim(u8, top_res.stderr, " \t\r\n")});
-        return error.CommandFailed;
-    }
     const top_val = stripSingleTrailingNewline(top_res.stdout);
     if (top_val.len == 0) {
         std.debug.print("qpk publish: empty git worktree top\n", .{});
@@ -3497,15 +3487,11 @@ fn resolvePublishWorktree(
     const top = try allocator.dupe(u8, top_val);
     errdefer allocator.free(top);
 
-    var sha_res = runPublishGit(allocator, io, env_map, top, &.{ "rev-parse", "--verify", "HEAD^{commit}" }, 256) catch |err| {
-        std.debug.print("qpk publish: failed to resolve HEAD commit ({s})\n", .{@errorName(err)});
+    var sha_res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, top, &.{ "rev-parse", "--verify", "HEAD^{commit}" }, 256, null), "qpk publish: cannot resolve HEAD commit", .{}) catch |err| {
+        if (err != tools.Error.Exited) std.debug.print("qpk publish: failed to resolve HEAD commit ({s})\n", .{@errorName(err)});
         return error.CommandFailed;
     };
     defer sha_res.deinit(allocator);
-    if (!gitRunSucceeded(sha_res)) {
-        std.debug.print("qpk publish: cannot resolve HEAD commit: {s}\n", .{std.mem.trim(u8, sha_res.stderr, " \t\r\n")});
-        return error.CommandFailed;
-    }
     const head_val = stripSingleTrailingNewline(sha_res.stdout);
     if (!manifest.isFullCommitSha(head_val)) {
         std.debug.print("qpk publish: invalid HEAD commit SHA '{s}'\n", .{head_val});
@@ -4014,10 +4000,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     for (packages.items) |*p| {
         const peeled_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}^{{commit}}", .{p.tag});
         defer allocator.free(peeled_ref);
-        var peeled = try runPublishGit(allocator, io, env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", peeled_ref }, 256);
-        defer peeled.deinit(allocator);
-        if (gitRunSucceeded(peeled)) {
-            const sha = std.mem.trim(u8, peeled.stdout, " \t\r\n");
+        var peeled = try tools.runProbe(allocator, io, .git_publish, publishGitArgs(env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", peeled_ref }, 256, null), "qpk publish: cannot read tag '{s}'", .{p.tag});
+        defer if (peeled) |*r| r.deinit(allocator);
+        if (peeled) |found| {
+            const sha = std.mem.trim(u8, found.stdout, " \t\r\n");
             if (std.mem.eql(u8, sha, wt.head)) {
                 p.skip_existing = true;
             } else {
@@ -4026,9 +4012,9 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         } else {
             const raw_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{p.tag});
             defer allocator.free(raw_ref);
-            var exists = try runPublishGit(allocator, io, env_map, wt.top, &.{ "show-ref", "--verify", "--quiet", raw_ref }, 256);
-            defer exists.deinit(allocator);
-            if (gitRunSucceeded(exists)) {
+            var exists = try tools.runProbe(allocator, io, .git_publish, publishGitArgs(env_map, wt.top, &.{ "show-ref", "--verify", "--quiet", raw_ref }, 256, null), "qpk publish: cannot read tag '{s}'", .{p.tag});
+            if (exists) |*r| {
+                r.deinit(allocator);
                 std.debug.print("error: tag {s} already exists but does not point to a commit\n", .{p.tag});
             }
         }
@@ -4085,14 +4071,14 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     for (tx_entries.items) |entry| {
         const tag_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}^{{commit}}", .{entry.tag});
         defer allocator.free(tag_ref);
-        var verify_res = runPublishGit(allocator, io, env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", tag_ref }, 256) catch {
+        var verify_res = tools.runRequired(allocator, io, .git_publish, publishGitArgs(env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", tag_ref }, 256, null), "qpk publish: cannot read the created tag '{s}'", .{entry.tag}) catch |err| {
             rollbackCreatedTags(allocator, io, env_map, wt.top, tx_entries.items);
-            std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ entry.tag, wt.head });
+            if (err != tools.Error.Exited) std.debug.print("qpk publish: cannot read the created tag '{s}' ({s})\n", .{ entry.tag, @errorName(err) });
             return error.CommandFailed;
         };
         defer verify_res.deinit(allocator);
         const tagged_sha = std.mem.trim(u8, verify_res.stdout, " \t\r\n");
-        if (!gitRunSucceeded(verify_res) or !std.mem.eql(u8, tagged_sha, wt.head)) {
+        if (!std.mem.eql(u8, tagged_sha, wt.head)) {
             rollbackCreatedTags(allocator, io, env_map, wt.top, tx_entries.items);
             std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ entry.tag, wt.head });
             return error.CommandFailed;

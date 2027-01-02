@@ -25,30 +25,71 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export QUICKPACK_HOME="$tmp/qpk-home"
 
-# Deterministic declared device profile so the test works on both macOS and
-# CPU-only Linux without depending on host GPU hardware.
-cat > "$tmp/device.yaml" <<'EOF'
-device_id: apple-m4
-name: Apple M4
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple9
-endpoints: [metal, cpu]
-EOF
+# Every test uses the endpoint cpu, which every computer has, and engines that use no GPU (#2479).
+unset QUICKDEVICE_FILE
 
 mkdir -p "$tmp/empty"
+
+# An engine that declares its options but cannot run a model, and a project with a package of it that has one recipe.
+sig_cc="${CC:-cc}"
+cat > "$tmp/engine.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+size_t qs_engine_options_schema_v1(uint8_t *out, size_t cap) {
+  static const char list[] =
+      "{\"schema\":1,\"options\":[{\"name\":\"prefill_chunk\",\"type\":\"integer\","
+      "\"default\":512,\"min\":1,\"help\":\"Prompt tokens per chunk.\"},"
+      "{\"name\":\"cache\",\"type\":\"size\",\"default\":\"1K\",\"help\":\"Newer type.\"}]}";
+  if (out && cap >= sizeof(list) - 1) memcpy(out, list, sizeof(list) - 1);
+  return sizeof(list) - 1;
+}
+EOF
+"$sig_cc" -shared -fPIC "$tmp/engine.c" -o "$tmp/libengine.so"
+
+# make_package <folder>: the engine as a package without recipes.
+make_package() {
+  mkdir -p "$1/lib"
+  cp "$tmp/libengine.so" "$1/lib/libengine.so"
+  cat > "$1/quickpack.yaml" <<'YAML'
+package:
+  name: demo
+  version: 0.1.0
+  kind: model
+entrypoints:
+  cpu:
+    library: lib/libengine.so
+    symbol: qs_engine_plugin_init_v2
+YAML
+}
+
+# add_recipe <folder>: the recipe cpu/default for that package.
+add_recipe() {
+  mkdir -p "$1/recipes/cpu"
+  cat > "$1/recipes/cpu/default.yaml" <<'YAML'
+recipe:
+  schema: 2
+  description: "Demo default"
+target:
+  endpoint: cpu
+serve:
+  context: 4096
+YAML
+}
+
+stdio_proj="$tmp/stdio_proj"
+make_package "$stdio_proj/.quickpack/models/demo"
+add_recipe "$stdio_proj/.quickpack/models/demo"
 
 # Test 1: stderr redirected to a regular file must preserve the startup line
 # (naming device, backend, and recipe) followed by the later error output.
 err_file="$tmp/stderr.log"
 set +e
 (
-  cd "$tmp/empty"
+  cd "$stdio_proj"
   env -u QPK_DEVICE -u QSRV_RECIPE \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
-    "$qsrv_bin" --engine builtin --model "$tmp/nonexistent-model" \
+    QUICKSILVER_ENDPOINT=cpu \
+    "$qsrv_bin" --engine demo --model "$tmp/nonexistent-model" \
     >"$tmp/stdout.log" 2>"$err_file"
 )
 rc=$?
@@ -65,13 +106,13 @@ if ! grep -Fq "qsrv: device " "$err_file"; then
   exit 1
 fi
 
-if ! grep -Fq "backend metal" "$err_file"; then
+if ! grep -Fq "backend cpu" "$err_file"; then
   echo "FAIL test 1: backend missing from startup line in redirected stderr file:" >&2
   cat "$err_file" >&2
   exit 1
 fi
 
-if ! grep -Fq "metal/default" "$err_file"; then
+if ! grep -Fq "cpu/default" "$err_file"; then
   echo "FAIL test 1: recipe name missing from startup line in redirected stderr file:" >&2
   cat "$err_file" >&2
   exit 1
@@ -94,11 +135,10 @@ sentinel="SENTINEL_EXISTING_CONTENT_LINE_1075"
 printf '%s\n' "$sentinel" > "$out_file"
 
 (
-  cd "$tmp/empty"
+  cd "$stdio_proj"
   env -u QPK_DEVICE -u QSRV_RECIPE \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
-    "$qsrv_bin" recipe show --engine builtin \
+    QUICKSILVER_ENDPOINT=cpu \
+    "$qsrv_bin" recipe show --engine demo \
     >>"$out_file" 2>"$tmp/recipe-show.err"
 )
 
@@ -109,7 +149,7 @@ if [ "$first_line" != "$sentinel" ]; then
   exit 1
 fi
 
-if ! grep -Fq "metal/default" "$out_file"; then
+if ! grep -Fq "cpu/default" "$out_file"; then
   echo "FAIL test 2: appended recipe show output missing from $out_file:" >&2
   cat "$out_file" >&2
   exit 1
@@ -121,12 +161,11 @@ echo "PASS test 2: qsrv recipe show >> existing file preserved pre-existing cont
 shared_file="$tmp/shared-stdout.log"
 shared_first="SHARED_FD_FIRST_LINE_1075"
 (
-  cd "$tmp/empty"
+  cd "$stdio_proj"
   printf '%s\n' "$shared_first"
   env -u QPK_DEVICE -u QSRV_RECIPE \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
-    "$qsrv_bin" recipe show --engine builtin
+    QUICKSILVER_ENDPOINT=cpu \
+    "$qsrv_bin" recipe show --engine demo
 ) >"$shared_file" 2>"$tmp/shared-stdout.err"
 
 shared_line1="$(head -n 1 "$shared_file")"
@@ -136,7 +175,7 @@ if [ "$shared_line1" != "$shared_first" ]; then
   exit 1
 fi
 
-shared_recipe_line="$(grep -n -m1 "metal/default" "$shared_file" | cut -d: -f1)"
+shared_recipe_line="$(grep -n -m1 "cpu/default" "$shared_file" | cut -d: -f1)"
 if [ -z "$shared_recipe_line" ] || [ "$shared_recipe_line" -le 1 ]; then
   echo "FAIL test 3: recipe show output missing or not after line 1 (line=$shared_recipe_line):" >&2
   cat "$shared_file" >&2
@@ -147,7 +186,6 @@ echo "PASS test 3: shared redirected stdout kept first command (line 1) followed
 # Test 4 (#1618): a qsrv process holding an in-flight request receives SIGINT twice;
 # the first SIGINT starts graceful drain (process stays alive while the held request
 # has not finished) and the second SIGINT forces immediate exit with code 130.
-sig_cc="${CC:-cc}"
 if command -v "$sig_cc" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   sig_dir="$tmp/sig1618"
   mkdir -p "$sig_dir/model"
@@ -239,8 +277,7 @@ EOF
   (
     cd "$tmp/empty"
     exec env -u QPK_DEVICE -u QSRV_RECIPE \
-      QUICKDEVICE_FILE="$tmp/device.yaml" \
-      QUICKSILVER_ENDPOINT=metal \
+      QUICKSILVER_ENDPOINT=cpu \
       "$qsrv_bin" --engine "$sig_lib" --model "$sig_dir/model" --host 127.0.0.1 --port 0
   ) >"$sig_dir/qsrv.out" 2>"$sig_err" &
   qsrv_pid=$!
@@ -347,27 +384,11 @@ fi
 
 # Test 5 (#1656): an engine that declares its options. `recipe help` lists them,
 # and a wrong option stops qsrv before it opens the tokenizer.
-cat > "$tmp/engine.c" <<'EOF'
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-size_t qs_engine_options_schema_v1(uint8_t *out, size_t cap) {
-  static const char list[] =
-      "{\"schema\":1,\"options\":[{\"name\":\"prefill_chunk\",\"type\":\"integer\","
-      "\"default\":512,\"min\":1,\"help\":\"Prompt tokens per chunk.\"},"
-      "{\"name\":\"cache\",\"type\":\"size\",\"default\":\"1K\",\"help\":\"Newer type.\"}]}";
-  if (out && cap >= sizeof(list) - 1) memcpy(out, list, sizeof(list) - 1);
-  return sizeof(list) - 1;
-}
-EOF
-"$sig_cc" -shared -fPIC "$tmp/engine.c" -o "$tmp/libengine.so"
-
 run_with_engine() {
   (
     cd "$tmp/empty"
     env -u QPK_DEVICE -u QSRV_RECIPE \
-      QUICKDEVICE_FILE="$tmp/device.yaml" \
-      QUICKSILVER_ENDPOINT=metal \
+      QUICKSILVER_ENDPOINT=cpu \
       "$qsrv_bin" "$@"
   ) >"$tmp/engine.log" 2>&1
 }
@@ -424,25 +445,13 @@ echo "PASS test 6: qsrv --version / -V / version prints '$ver_out'"
 # keeps `recipe show --json` stdout valid JSON, and falls silent once recipes/ is present.
 pkg_proj="$tmp/pkg_no_recipes_proj"
 pkg_eng="$pkg_proj/.quickpack/models/demo"
-mkdir -p "$pkg_eng/lib"
-cp "$tmp/libengine.so" "$pkg_eng/lib/libengine.so"
-cat > "$pkg_eng/quickpack.yaml" <<'YAML'
-package:
-  name: demo
-  version: 0.1.0
-  kind: model
-entrypoints:
-  metal:
-    library: lib/libengine.so
-    symbol: qs_engine_plugin_init_v2
-YAML
+make_package "$pkg_eng"
 
 t7_err="$tmp/t7-serve.err"
 (
   cd "$pkg_proj"
   env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" --engine demo --model "$tmp/nonexistent-model" \
     --host 127.0.0.1 --port 0 \
     >"$tmp/t7-serve.out" 2>"$t7_err"
@@ -463,8 +472,7 @@ t7_json_err="$tmp/t7-show.err"
 (
   cd "$pkg_proj"
   env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" recipe show --json --engine demo \
     >"$t7_json" 2>"$t7_json_err"
 )
@@ -475,23 +483,13 @@ if ! grep -Fq "contains no recipes; using engine defaults" "$t7_json_err"; then
   exit 1
 fi
 
-mkdir -p "$pkg_eng/recipes/metal"
-cat > "$pkg_eng/recipes/metal/default.yaml" <<'YAML'
-recipe:
-  schema: 2
-  description: "Demo default"
-target:
-  vendor: apple
-serve:
-  context: 4096
-YAML
+add_recipe "$pkg_eng"
 
 t7_with_err="$tmp/t7-with-recipes.err"
 (
   cd "$pkg_proj"
   env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" --engine demo --model "$tmp/nonexistent-model" \
     --host 127.0.0.1 --port 0 \
     >"$tmp/t7-with-recipes.out" 2>"$t7_with_err"
@@ -574,8 +572,7 @@ t9_run() {
     cd "$dir"
     env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB -u QUICKPACK_HOME \
       HOME="$t9_home" \
-      QUICKDEVICE_FILE="$tmp/device.yaml" \
-      QUICKSILVER_ENDPOINT=metal \
+      QUICKSILVER_ENDPOINT=cpu \
       "$qsrv_bin" "$@"
   ) >"$tmp/t9.out" 2>"$tmp/t9.err"
 }
@@ -605,7 +602,7 @@ t9_rc=0
 (
   cd "$tmp/empty"
   env -u QPK_DEVICE -u QSRV_RECIPE HOME="$t9_home" QUICKPACK_HOME=relative/home \
-    QUICKDEVICE_FILE="$tmp/device.yaml" QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" recipe show
 ) >"$tmp/t9.out" 2>"$tmp/t9.err" || t9_rc=$?
 [ "$t9_rc" -eq 1 ] || t9_fail "a relative QUICKPACK_HOME gives rc=$t9_rc, not 1"
@@ -623,8 +620,7 @@ chmod 600 "$t10_key"
 (
   cd "$tmp/empty"
   exec env -u QPK_DEVICE -u QSRV_RECIPE \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" --engine "$sig_lib" --model "$sig_dir/model" --host 127.0.0.1 --port 0 --api-key-file "$t10_key"
 ) >"$t10_out" 2>"$t10_err" &
 t10_pid=$!
@@ -710,8 +706,7 @@ t10_rc=0
 (
   cd "$tmp/empty"
   env -u QPK_DEVICE -u QSRV_RECIPE \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" --engine "$sig_lib" --model "$sig_dir/model" --host 127.0.0.1 --port 0 --api-key-file "$t10_key"
 ) >"$t10_out" 2>"$t10_err" || t10_rc=$?
 if [ "$t10_rc" -ne 1 ]; then
@@ -752,8 +747,7 @@ t11_rc=0
   cd "$tmp/empty"
   env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
     HOME="$tmp/empty" \
-    QUICKDEVICE_FILE="$tmp/device.yaml" \
-    QUICKSILVER_ENDPOINT=metal \
+    QUICKSILVER_ENDPOINT=cpu \
     "$qsrv_bin" --variant hint8 --model "$tmp/nonexistent-model"
 ) >"$tmp/t11.out" 2>"$tmp/t11.err" || t11_rc=$?
 if [ "$t11_rc" -ne 1 ] || ! grep -Fq "variant 'hint8' not found: no engine package was found" "$tmp/t11.err" ||

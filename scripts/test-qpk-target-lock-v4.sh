@@ -776,7 +776,8 @@ YAML
 )
 
 # T13b: package with DIFFERENT digests per section is checked against the target's digest:
-# metal passes (matching installed digest & naming cuda uncovered), cuda fails with HashMismatch.
+# metal passes (matching installed digest & naming cuda uncovered), cuda fails with HashMismatch,
+# and notices refuses the edited cuda section with UnconfirmedLockEntries.
 mkdir -p "$work/t13b-digest-per-section"
 cat > "$work/t13b-digest-per-section/quickpack.yaml" <<YAML
 package:
@@ -822,13 +823,15 @@ PY
   "$qpk" scan --device "$work/profiles/apple9.yaml" .quickpack >"$work/cmd.log" 2>&1
   grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
 
-  # Target cuda has a different digest -> all four refuse against the target's digest.
+  # Target cuda has a different digest -> licenses and scan refuse against the target's digest.
+  # The edit leaves the cuda section unconfirmed, and notices refuses that before it reads a digest.
   expect_fail "$qpk" licenses --device "$work/profiles/cuda-sm86.yaml"
   grep -Fq "HashMismatch" "$work/cmd.log"
   grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
   expect_fail "$qpk" notices --device "$work/profiles/cuda-sm86.yaml"
-  grep -Fq "HashMismatch" "$work/cmd.log"
-  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "checked section cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "qpk notices: qpk cannot confirm the entries of quickpack.lock" "$work/cmd.log"
+  test "$(tail -n 1 "$work/cmd.log")" = "error: UnconfirmedLockEntries"
   expect_fail "$qpk" scan --device "$work/profiles/cuda-sm86.yaml" .
   grep -Fq "HashMismatch" "$work/cmd.log"
   grep -Fq "cuda/linux/x86_64" "$work/cmd.log"

@@ -1208,9 +1208,16 @@ sys.exit(rc)
                 self.assertIn("the address of 'dep' holds a login", r.stderr)
                 self.assertNotIn(secret, r.stdout+r.stderr)
                 self.assertEqual(lock.read_text(), bad)
+        # Only the installed copy confirms an edited lock.
+        kept = installed.read_text()
         for command in (("notices",), ("citations",)):
             with self.subTest(command=command):
+                r = self.call(*command, reject=True)
+                self.assertTrue(r.stderr.endswith("\nerror: UnconfirmedLockEntries\n"), r.stderr[-600:])
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                installed.write_text(bad)
                 r = self.call(*command)
+                installed.write_text(kept)
                 self.assertIn(address, r.stdout)
                 self.assertNotIn(secret, r.stdout+r.stderr)
         for command in ("install", "lock"):
@@ -1282,6 +1289,32 @@ sys.exit(rc)
         profile = self.root/f"{endpoint}-{system}.yaml"
         profile.write_text(f"schema_version: 1\ndevice_id: test-{endpoint}\nvendor: nvidia\nos: {system}\narch: {arch}\nendpoints: [{endpoint}]\n")
         return profile
+
+    def test_notices_refuse_a_lock_that_nothing_confirms(self):
+        """Notices and citations are published, so they come only from a lock that qpk wrote."""
+        # `qpk licenses` checks the project too, so it needs a license of its own.
+        (self.project/"LICENSE").write_text(self.MIT)
+        self.call("install", self.git_package("dep", self.declared("  kind: lib\n", "dep")))
+        lock = self.project/"quickpack.lock"
+        good, address = lock.read_text(), "git+https://fixture.local/dep.git"
+        self.assertEqual(good.count(address), 1)
+        wrong = good.replace(address, "git+https://fixture.local/other.git")
+        lock.write_text(wrong)
+        written = (self.project/"THIRD_PARTY_NOTICES.md", self.project/"CITATIONS.md")
+        for args in (("notices",), ("notices", "--write"), ("citations",), ("citations", "--write"), ("licenses", "--write-notices")):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                self.assertIn("qpk cannot confirm the entries of quickpack.lock", r.stderr)
+                self.assertTrue(r.stderr.endswith("\nerror: UnconfirmedLockEntries\n"), r.stderr[-600:])
+                self.assertEqual(r.stdout, "")
+                self.assertFalse(any(path.exists() for path in written))
+        self.assertNotIn("cannot confirm", self.call("licenses").stderr)
+        self.assertEqual(lock.read_text(), wrong)
+        lock.write_text(good)
+        self.assertIn(address, self.call("notices").stdout)
+        self.call("citations", "--write")
+        self.call("licenses", "--write-notices")
+        self.assertTrue(all(path.exists() for path in written))
 
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
@@ -1751,6 +1784,65 @@ sys.exit(rc)
                     self.call("update", "dep")
                     self.call("install")
                     self.call("verify")
+
+    def test_approve_compares_a_commit_that_nothing_confirms(self):
+        """`approve` writes no lock, so it compares the commits it approves, as a full install does."""
+        self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD))
+        def git(*args):
+            ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+            return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+        git("branch", "-M", "main")
+        good = git("rev-parse", "HEAD")
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                 "    url: https://fixture.local/dep.git\n    rev: main\n")
+        self.call("lock")
+        (self.root/"dep/other.txt").write_text("another commit\n")
+        git("add", "-A")
+        git("commit", "-qm", "next")
+        lock = self.project/"quickpack.lock"
+        text = lock.read_text()
+        wrong = text.replace(good, git("rev-parse", "HEAD"))
+        lock.write_text(wrong)
+        unconfirmed = ("qpk approve: quickpack.lock has entries that qpk cannot confirm; run `qpk install` first, which compares them\n",
+                       "\nerror: UnconfirmedLockEntries\n")
+        # Named, it keeps the other entries, so it stops before the compare and says where the compare is.
+        for args in (["approve"], ["approve", "dep"], ["approve", "--update", "dep"]):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                if args == ["approve"]:
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                else:
+                    self.assertIn(unconfirmed[0], r.stderr)
+                    self.assertTrue(r.stderr.endswith(unconfirmed[1]), r.stderr[-600:])
+                self.assertNotIn("approved", r.stderr)
+                self.assertEqual(lock.read_text(), wrong)
+        # The step that the refusal prints compares the commits.
+        r = self.call("install", reject=True)
+        self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+        self.assertEqual(lock.read_text(), wrong)
+        # A new package is approved with the other entries as they are, so they must be confirmed.
+        self.package("extra", self.declared("  kind: lib\n", "extra", self.BUILD))
+        r = self.call("approve", "../extra", reject=True)
+        self.assertIn(unconfirmed[0], r.stderr)
+        self.assertTrue(r.stderr.endswith(unconfirmed[1]), r.stderr[-600:])
+        self.assertEqual(lock.read_text(), wrong)
+        # No refused run left a permit: the build of dep still asks for one.
+        lock.write_text(text)
+        r = self.call("install", reject=True)
+        self.assertTrue(r.stderr.endswith("\nerror: BuildApprovalRequired\n"), r.stderr[-600:])
+        r = self.call("approve")
+        self.assertIn("\nqpk: dep build ", r.stderr)
+        self.assertIn("\nqpk: approved the builds above.", r.stderr)
+        self.call("install")
+        # A right lock that nothing confirms: version 4 holds no proof. The printed `qpk install` confirms it.
+        v4 = re.sub(r"(?m)^ +(build_mode|built): .*\n", "", lock.read_text().replace("version: 5\n", "version: 4\n"))
+        v4 = re.sub(r"(?m)^( +)prepared_sha256: (.*)\n", r"\1sha256: \2\n\1prepared_sha256: \2\n", v4)
+        lock.write_text(v4)
+        r = self.call("approve", "../extra", reject=True)
+        self.assertIn(unconfirmed[0], r.stderr)
+        self.assertTrue(r.stderr.endswith(unconfirmed[1]), r.stderr[-600:])
+        self.call("install")
+        self.assertIn("approved extra", self.call("approve", "../extra").stderr)
 
     def test_install_accepts_the_files_of_another_umask(self):
         """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""

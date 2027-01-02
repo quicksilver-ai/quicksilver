@@ -77,34 +77,26 @@ pub fn signAndVerifyPemSums(
     log_prefix: []const u8,
     tool_env: tools.EnvLookup,
 ) PemSignError!void {
-    var sign_res = tools.run(a, io, .openssl_sign, .{
+    var sign_res = tools.runRequired(a, io, .openssl_sign, .{
         .tool_args = &.{ "dgst", "-sha256", "-sign", key_path, "-out", sig_path, sums_path },
         .env_lookup = tool_env,
-    }) catch |err| return switch (err) {
+    }, "{s}: failed to sign SHA256SUMS", .{log_prefix}) catch |err| return switch (err) {
         tools.Error.OutOfMemory => error.OutOfMemory,
         tools.Error.ToolNotFound => error.ToolNotFound,
         else => error.SignFailed,
     };
-    defer sign_res.deinit(a);
-    if (sign_res.status != .exited or sign_res.status.exited != 0) {
-        std.debug.print("{s}: failed to sign SHA256SUMS: {s}\n", .{ log_prefix, std.mem.trim(u8, sign_res.stderr, " \t\r\n") });
-        return error.SignFailed;
-    }
+    sign_res.deinit(a);
 
     if (release_pem_path) |pub_path| {
-        var ver_res = tools.run(a, io, .openssl_sign, .{
+        var ver_res = tools.runRequired(a, io, .openssl_sign, .{
             .tool_args = &.{ "dgst", "-sha256", "-verify", pub_path, "-signature", sig_path, sums_path },
             .env_lookup = tool_env,
-        }) catch |err| return switch (err) {
+        }, "{s}: SHA256SUMS.sig failed verification against release.pem", .{log_prefix}) catch |err| return switch (err) {
             tools.Error.OutOfMemory => error.OutOfMemory,
             tools.Error.ToolNotFound => error.ToolNotFound,
             else => error.VerifyFailed,
         };
-        defer ver_res.deinit(a);
-        if (ver_res.status != .exited or ver_res.status.exited != 0) {
-            std.debug.print("{s}: SHA256SUMS.sig failed verification against release.pem\n", .{log_prefix});
-            return error.VerifyFailed;
-        }
+        ver_res.deinit(a);
     }
 }
 
@@ -167,4 +159,31 @@ test "error-path: formatSha256SumsEntriesAlloc, signAndVerifyPemSums" {
         }
     }.body, .{ io, &entries });
     try std.testing.expect(runs > 0);
+}
+
+test "a failed openssl keeps the names SignFailed and VerifyFailed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = "x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.pem", .data = "not a key\n" });
+    const sums = try std.fmt.allocPrint(a, "{s}/SHA256SUMS", .{dir});
+    defer a.free(sums);
+    const sig = try std.fmt.allocPrint(a, "{s}/SHA256SUMS.sig", .{dir});
+    defer a.free(sig);
+    const bad = try std.fmt.allocPrint(a, "{s}/bad.pem", .{dir});
+    defer a.free(bad);
+    const key = try std.fmt.allocPrint(a, "{s}/key.pem", .{dir});
+    defer a.free(key);
+    const env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin" };
+
+    try std.testing.expectError(error.SignFailed, signAndVerifyPemSums(a, io, bad, sums, sig, null, "test", env));
+    var gen = try tools.run(a, io, .openssl_sign, .{ .tool_args = &.{ "genrsa", "-out", key, "2048" }, .env_lookup = env });
+    defer gen.deinit(a);
+    try std.testing.expect(tools.exitedZero(gen));
+    try signAndVerifyPemSums(a, io, key, sums, sig, null, "test", env);
+    try std.testing.expectError(error.VerifyFailed, signAndVerifyPemSums(a, io, key, sums, sig, bad, "test", env));
 }

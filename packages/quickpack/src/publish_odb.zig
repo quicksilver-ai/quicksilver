@@ -73,17 +73,16 @@ pub fn extractCommitTreeFromOdb(
     try std.Io.Dir.cwd().createDirPath(io, dest_dir);
     errdefer fsopen.deleteRelTreeBestEffort(allocator, dest_dir);
 
-    var ls_res = try tools.run(allocator, io, .git_publish, .{
+    var ls_res = tools.runRequired(allocator, io, .git_publish, .{
         .git_dir = repo_dir,
         .git_args = &.{ "ls-tree", "-r", "-z", commit_sha },
         .stdout_cap_override = 32 * 1024 * 1024,
         .env_lookup = env_lookup,
-    });
+    }, "qpk publish: git ls-tree failed for commit {s}", .{commit_sha}) catch |err| return switch (err) {
+        error.Exited => error.CommandFailed,
+        else => err,
+    };
     defer ls_res.deinit(allocator);
-    if (ls_res.status != .exited or ls_res.status.exited != 0) {
-        std.debug.print("qpk publish: git ls-tree failed for commit {s}: {s}\n", .{ commit_sha, std.mem.trim(u8, ls_res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
 
     var blobs: std.ArrayList(OdbBlob) = .empty;
     defer blobs.deinit(allocator);
