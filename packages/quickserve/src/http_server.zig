@@ -20,6 +20,7 @@ const openai = @import("openai.zig");
 const chat_completions = @import("chat_completions.zig");
 const browser_guard = @import("browser_guard.zig");
 const connection = @import("connection.zig");
+const request_memory = @import("request_memory.zig");
 
 const Connection = connection.Connection;
 const Allocator = std.mem.Allocator;
@@ -110,6 +111,11 @@ pub const ServerConfig = struct {
     port: u16 = DEFAULT_PORT,
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
+    request_memory_per_mb: ?u64 = null,
+    request_memory_total_mb: ?u64 = null,
+    /// Exact byte overrides used by tests to exercise tight limits cleanly.
+    request_memory_per_bytes: ?usize = null,
+    request_memory_total_bytes: ?usize = null,
     head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,
     body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
     body_total_timeout_ms: u32 = DEFAULT_BODY_TOTAL_TIMEOUT_MS,
@@ -128,6 +134,19 @@ pub const ServerConfig = struct {
     diag_footprint: diag.FootprintReader = diag.FootprintReader.system(),
     diag_sink: ?*diag.LogSink = null,
     prompt_logits_dump_enabled: bool = false,
+
+    fn resolveRequestMemoryLimits(self: *const ServerConfig) request_memory.Limits {
+        const base = request_memory.resolveLimits(self.request_memory_per_mb, self.request_memory_total_mb, self.max_body_bytes);
+        if (self.request_memory_per_bytes == null and self.request_memory_total_bytes == null) return base;
+        const per = @max(@as(usize, 1), self.request_memory_per_bytes orelse base.per_request_bytes);
+        const total = @max(per, self.request_memory_total_bytes orelse @max(base.total_bytes, per));
+        const half = total / 2;
+        return .{
+            .per_request_bytes = per,
+            .total_bytes = total,
+            .body_bytes = if (half == 0) total else half,
+        };
+    }
 
     fn connectionLimits(self: *const ServerConfig) connection.Limits {
         return .{
@@ -155,6 +174,7 @@ pub const HttpServer = struct {
     host: *engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     config: ServerConfig,
+    request_budget: request_memory.RequestMemoryBudget,
     default_diag_sink: diag.LogSink = diag.LogSink.stderr(),
     listener: std.Io.net.Server,
     bound_port: u16,
@@ -213,6 +233,7 @@ pub const HttpServer = struct {
             .host = host,
             .tok = tok,
             .config = config,
+            .request_budget = request_memory.RequestMemoryBudget.init(config.resolveRequestMemoryLimits()),
             .listener = listener,
             .bound_port = port,
             .wake_fds = wake_fds,
@@ -933,6 +954,9 @@ pub const HttpServer = struct {
             .sse_keep_alive_ms = self.config.sse_keep_alive_ms,
         };
 
+        var req_alloc = request_memory.RequestAllocator.init(self.allocator, &self.request_budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+
         // POST /tokenize
         if (std.mem.eql(u8, path, "/tokenize")) {
             if (method != .POST) {
@@ -943,8 +967,9 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
-            openai.handleTokenize(req, arena, self.tok, body);
+            var body_owned = readBodyOrRespond(req, conn, arena, &req_alloc, request_body, self.config.max_body_bytes) orelse return;
+            defer body_owned.deinit(req_alloc.allocator());
+            openai.handleTokenizeWithBudget(req, arena, &req_alloc, self.tok, body_owned.items);
             return;
         }
 
@@ -958,10 +983,11 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
+            var body_owned = readBodyOrRespond(req, conn, arena, &req_alloc, request_body, self.config.max_body_bytes) orelse return;
+            defer body_owned.deinit(req_alloc.allocator());
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(conn), comp_diag, self.config.prompt_logits_dump_enabled);
+            openai.handleCompletionsWithBudget(req, self.io, arena, self.allocator, &req_alloc, &body_owned, self.host, self.tok, body_owned.items, self.config.sampling_defaults, self.tracker(conn), comp_diag, self.config.prompt_logits_dump_enabled);
             return;
         }
 
@@ -987,10 +1013,11 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
+            var body_owned = readBodyOrRespond(req, conn, arena, &req_alloc, request_body, self.config.max_body_bytes) orelse return;
+            defer body_owned.deinit(req_alloc.allocator());
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(conn), chat_diag);
+            chat_completions.handleChatCompletionsWithBudget(req, self.io, arena, self.allocator, &req_alloc, &body_owned, self.host, self.tok, chat_tpl, body_owned.items, self.config.sampling_defaults, self.tracker(conn), chat_diag);
             return;
         }
 
@@ -1073,11 +1100,12 @@ fn readBodyOrRespond(
     req: *std.http.Server.Request,
     conn: *Connection,
     arena: Allocator,
+    req_alloc: *request_memory.RequestAllocator,
     request_body: RequestBody,
     max_body_bytes: usize,
-) ?[]u8 {
+) ?std.ArrayList(u8) {
     conn.beginRequestBody();
-    const body_result = readBodyBounded(req, arena, request_body, max_body_bytes);
+    const body_result = readBodyBounded(req, conn, req_alloc, request_body, max_body_bytes);
     conn.beginAnswer();
     return body_result catch |err| {
         if (err == error.ReadFailed and conn.timeout_kind == .body) {
@@ -1104,11 +1132,7 @@ fn readBodyOrRespond(
                 .message = "unsupported Expect header",
                 .err_type = "invalid_request_error",
             }),
-            error.OutOfMemory => openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = "out of memory reading request body",
-                .err_type = "server_error",
-            }),
+            error.OutOfMemory => openai.respondError(req, arena, openai.oomErrorResponse(req_alloc, "out of memory reading request body")),
             error.ReadFailed => openai.respondError(req, arena, .{
                 .status = .bad_request,
                 .message = "failed to read request body",
@@ -1117,6 +1141,31 @@ fn readBodyOrRespond(
         }
         return null;
     };
+}
+
+/// Grows `out` incrementally as body bytes arrive without pre-reserving `Content-Length`,
+/// capping growth at `exact_total` / `max_body_bytes`.
+fn appendBodyBytes(
+    work_alloc: Allocator,
+    out: *std.ArrayList(u8),
+    bytes: []const u8,
+    exact_total: ?usize,
+    max_body_bytes: usize,
+) Allocator.Error!void {
+    if (bytes.len == 0) return;
+    const cap_limit: usize = if (exact_total) |et| @min(et, max_body_bytes) else max_body_bytes;
+    if (out.items.len == 0) {
+        const init_cap: usize = if (exact_total != null and exact_total.? == bytes.len)
+            bytes.len
+        else
+            @min(cap_limit, @max(bytes.len, @as(usize, 256)));
+        try out.ensureTotalCapacityPrecise(work_alloc, init_cap);
+    } else if (out.capacity < out.items.len + bytes.len) {
+        const grown = @max(out.items.len + bytes.len, out.capacity *| 2);
+        const target = @min(cap_limit, grown);
+        try out.ensureTotalCapacityPrecise(work_alloc, target);
+    }
+    out.appendSliceAssumeCapacity(bytes);
 }
 
 /// Single-owner bounded hex chunk-size line reader (RFC 9112 §7.1).
@@ -1226,9 +1275,10 @@ fn consumeBoundedTrailers(in: *std.Io.Reader, max_bytes: usize) BodyReadError!vo
 
 fn readChunkedBodyBounded(
     req: *std.http.Server.Request,
-    arena: Allocator,
+    conn: *const Connection,
+    req_alloc: *request_memory.RequestAllocator,
     max_body_bytes: usize,
-) BodyReadError![]u8 {
+) BodyReadError!std.ArrayList(u8) {
     errdefer {
         req.head.keep_alive = false;
         req.server.reader.state = .closing;
@@ -1247,25 +1297,33 @@ fn readChunkedBodyBounded(
     }
 
     const in = req.server.reader.in;
+    const work_alloc = req_alloc.allocator();
+    defer req_alloc.endBodyPhase();
     var out: std.ArrayList(u8) = .empty;
-    var buf: [4096]u8 = undefined;
+    errdefer out.deinit(work_alloc);
 
     while (true) {
+        if (out.items.len > 0 and !req_alloc.in_body_phase and in.bufferedLen() == 0 and !conn.hasImmediateBytes()) {
+            if (!req_alloc.enterBodyPhase()) return error.OutOfMemory;
+        }
         const remaining_budget: u64 = @intCast(max_body_bytes - out.items.len);
         const chunk_len = try readBoundedChunkSize(in, remaining_budget);
         if (chunk_len == 0) {
             try consumeBoundedTrailers(in, MAX_CHUNK_TRAILER_BYTES);
             req.server.reader.state = .ready;
-            return out.items;
+            return out;
         }
 
         var rem: usize = @intCast(chunk_len);
         while (rem > 0) {
-            const want = @min(rem, buf.len);
-            const n = in.readSliceShort(buf[0..want]) catch return error.ReadFailed;
-            if (n == 0) return error.ReadFailed;
-            try out.appendSlice(arena, buf[0..n]);
-            rem -= n;
+            if (out.items.len > 0 and !req_alloc.in_body_phase and in.bufferedLen() == 0 and !conn.hasImmediateBytes()) {
+                if (!req_alloc.enterBodyPhase()) return error.OutOfMemory;
+            }
+            const avail = in.peekGreedy(1) catch return error.ReadFailed;
+            const take_n = @min(rem, avail.len);
+            try appendBodyBytes(work_alloc, &out, avail[0..take_n], null, max_body_bytes);
+            in.toss(take_n);
+            rem -= take_n;
         }
 
         const crlf = in.takeArray(2) catch return error.ReadFailed;
@@ -1275,19 +1333,20 @@ fn readChunkedBodyBounded(
 
 fn readBodyBounded(
     req: *std.http.Server.Request,
-    arena: Allocator,
+    conn: *const Connection,
+    req_alloc: *request_memory.RequestAllocator,
     request_body: RequestBody,
     max_body_bytes: usize,
-) BodyReadError![]u8 {
+) BodyReadError!std.ArrayList(u8) {
     const content_length = switch (request_body) {
-        .none => return &.{},
+        .none => return .empty,
         .chunked => {
             if (req.head.content_length != null) {
                 req.head.keep_alive = false;
                 req.server.reader.state = .closing;
                 return error.BadRequest;
             }
-            return readChunkedBodyBounded(req, arena, max_body_bytes);
+            return readChunkedBodyBounded(req, conn, req_alloc, max_body_bytes);
         },
         .length => |n| n,
     };
@@ -1311,20 +1370,45 @@ fn readBodyBounded(
         },
     };
 
+    const work_alloc = req_alloc.allocator();
+    defer req_alloc.endBodyPhase();
     var out: std.ArrayList(u8) = .empty;
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const n = body_reader.readSliceShort(&chunk) catch return error.ReadFailed;
-        if (n == 0) break;
-        if (n > max_body_bytes - out.items.len) {
-            req.head.keep_alive = false;
-            return error.PayloadTooLarge;
-        }
-        try out.appendSlice(arena, chunk[0..n]);
-    }
-    if (out.items.len != content_length) {
+    errdefer out.deinit(work_alloc);
+    errdefer {
         req.head.keep_alive = false;
-        return error.ReadFailed;
+        req.server.reader.state = .closing;
     }
-    return out.items;
+    const exact_len: usize = @intCast(content_length);
+    while (out.items.len < exact_len) {
+        if (out.items.len > 0 and !req_alloc.in_body_phase and body_reader.bufferedLen() == 0 and !conn.hasImmediateBytes()) {
+            if (!req_alloc.enterBodyPhase()) return error.OutOfMemory;
+        }
+        const avail = body_reader.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const take_n = @min(exact_len - out.items.len, avail.len);
+        if (take_n > max_body_bytes - out.items.len) return error.PayloadTooLarge;
+        try appendBodyBytes(work_alloc, &out, avail[0..take_n], exact_len, max_body_bytes);
+        body_reader.toss(take_n);
+    }
+    if (out.items.len != content_length) return error.ReadFailed;
+    // Drain the 0-byte EOF marker on `std.Io.Reader.Limited` so keep-alive reader state resets cleanly.
+    var eof_probe: [1]u8 = undefined;
+    _ = body_reader.readSliceShort(&eof_probe) catch return error.ReadFailed;
+    return out;
+}
+
+test "error-path: appendBodyBytes" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a);
+            try appendBodyBytes(a, &out, "hello ", 11, 64);
+            try appendBodyBytes(a, &out, "world", 11, 64);
+            try std.testing.expectEqualStrings("hello world", out.items);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
 }

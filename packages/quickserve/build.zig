@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
     const qsgate_dep = b.dependency("qsgate", .{ .target = target, .optimize = optimize });
     const qdev_dep = b.dependency("quickdevice", .{ .target = target, .optimize = optimize });
     const qe_dep = b.dependency("quickengine", .{ .target = target, .optimize = optimize });
+    const qg_dep = b.dependency("quickgrammar", .{ .target = target, .optimize = optimize });
     const qpk_dep = b.dependency("quickpack", .{ .target = target, .optimize = optimize });
     const qst_dep = b.dependency("quickstream", .{ .target = target, .optimize = optimize });
     const qterm_dep = b.dependency("quickterm", .{ .target = target, .optimize = optimize });
@@ -76,6 +77,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "qsgate", .module = qsgate_dep.module("qsgate") },
             .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickgrammar", .module = qg_dep.module("quickgrammar") },
             .{ .name = "quickstream", .module = qst_mod },
             .{ .name = "quicktok", .module = qt_mod },
             .{ .name = "quickdevice", .module = qdev_mod },

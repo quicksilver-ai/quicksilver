@@ -4638,7 +4638,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         const r24_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false, null),
+            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false, null, false),
         );
         // `fetcher.bindEdgeReplay` and `fetcher.installManifestDeps` refuse the bad locked entry
         // instead of falling back to `rev: main`.
@@ -8518,7 +8518,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     const dummy_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false, null),
+        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false, null, false),
     );
 
     // Resolution (`qpk lock`) migrates v2 -> v4 and preserves the full-SHA hf pin.
@@ -12933,6 +12933,7 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
         fp.expected,
         true,
         .{ .quickpack_home = "/nonexistent-readonly-home-1398/should-not-open" },
+        false,
     );
     try std.testing.expectEqual(resolution.Replay.warm, warm_replay);
 
@@ -12950,7 +12951,7 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
     //    because `depa` is absent from the shared store even though `depb` is present there.
     try std.testing.expectError(
         error.StoreMiss,
-        resolution.preflight(io, &lf, sec, &m, cpu_triple, fp.expected, true, .{ .quickpack_home = qpk_home }),
+        resolution.preflight(io, &lf, sec, &m, cpu_triple, fp.expected, true, .{ .quickpack_home = qpk_home }, false),
     );
 
     // 2. Guard 2 (`fetcher.installDepWithOptions` offline guard): even when called directly
@@ -13015,7 +13016,7 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expect(mac_cpu.eql(.{ .exec = &.{ "make", "macos" } }));
 
     // Package without entrypoints: local falls back to scripts.build, then implicit build.zig;
-    // install NEVER executes an implicit build.zig, and scripts.build only for a package with commands.
+    // install NEVER executes an implicit build.zig, and scripts.build only for commands that qpk links.
     var with_command = try manifest.Manifest.parseFromYaml(a,
         \\package:
         \\  name: tool
@@ -13026,8 +13027,11 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
         \\
     );
     defer with_command.deinit();
-    const from_script: manifest.BuildResolveInput = .{ .mode = .install, .pkg = &with_command, .endpoint = "cpu", .target_os = "macos" };
+    const from_script: manifest.BuildResolveInput = .{ .mode = .install, .pkg = &with_command, .endpoint = "cpu", .target_os = "macos", .links_commands = true };
     try std.testing.expect(manifest.resolveBuildCommand(from_script).?.eql(.{ .shell = "make tool" }));
+    var without_links = from_script;
+    without_links.links_commands = false;
+    try std.testing.expect(manifest.resolveBuildCommand(without_links) == null);
     var of_consumer: manifest.DepSpec = .{ .name = @constCast("tool"), .kind = .lib, .source = .path, .build_cmd = .{ .direct = .{ .shell = @constCast("make mine") } } };
     var with_consumer = from_script;
     with_consumer.dep = &of_consumer;
@@ -13051,7 +13055,7 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
         \\
     );
     defer elsewhere.deinit();
-    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &elsewhere, .endpoint = "cpu", .target_os = "linux" }) == null);
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &elsewhere, .endpoint = "cpu", .target_os = "linux", .links_commands = true }) == null);
 
     var script_only = try manifest.Manifest.parseFromYaml(a,
         \\package:
@@ -13062,7 +13066,7 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     );
     defer script_only.deinit();
     try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos" }).?.eql(.{ .exec = &.{ "zig", "build", "-Dlocal" } }));
-    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos", .has_build_zig = true }) == null);
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &script_only, .endpoint = "cpu", .target_os = "macos", .has_build_zig = true, .links_commands = true }) == null);
 
     var empty_m = try manifest.Manifest.initDefault(a, "bare-zig");
     defer empty_m.deinit();
@@ -13244,7 +13248,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
 
     // Frozen fingerprint + preflight pass with optional weights absent.
     const fp1 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
-    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp1.section, &m, triple, fp1.expected, false, home_env));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp1.section, &m, triple, fp1.expected, false, home_env, false));
 
     // 2. Selective install: root optional weight `opt_a` and model-declared optional weight `model_w`.
     try std.testing.expectError(error.UnknownDependency, fetcher.resolveDeclaredWeightForInstall(a, io, &m, &lf, triple, "no_such_weight"));
@@ -13289,7 +13293,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
     _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/weights/model_w/weights.bin", .{});
 
     const fp2 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
-    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp2.section, &m, triple, fp2.expected, false, home_env));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp2.section, &m, triple, fp2.expected, false, home_env, false));
 
     // Re-running plain full `qpk install` preserves already-locked optional weights and still skips `opt_b`.
     _ = try fetcher.installTransactional(a, io, &m, &lf, &.{}, "cpu", .{
@@ -13335,7 +13339,7 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
 
     // Manifests still contain their `optional: true` catalog intact, and frozen verification passes.
     const fp4 = try resolution.checkFingerprint(&lf, &m, triple, null, "test");
-    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp4.section, &m, triple, fp4.expected, false, home_env));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, fp4.section, &m, triple, fp4.expected, false, home_env, false));
 
     // 4. Project containing ONLY optional weights installs cleanly with 0 packages (no UnsupportedEndpoint).
     try tmp.dir.createDirPath(io, "only_opt");
