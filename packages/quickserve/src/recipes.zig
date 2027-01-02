@@ -559,7 +559,8 @@ fn validateSamplingDefaultsObject(
 
     var validated: qe.Sampling = .{};
     if (openai.parseSamplingDefaultsFields(obj, 0, &validated)) |err_resp| {
-        if (diag) |d| d.set("invalid serve.defaults ({s}): {s}", .{ err_resp.param orelse "defaults", err_resp.message });
+        const source = if (from_recipe) "serve.defaults" else "--defaults";
+        if (diag) |d| d.set("invalid {s} ({s}): {s}", .{ source, err_resp.param orelse "defaults", err_resp.message });
         return error.InvalidDefaults;
     }
 
