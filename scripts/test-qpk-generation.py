@@ -6,6 +6,8 @@ Each case runs a few qpk commands in a fresh project and then checks what the us
 All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
