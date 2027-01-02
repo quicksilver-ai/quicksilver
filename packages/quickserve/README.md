@@ -176,7 +176,7 @@ If several of them fit, `qsrv` asks you on a terminal. In a script it stops and 
 
 `context` is a request to the engine. An engine that reports its own context length keeps that one. `qsrv` prints the length in use when it starts.
 
-**Engine options.** Set them in a recipe under `serve.engine_options`, or with `--engine-options '{"name":value}'`. `qsrv recipe help` lists them if the engine declares them. `qsrv` then checks names and values before it loads the tokenizer or the model. An engine that declares no list checks them itself when it opens the model.
+**Engine options.** Set them in a recipe under `serve.engine_options`, or with `--engine-options '{"name":value}'`. `qsrv recipe help` lists them if the engine declares them. `qsrv` then checks names and values before it loads the tokenizer or the model. An engine that declares no list checks them itself when it opens the model. The start line `settings:` lists the engine options, the context and the number of requests that do not have their default, each with the recipe or option that set it. If the engine refuses one of them, the message names that place too.
 
 ## Errors and limits
 

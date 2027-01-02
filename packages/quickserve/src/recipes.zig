@@ -1832,11 +1832,84 @@ pub fn formatStartupLine(
         }
     }
 
+    try writeSettingsInForce(writer, resolved);
+
     if (resolved.chain.len == 0 and resolved.root_mismatches.len > 0) {
         for (resolved.root_mismatches) |mm| {
             try writer.print("qsrv: root recipe '{s}' did not match: {s}\n", .{ mm.recipe_name, mm.reason });
         }
     }
+}
+
+fn isDefaultSource(source: []const u8) bool {
+    return std.mem.eql(u8, source, "default") or std.mem.eql(u8, source, "device-alloc-ceiling");
+}
+
+/// Where the value that `t` traces was set, as a user can change it: the flag, or the name of the recipe.
+fn settingSource(t: *const ValueTrace) []const u8 {
+    if (!std.mem.eql(u8, t.source, "flag")) return t.source;
+    if (optionTraceName(t) != null) return optionSourceLabel(t.source);
+    if (std.mem.eql(u8, t.key, "context")) return "--context";
+    if (std.mem.eql(u8, t.key, "max_concurrent")) return "--max-concurrent";
+    return "the command line";
+}
+
+/// One line with each engine option, the context and the number of requests that do not have their default,
+/// and where each one comes from. The engine says itself when a variable of the environment changes one.
+fn writeSettingsInForce(writer: *std.Io.Writer, resolved: *const ResolvedServe) std.Io.Writer.Error!void {
+    var n: usize = 0;
+    for (resolved.traces) |*t| {
+        if (isDefaultSource(t.source)) continue;
+        if (optionTraceName(t) == null and !std.mem.eql(u8, t.key, "context") and !std.mem.eql(u8, t.key, "max_concurrent")) continue;
+        try writer.writeAll(if (n == 0) "qsrv: settings: " else ", ");
+        n += 1;
+        if (qe.isOneLineText(t.key) and qe.isOneLineText(t.effective_value)) {
+            try writer.print("{s}={s} ({s})", .{ t.key, t.effective_value, settingSource(t) });
+        } else {
+            try writer.print("one that cannot be shown in a line ({s})", .{settingSource(t)});
+        }
+    }
+    if (n > 0) try writer.writeAll("; `qsrv recipe help` shows all options\n");
+}
+
+fn isNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// Whether `text` holds `name` as a whole word.
+fn namesSetting(text: []const u8, name: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| : (from = at + 1) {
+        const end = at + name.len;
+        if ((at == 0 or !isNameByte(text[at - 1])) and (end == text.len or !isNameByte(text[end]))) return true;
+    }
+    return false;
+}
+
+/// Writes the reason of an engine that refused to open. For each setting that the reason names as
+/// `engine_options.<option>` or `serve.<setting>`, it adds where the value was set. Another reason stays as it is.
+pub fn writeOpenRefusal(writer: *std.Io.Writer, resolved: *const ResolvedServe, why: []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(why);
+    var n: usize = 0;
+    for (resolved.traces) |*t| {
+        if (isDefaultSource(t.source)) continue;
+        const named = if (optionTraceName(t) != null) namesSetting(why, t.key) else blk: {
+            const serve = "serve.";
+            var from: usize = 0;
+            break :blk while (std.mem.indexOfPos(u8, why, from, serve)) |at| : (from = at + 1) {
+                const rest = why[at + serve.len ..];
+                if (std.mem.startsWith(u8, rest, t.key) and (rest.len == t.key.len or !isNameByte(rest[t.key.len]))) break true;
+            } else false;
+        };
+        if (!named) continue;
+        try writer.writeAll(if (n == 0) " (" else "; ");
+        n += 1;
+        try writer.print("{s} is set in {s}", .{ t.key, settingSource(t) });
+        for (resolved.chain) |c| {
+            if (std.mem.eql(u8, c.name, t.source)) try writer.print(", {s}", .{c.path});
+        }
+    }
+    if (n > 0) try writer.writeByte(')');
 }
 
 /// Format `qsrv recipe show` (human text or `--json`).
@@ -2646,9 +2719,9 @@ pub const ResolveProjectModelOptions = struct {
     memory_budget_bytes: u64 = 0,
     /// Optional budget-source hint (`ResolvedServe.memoryBudgetHint()`) appended when no candidate fits.
     memory_budget_hint: []const u8 = "",
-    /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@hint8"`).
+    /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@variant"`).
     recipe_label: ?[]const u8 = null,
-    /// Optional owning engine package directory (e.g. `.quickpack/models/qwen4`) for optional-weight lookup.
+    /// Optional owning engine package directory (e.g. `.quickpack/models/<engine>`) for optional-weight lookup.
     engine_package_dir: ?[]const u8 = null,
     /// Active backend endpoint forwarded to `qpk install --weight <name> --endpoint <ep>`.
     endpoint: ?[]const u8 = null,

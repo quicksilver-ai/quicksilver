@@ -810,7 +810,11 @@ pub fn main(init: std.process.Init) !void {
             const t_load_start = t_open_start - if (engine_library) |l| l.dlopen_ns else 0;
             var host = if (engine_library) |library|
                 qs.EngineHost.openLibrary(gpa, library, open_cfg, created, &verdict, io, &open_timing) catch |err| {
-                    std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ engine_lib_path.?, @errorName(err), verdict.whySlice() });
+                    const w = &stderr_writer.interface;
+                    w.print("qsrv: failed to open engine '{s}' ({s}): ", .{ engine_lib_path.?, @errorName(err) }) catch {};
+                    qs.recipes.writeOpenRefusal(w, &resolved, verdict.whySlice()) catch {};
+                    w.writeByte('\n') catch {};
+                    w.flush() catch {};
                     std.process.exit(1);
                 }
             else blk_open: {
