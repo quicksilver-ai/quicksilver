@@ -531,7 +531,7 @@ const rows = [_]Row{
     },
     .{
         .names = &.{"UnconfirmedLockEntries"},
-        .what = "quickpack.lock has entries that nothing confirms, and this command would keep them as they are",
+        .what = "quickpack.lock has entries that nothing confirms, and this command does not compare them",
         .next = &.{.{ .id = .install }},
     },
     .{
