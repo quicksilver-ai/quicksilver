@@ -2281,7 +2281,7 @@ fn selectTargetLockSection(
     defer tc.deinit(allocator);
     const triple = tc.triple();
     const sec = lf.sectionFor(triple) orelse {
-        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f} (or pass --endpoint/--device)\n", .{
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f}\n", .{
             cmd,
             triple.backend,
             triple.os,
@@ -3621,8 +3621,8 @@ fn planRegistryListing(ctx: *Ctx, top: []const u8, remote: []const u8, sign_key:
 fn addRegistryListing(ctx: *Ctx, listing: *const RegistryListing) !void {
     const name = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ listing.org, listing.repo });
     defer ctx.gpa.free(name);
-    errdefer std.debug.print("qpk publish: the release is public, but maybe not listed; to list it, run {f} with the same key\n", .{
-        command_text.text(.user, &.{.{ .id = .registry_add, .args = &.{name} }}),
+    errdefer std.debug.print("qpk publish: the release is public, but maybe not listed; to list it, run {f}\n", .{
+        command_text.text(.user, &.{.{ .id = .registry_add, .args = &.{ "--key", listing.key_path, name } }}),
     });
     try registry.change(ctx.gpa, ctx.io, listing.base_url, .{
         .action = .add,
@@ -3862,6 +3862,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
+    const here_path = try home_env_mod.currentFolder(allocator);
+    defer allocator.free(here_path);
     var filter_matched = false;
     for (discovered.items) |rel| {
         if (only_one) {
@@ -3889,6 +3891,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         else
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ wt.top, rel });
         defer allocator.free(wt_pkg_path);
+        // A command that its messages name runs in the folder of the package (#2090).
+        const other_folder = !std.mem.eql(u8, std.mem.trimEnd(u8, wt_pkg_path, "/"), std.mem.trimEnd(u8, here_path, "/"));
+        process_scope.checksFolder(if (other_folder) wt_pkg_path else null);
+        defer process_scope.checksFolder(null);
 
         const is_sub = !std.mem.eql(u8, rel, ".");
         const is_mroot = !is_sub and is_monorepo;

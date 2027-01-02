@@ -5349,7 +5349,7 @@ pub fn installDepWithOptions(
         const aname = options.locked_archive_name orelse "prebuilt archive";
         std.debug.print(
             "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
-            .{ aname, dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", dep.name } }}) },
+            .{ aname, dep.name, process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}), process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .update, .args = &.{dep.name} }}) },
         );
         return FetchError.LockFlagConflict;
     }
@@ -6423,7 +6423,7 @@ pub fn installDepWithOptions(
                 }
                 std.debug.print(
                     ") omitted from a ready-built lock; run {f} or {f} to lock and build from source\n",
-                    .{ process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", slot_name } }}) },
+                    .{ process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}), process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .update, .args = &.{slot_name} }}) },
                 );
                 return FetchError.LockFlagConflict;
             }
@@ -6463,7 +6463,7 @@ pub fn installDepWithOptions(
             // Both are views, so they are equal only if the package's own command is the one in use.
             if (!std.meta.eql(package_build, effective_build)) std.debug.print(
                 "qpk: {s}: its build: does not run, because the release has a ready-built archive; to build it from source, run {f}\n",
-                .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
+                .{ dep.name, process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}) },
             );
         }
         if (!options.run_builds and !build_can_drop and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
@@ -12943,7 +12943,7 @@ pub fn installTransactional(
         var pkg = (try dep_manifest.installedManifestAt(allocator, try store.packagePath(a, stage, e.kind, e.name), e)) orelse continue;
         defer pkg.deinit();
         if (pkg.bin.count() > 0) std.debug.print("qpk: note: '{s}' is here without its command; its command is installed with {f}\n", .{
-            e.name, command_text.text(.user, &.{.{ .id = .install, .args = &.{e.name} }}),
+            e.name, process_scope.invocation().forScope(.user).textOf(&.{.{ .id = .install, .args = &.{e.name} }}),
         });
     };
 
@@ -13511,7 +13511,8 @@ fn reportOtherSections(a: Allocator, before: []const u8, after: *const manifest.
             const same = std.mem.eql(u8, try manifest.serializeEntriesCanonical(a, s.entries.items), try manifest.serializeEntriesCanonical(a, sec.entries.items));
             if (same) continue;
         }
-        std.debug.print("qpk rollback: {s} also goes back for {s}; run {f} for that target to update it\n", .{ manifest.LOCK_FILE, sec.key, process_scope.here(&.{.{ .id = .lock }}) });
+        // A section has no option of its own for its system and processor, so the line names it (#2090).
+        std.debug.print("qpk rollback: {s} also goes back for {s}; to update that section, run {f} on a computer of that kind\n", .{ manifest.LOCK_FILE, sec.key, process_scope.here(&.{.{ .id = .lock }}) });
     }
 }
 

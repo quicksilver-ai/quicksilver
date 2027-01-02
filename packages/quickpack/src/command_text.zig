@@ -29,7 +29,7 @@ pub const Carried = struct {
     value: ?[]const u8 = null,
 };
 
-/// The switches that a site can set or clear; the value of the site wins.
+/// The switches that a site can set; set, they are printed once, whatever the running command had.
 pub const Switches = struct {
     from_source: ?bool = null,
 };
@@ -65,12 +65,6 @@ pub const Invocation = struct {
     pub fn with(self: Invocation, comptime s: Switch) Invocation {
         var out = self;
         @field(out.switches, @tagName(s)) = true;
-        return out;
-    }
-
-    pub fn without(self: Invocation, comptime s: Switch) Invocation {
-        var out = self;
-        @field(out.switches, @tagName(s)) = false;
         return out;
     }
 
@@ -437,7 +431,6 @@ test "command_text: a printed command repeats the options of the running one" {
             "qpk add --endpoint cuda --from-source --name tool " ++ build ++ " --local path:/p" },
         // The value of the site wins.
         .{ cuda, &.{.{ .id = .add, .args = &.{ "<spec>", "--name", "<other-name>" } }}, "qpk add --endpoint cuda --from-source " ++ build ++ " --local <spec> --name <other-name>" },
-        .{ cuda.without(.from_source), &.{.{ .id = .update }}, "qpk update --endpoint cuda --local" },
         .{ cuda.withDevice("<profile>"), &.{.{ .id = .lock }}, "qpk lock --from-source --local --device <profile>" },
         .{ cuda.forScope(.user), &.{.{ .id = .install, .args = &.{"x"} }}, "qpk install -g --from-source x" },
         // `--local` of `qpk config set` is another option.
@@ -502,7 +495,7 @@ test "command_text: each command with each carried option and override is read b
         for ([_]Invocation{
             base,
             base.with(.from_source),
-            base.without(.from_source),
+            (Invocation{ .scope = scope, .carried = options }).with(.from_source).forScope(.project),
             base.withDevice("other.yaml"),
             base.forScope(.project),
             base.forScope(.user),

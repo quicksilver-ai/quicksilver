@@ -13,8 +13,10 @@ const process_scope = @import("process_scope.zig");
 const Row = struct {
     names: []const []const u8,
     what: []const u8,
-    /// Commands that help. `-g` is added for the packages of the user.
+    /// Commands that help. They repeat the scope and the carried options of the failed command (#2090).
     next: []const command_text.Command = &.{},
+    /// `next` takes the source of the packages, not their ready-built archives.
+    from_source: bool = false,
     /// For an error with one certain answer: these words, then `next`, whatever the lines above say.
     lead: []const u8 = "",
     tip: []const u8 = "",
@@ -385,7 +387,8 @@ const rows = [_]Row{
     .{
         .names = &.{ "AmbiguousPrebuiltAsset", "UnsupportedBackendLibrary" },
         .what = "the ready-built files of the package cannot be used",
-        .next = &.{.{ .id = .lock, .args = &.{"--from-source"} }},
+        .next = &.{.{ .id = .lock }},
+        .from_source = true,
         .tip = "it takes the source instead",
     },
 
@@ -768,17 +771,20 @@ fn missingNames(comptime Set: type) []const u8 {
 }
 
 fn write(w: *std.Io.Writer, command: ?cli_args.CommandId, name: []const u8, row: *const Row) std.Io.Writer.Error!void {
+    // The name of the failed command, without its options.
     if (command) |id| {
         const scope = process_scope.get() orelse .project;
         try w.print("{f}: ", .{command_text.text(scope, &.{.{ .id = id }}).bare()});
     } else try w.writeAll("qpk: ");
     try w.writeAll(row.what);
+    const invocation = process_scope.invocation();
+    const next = (if (row.from_source) invocation.with(.from_source) else invocation).textOf(row.next);
     if (row.lead.len > 0) {
-        try w.print("; {s}{f}", .{ row.lead, process_scope.here(row.next).bare() });
+        try w.print("; {s}{f}", .{ row.lead, next.bare() });
     } else if (row.next.len > 0 or row.tip.len > 0) {
         // The place of the failure knows more, so its advice comes first.
         try w.writeAll("\n  If no line above says what to do: ");
-        if (row.next.len > 0) try w.print("run {f}", .{process_scope.here(row.next)});
+        if (row.next.len > 0) try w.print("run {f}", .{next});
         if (row.next.len > 0 and row.tip.len > 0) try w.writeAll("; ");
         try w.writeAll(row.tip);
     }

@@ -602,7 +602,7 @@ pub const ReleaseMetadata = struct {
                 if (from_source and as.is_prebuilt) {
                     std.debug.print(
                         "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
-                        .{ lname, pkg_name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", pkg_name } }}) },
+                        .{ lname, pkg_name, process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}), process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .update, .args = &.{pkg_name} }}) },
                     );
                     return error.LockFlagConflict;
                 }
@@ -637,7 +637,7 @@ pub fn checkSectionArchiveFlags(section: *const manifest.LockSection, from_sourc
             const aname = e.archive_name orelse "prebuilt archive";
             std.debug.print(
                 "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
-                .{ aname, e.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", e.name } }}) },
+                .{ aname, e.name, process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}), process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .update, .args = &.{e.name} }}) },
             );
             return error.LockFlagConflict;
         }
@@ -1222,7 +1222,7 @@ pub fn authorizeReleaseArchive(
             const owner = slugOwner(repo_slug) orelse repo_slug;
             std.debug.print(
                 "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run {f}, pass `--trust-publisher`, or relock with {f})\n",
-                .{ candidate.name, pkg_name, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
+                .{ candidate.name, pkg_name, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), process_scope.invocation().with(.from_source).textOf(&.{.{ .id = .lock }}) },
             );
             return error.InvalidReleaseSignature;
         }
