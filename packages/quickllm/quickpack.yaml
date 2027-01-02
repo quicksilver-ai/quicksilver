@@ -1,14 +1,12 @@
 package:
   name: quickllm
   version: 0.1.0
-  standalone: false
-  publish: false
   kind: lib
   license: Apache-2.0
   description: "Native LLM step (projection, attention, norms, MoE and paged KV) and the GPU KV pool on the Quicksilver runtime"
 
 scripts:
-  test: zig build quickllm-test
+  test: zig build test
 
 libs:
   quickcache:
@@ -16,17 +14,20 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickcache
     version: "^0.1.0"
-
-dependencies:
   op_contract:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/op_contract
     version: "^0.1.0"
+  quickgroup-catalog:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-catalog
+    version: "^0.1.0"
   quickgroup-llm:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/llm
+    subdir: packages/quickgroup-llm
     version: "^0.1.0"
   quickgroup-llm-host:
     source: github
@@ -37,4 +38,9 @@ dependencies:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-ops-host
+    version: "^0.1.0"
+  quicksilver-core:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quicksilver-core
     version: "^0.1.0"

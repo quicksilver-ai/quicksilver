@@ -15,12 +15,12 @@ Use this lens to find **full or partial GPU pipeline flushes**: places where all
 
 | Drain class | Signature | Root cause |
 |---|---|---|
-| **Command-buffer drain** | Many small command buffers per layer or step, or device syncs in the middle of a chunk | A synchronous evaluation in the middle of a layer, one commit per small piece of work, or a sync between chunks. `commitAsync` also waits once more than `HoldContext.MAX_INFLIGHT_CBS` (10) command buffers are in flight (`src/lifecycle/hold.zig`). An early commit that hides latency on purpose (for example, committing the target logits before drafting) is valid. |
+| **Command-buffer drain** | Many small command buffers per layer or step, or device syncs in the middle of a chunk | A synchronous evaluation in the middle of a layer, one commit per small piece of work, or a sync between chunks. `commitAsync` also waits once more than `HoldContext.MAX_INFLIGHT_CBS` (10) command buffers are in flight (`packages/quicksilver-core/lifecycle/hold.zig`). An early commit that hides latency on purpose (for example, committing the target logits before drafting) is valid. |
 | **Device-scope fence inside a kernel** | `threadgroup_barrier(mem_flags::mem_device)` or a device-scope `atomic_thread_fence` in a kernel | It orders device memory, not only threadgroup memory. Grep for device-scope fences when you audit drains, and keep one only where another threadgroup reads the data. |
 | **Encoder-switch drain** | Alternating compute encoders, or blit and compute ping-pong | Standalone blit copies or fills mixed with compute, instead of zero-init or copy inside a compute kernel. |
-| **Conservative barrier drain** | A barrier between dispatches that touch disjoint buffers | A serial encoder where a concurrent one would do, or a barrier on independent branches (for example the router and the shared expert, or disjoint Q, K and V projections). On the AMD PM4 path, each dependent barrier emits `CS_PARTIAL_FLUSH + ACQUIRE_MEM` (`src/backend/rdna_kfd_pm4.zig`). |
+| **Conservative barrier drain** | A barrier between dispatches that touch disjoint buffers | A serial encoder where a concurrent one would do, or a barrier on independent branches (for example the router and the shared expert, or disjoint Q, K and V projections). On the AMD PM4 path, each dependent barrier emits `CS_PARTIAL_FLUSH + ACQUIRE_MEM` (`packages/quicksilver-core/backend/rdna_kfd_pm4.zig`). |
 | **Synchronous host readback** | The GPU stops while the CPU reads a token, count, shape or error flag | Reading back an argmax, draft token IDs, MoE offsets, accept counts or overflow flags in the middle of the graph. |
-| **Arena reuse wait** | The host blocks between submits | `Arena.reset` and `Arena.restore` wait until all committed GPU work that holds the arena finishes (`src/arena.zig`). |
+| **Arena reuse wait** | The host blocks between submits | `Arena.reset` and `Arena.restore` wait until all committed GPU work that holds the arena finishes (`packages/quicksilver-core/arena.zig`). |
 | **Commit, rollback or ring drain** | The end-of-round state commit, a speculative rollback or a shared checkpoint ring stalls the next round | Per-layer state copies that are not batched, a copy where a pointer swap would do, or one checkpoint ring shared by two alternating speculative slots. |
 
 ## 2. How to measure
@@ -37,7 +37,7 @@ Use this lens to find **full or partial GPU pipeline flushes**: places where all
    - Let intermediate chunks enqueue back to back with one sync at the end of prefill. Drop redundant queue kicks before a sync.
    - Move host checks (sampling, stop checks) to the end of the step or round.
 2. **Group disjoint work in a concurrent encoder:**
-   - Begin it with `CommandBuffer.beginComputeConcurrent` and order dependent dispatches with `Encoder.memoryBarrierBuffers()` only (`src/encoder.zig`). On the AMD PM4 path, only a dependent barrier emits the flush, so mark only real dependencies.
+   - Begin it with `CommandBuffer.beginComputeConcurrent` and order dependent dispatches with `Encoder.memoryBarrierBuffers()` only (`packages/quicksilver-core/encoder.zig`). On the AMD PM4 path, only a dependent barrier emits the flush, so mark only real dependencies.
    - Give concurrent branches separate scratch buffers, so a false write-after-read hazard does not force a barrier.
 3. **End blit and compute ping-pong:** replace mid-layer blit fills and copies with a compute zero-init or copy, or fold the initialization into the producer or consumer kernel, or write straight into the target slice.
 4. **Batch or pointer-swap state commits:** fold the state commit into the next round's prologue, swap pointers for single-vector hidden states instead of copying them, and give each speculative slot its own checkpoint ring.

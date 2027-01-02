@@ -6,10 +6,10 @@
 """Reproducibly generate or verify all 3 Wave 2B ROCm/plasm 63fd4bb gfx1151 MTP draft-only screen & pack `.s` files.
 
 Covers:
-  - `packages/groups/rdna_matmul/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/`:
     - `k_lmh_screen_b1.s`          (`gen_lmh.py`, 64K MTP draft-only 2-bit screen B=1)
     - `k_lmh_pick.s`               (`gen_lmh.py`, draft-only Q4_0 candidate scorer for `k_lmh_screen_b1`)
-  - `packages/groups/rdna_recurrent/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-recurrent/kernels/gfx1151/`:
     - `pf_misc_mtp_pack.s`         (`gen_pf.py`, MTP `eh_proj` row packer `[e_q8 | h_q8]`)
 
 Transformation applied deterministically from pinned `ROCm/plasm` `63fd4bb`:
@@ -75,15 +75,15 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
         pf_dir.mkdir()
 
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_lmh.py"), str(lmh_dir)], stdout=subprocess.DEVNULL)
-        outputs["packages/groups/rdna_matmul/kernels/gfx1151/k_lmh_screen_b1.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmh_screen_b1.s"] = normalize_gfx1151(
             (lmh_dir / "lmh_screen_b1.s").read_text()
         )
-        outputs["packages/groups/rdna_matmul/kernels/gfx1151/k_lmh_pick.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmh_pick.s"] = normalize_gfx1151(
             (lmh_dir / "lmh_pick.s").read_text()
         )
 
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_pf.py"), str(pf_dir)], stdout=subprocess.DEVNULL)
-        outputs["packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_mtp_pack.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_misc_mtp_pack.s"] = normalize_gfx1151(
             (pf_dir / "pf_misc_mtp_pack.s").read_text()
         )
 

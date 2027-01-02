@@ -2029,6 +2029,22 @@ def main():
         assert f"prebuilt_asset: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_receipt, t14_receipt
         run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
 
+        # #2090: the last dependency is taken out of quickpack.yaml by hand, and the old lock is committed with it.
+        no_deps = os.path.join(work, "consumer-t14-no-deps")
+        os.makedirs(no_deps)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.lock"), os.path.join(no_deps, "quickpack.lock"))
+        Path(no_deps, "quickpack.yaml").write_text(Path(consumer_t14, "quickpack.yaml").read_text().split("libs:\n")[0])
+        Path(no_deps, "LICENSE").write_text(APACHE_TEXT)
+        run_cmd(["git", "init", "-q", "-b", "main"], cwd=no_deps)
+        run_cmd(["git", "add", "-A"], cwd=no_deps)
+        run_cmd(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "-m", "no dependencies"], cwd=no_deps)
+        run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/consumer.git"], cwd=no_deps)
+        r_no_deps = run_cmd([qpk, "publish", "--check", "--endpoint", "cpu"], cwd=no_deps, env=t14_env, check=False)
+        assert r_no_deps.returncode != 0, r_no_deps.stdout + r_no_deps.stderr
+        assert "still has dependency 'pkg-prebuilt'" in r_no_deps.stderr and "qpk lock" in r_no_deps.stderr, r_no_deps.stderr
+        assert "error: ResolutionDrift" in r_no_deps.stderr, r_no_deps.stderr
+
         # Verify `toolchain` was stripped from emitted release.json if present (and verify T15a adds one).
         pub_rj_text = open(state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"]).read()
         assert '"toolchain"' not in pub_rj_text, pub_rj_text
@@ -2106,6 +2122,58 @@ def main():
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env)
         assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
         # Restore D3 prebuilt lock for downstream D3 cross-machine test.
+        with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+            f.write(live_lock_pb)
+
+        # 14f (#2077): nothing confirms a lock without a resolution. A plain install derives its entries from
+        # the release again. A right lock comes out byte for byte, with the archive that the user chose; the
+        # tag confirms the commit, so a wrong digest of the files is replaced; another archive is refused.
+        def t14_install(text, check=True):
+            with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+                f.write(text)
+            r = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=check)
+            return r, open(os.path.join(consumer_t14, "quickpack.lock")).read()
+
+        run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        live_lock_src = open(os.path.join(consumer_t14, "quickpack.lock")).read()
+        assert "archive_kind: source" in live_lock_src, live_lock_src
+        for right in (live_lock_pb, live_lock_src):
+            unproven = re.sub(r"(?m)^    resolution: .*$", "    resolution: null", right)
+            assert unproven != right
+            r_same, got = t14_install(unproven)
+            assert got == right, f"{r_same.stderr}\n{got}\n{right}"
+            digest = re.search(r"(?m)^        prepared_sha256: .*:([0-9a-f]{64})", unproven)[1]
+            r_digest, got = t14_install(unproven.replace(digest, "0" * 64))
+            assert got == right and "has another digest than in quickpack.lock" in r_digest.stderr, r_digest.stderr
+            # Letters: without quotes, YAML reads 64 zeros as a number.
+            archive = unproven.replace(src_tar_sha, "a" * 64)
+            assert archive != unproven
+            r_archive, got = t14_install(archive, check=False)
+            assert r_archive.returncode != 0 and "digest mismatch" in r_archive.stderr and got == archive, r_archive.stderr
+        # Without the release, nothing can compare the archive, so the lock stays incomplete.
+        t14_env["QPK_GITHUB_API_URL"] = "off"
+        r_off, got = t14_install(unproven)
+        t14_env["QPK_GITHUB_API_URL"] = c_env["QPK_GITHUB_API_URL"]
+        assert "could not compare its archive" in r_off.stderr and "resolution: null" in got, f"{r_off.stderr}\n{got}"
+        # A patch that is new since the lock changes the kind of the archive, whether the lock is confirmed or not.
+        t14_yaml = os.path.join(consumer_t14, "quickpack.yaml")
+        t14_text = open(t14_yaml).read()
+        with open(os.path.join(consumer_t14, "fix.txt"), "w") as f:
+            f.write("patched\n")
+        patched = []
+        for text in (live_lock_pb, re.sub(r"(?m)^    resolution: .*$", "    resolution: null", live_lock_pb)):
+            with open(t14_yaml, "w") as f:
+                f.write(t14_text)
+            t14_install(live_lock_pb)
+            with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+                f.write(text)
+            with open(t14_yaml, "w") as f:
+                f.write(t14_text + "    patches:\n      - replace: origin.txt\n        path: fix.txt\n")
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+            patched.append(open(os.path.join(consumer_t14, "quickpack.lock")).read())
+        assert patched[0] == patched[1] and "archive_kind: source" in patched[1], "\n".join(patched)
+        with open(t14_yaml, "w") as f:
+            f.write(t14_text)
         with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
             f.write(live_lock_pb)
         print("PASS T14: D3 platform-independent lock remembers --from-source vs prebuilt, refuses contradicting flags, and preserves old-lock compatibility")
@@ -2474,7 +2542,7 @@ def main():
         for case, spec, folder in (("model", "github:demo/monorepo//packages/pkg-model@^0.1.0", "models/pkg-model"),
                                    ("no-kind", no_kind, "kernels/pkg-prebuilt")):
             project, said = add_alone(case, spec, t14_env)
-            assert said.count("ready-built for ") == 1 and "building from source" not in said, f"{case}:\n{said}"
+            assert said.count("ready-built for ") == 1 and "using the source archive" not in said, f"{case}:\n{said}"
             assert os.path.isdir(os.path.join(project, ".quickpack", folder, "zig-out/bin")), said
         _, said = add_alone("unknown-publisher", no_kind, d2_env)
         assert said.count("third-party ready-built package has no trusted publisher key") == 1 and "ready-built for " not in said, said
@@ -2642,9 +2710,9 @@ def main():
             nm_env = t14_env.copy()
             nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
             r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
-            assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
+            assert "no ready-built package for this machine: using the source archive" in r_nm.stderr, r_nm.stderr
             _, said = add_alone("no-match", no_kind, t14_env)
-            assert said.count("no ready-built package for this machine: building from source") == 1 and "ready-built for " not in said, said
+            assert said.count("no ready-built package for this machine: using the source archive") == 1 and "ready-built for " not in said, said
             # Cross-machine lock identity (D3): Device C's lock (no matching prebuilt) MUST be
             # byte-identical to Device A's lock (prebuilt selected), including `archive_kind: prebuilt`
             # and `resolution:` digest, and BOTH must refuse `--from-source` identically!
@@ -2667,7 +2735,7 @@ def main():
             d3_c_env = t14_env.copy()
             d3_c_env["QUICKPACK_HOME"] = os.path.join(work, "t15-d3-c-home")
             r_d3c = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
-            assert "no ready-built package for this machine: building from source" in r_d3c.stderr, r_d3c.stderr
+            assert "no ready-built package for this machine: using the source archive" in r_d3c.stderr, r_d3c.stderr
             assert open(os.path.join(consumer_d3_c, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
             run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
 
@@ -2810,7 +2878,8 @@ def main():
         print("PASS T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME ready-built install, D2 third-party fallback, tampered-sig & ambiguous fail-closed, and no-match source fallback")
 
         # ── T18 (#1836): a ready-built package whose entrypoint also has a build command ──
-        # No build runs for it, so the lock section stays no-build and `install` must not mark it as built.
+        # A plain install marks it as built, although no build runs here: the lock is the same on every machine, and
+        # one without an archive must build it.
         ep_manifest = (
             "package:\n"
             "  name: pkg-ep\n"
@@ -2883,8 +2952,32 @@ def main():
             project, env = ep_project(case, yaml)
             ep_run(case, project, env, steps)
             lock_text = open(os.path.join(project, "quickpack.lock")).read()
-            if "build_mode: no-build" not in lock_text or "built: true" in lock_text:
-                ep_failures.append(f"{case}: a ready-built package is marked as built:\n{lock_text}")
+            if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 1:
+                ep_failures.append(f"{case}: the lock does not say that the package has a build:\n{lock_text}")
+
+        # Only a source, and a lock without builds: a library that is not there is an error, and the package is named.
+        lib_pkg = os.path.join(work, "t18-library")
+        os.makedirs(lib_pkg)
+        with open(os.path.join(lib_pkg, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: has-library\n  version: 0.1.0\n  license: Apache-2.0\nentrypoints:\n  default:\n"
+                    "    library: zig-out/lib/libhas{ext}\n    build: make\n")
+        with open(os.path.join(lib_pkg, "LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        lib_yaml = ep_yaml.split("libs:")[0] + f"libs:\n  has-library:\n    source: path\n    path: {lib_pkg}\n"
+        for case, yaml, first in (
+            ("library-new", lib_yaml, ["lock"]), ("library-there", lib_yaml, ["install", "--no-build"]),
+            ("library-source", lib_yaml + "    source_only: true\n", ["lock"]),
+        ):
+            project, env = ep_project(case, yaml)
+            ep_run(case, project, env, (first,))
+            if case == "library-source":
+                ep_run(case, project, env, (["install", "--frozen"], ["install", "--frozen"]))
+                continue
+            for how in ("--frozen", "--offline"):
+                r = run_cmd([qpk, "install", how, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+                if r.returncode == 0 or "'has-library' is installed without its library" not in r.stderr or "error: NotBuilt" not in r.stderr:
+                    ep_failures.append(f"{case}: qpk install {how}: rc {r.returncode}: {r.stderr.strip()[-400:]}")
+            ep_run(case, project, env, (["install", "--frozen", "--no-build"],))
 
         # A build of another package puts the whole section into build mode. Then both entries are marked.
         local_pkg = os.path.join(work, "t18-local")
@@ -2897,12 +2990,27 @@ def main():
             "mixed",
             ep_yaml + f"  local:\n    source: path\n    path: {local_pkg}\n    build: \"echo built > marker\"\n",
         )
-        ep_run("mixed", project, env, (["lock"], ["approve", "local"], ["install"], ["verify"], ["install", "--frozen"]))
+        ep_run("mixed", project, env, (["lock"], ["approve", "local"]))
+        # Nothing of the ready-built package is built here, so it needs no approval, and its program is no fault.
+        for step in (["approve", "pkg-ep"], ["approve", "--update", "pkg-ep"]):
+            r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if r.returncode == 0 or "error: NoMatchingBuild" not in r.stderr or "[HIGH]" in r.stderr:
+                ep_failures.append(f"mixed: qpk {' '.join(step)}: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+        ep_run("mixed", project, env, (["install"], ["verify"], ["install", "--frozen"]))
         lock_text = open(os.path.join(project, "quickpack.lock")).read()
         if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 2:
             ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")
         if not os.path.isfile(os.path.join(project, ".quickpack/libs/local/marker")):
             ep_failures.append("mixed: the local package was not built")
+
+        # A native program in a source is refused. Only the ready-built package above may have one.
+        shutil.copy(os.path.join(ep_stage, "zig-out/bin/pkg-ep-cli"), os.path.join(local_pkg, "tool"))
+        for step in (["approve", "local"], ["approve", "--update", "local"]):
+            r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if r.returncode == 0 or "tool (unexpected-native-binary)" not in r.stderr:
+                ep_failures.append(f"mixed: qpk {' '.join(step)} took a source with a native program: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+        if open(os.path.join(project, "quickpack.lock")).read() != lock_text:
+            ep_failures.append("mixed: a refused approval changed the lock file")
         assert not ep_failures, "\n".join(ep_failures)
         print("PASS T18 (#1836): install of a ready-built package with a build command, alone and beside a built package")
 

@@ -49,6 +49,9 @@ pub const OverlayError = YamlError || UntrustedOverlayElevation || InconsistentP
 /// `qpk --device <file>`, `qs_device_load_file`).
 pub const COMPLETE_PROFILE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
+/// Size limit for the user's, the project's and the environment's device file, for reader and writer.
+pub const OVERLAY_MAX_BYTES: usize = 1024 * 1024;
+
 /// Structured diagnostic returned by `parseCompleteProfile` and `validateCompleteProfile`
 /// naming the offending key and reason (including the canonical key for retired aliases).
 pub const ProfileDiagnostic = struct {
@@ -190,6 +193,11 @@ pub const ProfileOverlay = struct {
         prof.freeKvList(allocator, self.overrides);
         self.* = .{};
     }
+
+    /// The declared value of the scalar field `f`, or null.
+    pub fn getField(self: *const ProfileOverlay, comptime f: prof.ScalarField) ?prof.ScalarFieldType(f) {
+        return @field(self, @tagName(f));
+    }
 };
 
 // ── Profile & Overlay Parsing (single owner: `qsyaml.parse`) ────────────────
@@ -204,7 +212,7 @@ fn mapQsyamlError(err: qsyaml.Error) YamlError {
     };
 }
 
-fn appendToListField(
+pub fn appendToListField(
     allocator: Allocator,
     field: *[]const []const u8,
     item: []const u8,
@@ -220,7 +228,7 @@ fn appendToListField(
     field.* = next;
 }
 
-fn appendKvField(
+pub fn appendKvField(
     allocator: Allocator,
     field: *[]const KeyValue,
     key: []const u8,
@@ -242,7 +250,7 @@ fn appendKvField(
     field.* = next;
 }
 
-fn setOptionalStr(allocator: Allocator, slot: *?[]const u8, val: []const u8) !void {
+pub fn setOptionalStr(allocator: Allocator, slot: *?[]const u8, val: []const u8) !void {
     const dup = try prof.dupStr(allocator, val);
     if (slot.*) |old| prof.freeStr(allocator, old);
     slot.* = dup;
@@ -643,7 +651,7 @@ pub fn validateCompleteProfile(p: *const DeviceProfile, diag: ?*ProfileDiagnosti
     }
     for (p.overrides) |kv| {
         if (!prof.isSafeCIdent(kv.key)) {
-            setDiag(diag, kv.key, "invalid override key (must be a C identifier [A-Za-z_][A-Za-z0-9_]*)");
+            setDiag(diag, kv.key, prof.INVALID_OVERRIDE_KEY);
             return YamlError.InvalidValue;
         }
         if (!prof.isSafeEnvVal(kv.value)) {
@@ -949,6 +957,34 @@ fn writeYamlListField(
     }
 }
 
+fn writeYamlField(w: *std.Io.Writer, comptime f: prof.ScalarField, val: prof.ScalarFieldType(f)) !void {
+    const fname = @tagName(f);
+    switch (prof.ScalarFieldType(f)) {
+        []const u8 => {
+            try w.writeAll(fname);
+            try w.writeAll(": ");
+            try qsyaml.writeScalar(w, val);
+            try w.writeByte('\n');
+        },
+        Vendor, Arch, Os => try w.print("{s}: {s}\n", .{ fname, val.asString() }),
+        u32, u64 => try w.print("{s}: {d}\n", .{ fname, val }),
+        bool => try w.print("{s}: {s}\n", .{ fname, if (val) "true" else "false" }),
+        else => @compileError("unsupported DeviceProfile scalar field type for " ++ fname),
+    }
+}
+
+fn writeYamlOverrides(w: *std.Io.Writer, overrides: []const KeyValue) !void {
+    if (overrides.len == 0) return;
+    try w.writeAll("overrides:\n");
+    for (overrides) |kv| {
+        try w.writeAll("  ");
+        try qsyaml.writeScalar(w, kv.key);
+        try w.writeAll(": ");
+        try qsyaml.writeScalar(w, kv.value);
+        try w.writeByte('\n');
+    }
+}
+
 /// Deterministic complete device profile YAML serializer using the single repo-wide scalar
 /// quoting rule (`qsyaml.writeScalar`) and the single `Provenance` presence table.
 pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
@@ -961,62 +997,57 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try w.print("schema_version: {d}\n", .{p.schema_version});
 
     inline for (std.enums.values(prof.ScalarField)) |f| {
-        if (p.present(f)) {
-            const fname = @tagName(f);
-            const val = p.getField(f);
-            const T = prof.ScalarFieldType(f);
-            switch (T) {
-                []const u8 => {
-                    try w.writeAll(fname);
-                    try w.writeAll(": ");
-                    try qsyaml.writeScalar(w, val);
-                    try w.writeByte('\n');
-                },
-                Vendor, Arch, Os => try w.print("{s}: {s}\n", .{ fname, val.asString() }),
-                u32, u64 => try w.print("{s}: {d}\n", .{ fname, val }),
-                bool => try w.print("{s}: {s}\n", .{ fname, if (val) "true" else "false" }),
-                else => @compileError("unsupported DeviceProfile scalar field type for " ++ fname),
-            }
-        }
+        if (p.present(f)) try writeYamlField(w, f, p.getField(f));
     }
 
     if (p.endpoints.len > 0) try writeYamlListField(w, "endpoints", p.endpoints);
     if (p.features.len > 0) try writeYamlListField(w, "features", p.features);
     if (p.tags.len > 0) try writeYamlListField(w, "tags", p.tags);
 
-    if (p.overrides.len > 0) {
-        try w.writeAll("overrides:\n");
-        for (p.overrides) |kv| {
-            try w.writeAll("  ");
-            try qsyaml.writeScalar(w, kv.key);
-            try w.writeAll(": ");
-            try qsyaml.writeScalar(w, kv.value);
-            try w.writeByte('\n');
-        }
-    }
+    try writeYamlOverrides(w, p.overrides);
 
     return aw.toOwnedSlice();
 }
 
-/// Renders a narrowing project-local overlay template accepted by `probeHost` (`.project` slot,
-/// #366 / #687). Emits `name` only when present and never sets identity or hardware capacity keys.
-pub fn serializeProjectOverlayTemplate(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
+/// The text of a device file that changes only what `ov` holds. `header` is a block of comments.
+pub fn serializeOverlay(allocator: Allocator, header: []const u8, ov: *const ProfileOverlay) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
 
-    try w.writeAll("# Project-local quickdevice overlay (narrowing only).\n");
-    try w.writeAll("# Identity and hardware capacities come from the live probe.\n");
-    try w.print("schema_version: {d}\n", .{prof.CURRENT_SCHEMA_VERSION});
-    if (p.present(.name) and !prof.isUnsetString(p.name)) {
-        try w.writeAll("name: ");
-        try qsyaml.writeScalar(w, p.name);
-        try w.writeByte('\n');
+    try w.writeAll(header);
+    try w.print("schema_version: {d}\n", .{ov.schema_version orelse prof.CURRENT_SCHEMA_VERSION});
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        if (ov.getField(f)) |val| try writeYamlField(w, f, val);
     }
-    try w.writeAll("# remove_features: []\n");
-    try w.writeAll("# remove_endpoints: []\n");
-    try w.writeAll("overrides: {}\n");
+    const List = struct { key: []const u8, items: []const []const u8 };
+    for ([_]List{
+        .{ .key = "endpoints", .items = ov.endpoints },
+        .{ .key = "add_endpoints", .items = ov.add_endpoints },
+        .{ .key = "remove_endpoints", .items = ov.remove_endpoints },
+        .{ .key = "features", .items = ov.features },
+        .{ .key = "add_features", .items = ov.add_features },
+        .{ .key = "remove_features", .items = ov.remove_features },
+        .{ .key = "tags", .items = ov.tags },
+        .{ .key = "add_tags", .items = ov.add_tags },
+        .{ .key = "remove_tags", .items = ov.remove_tags },
+    }) |list| {
+        if (list.items.len > 0) try writeYamlListField(w, list.key, list.items);
+    }
+    try writeYamlOverrides(w, ov.overrides);
     return aw.toOwnedSlice();
+}
+
+test "error-path: serializeOverlay" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn check(allocator: Allocator) !void {
+            const text = try serializeOverlay(allocator, "# a comment\n", &.{ .name = "card", .vram_gb = 16, .add_tags = &.{"lab"} });
+            defer allocator.free(text);
+            try std.testing.expectEqualStrings("# a comment\nschema_version: 1\nname: card\nvram_gb: 16\nadd_tags:\n  - lab\n", text);
+        }
+    }.check, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 // ── JSON Emitter ─────────────────────────────────────────────────────────────

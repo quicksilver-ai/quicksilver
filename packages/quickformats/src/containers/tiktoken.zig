@@ -161,6 +161,13 @@ fn bytesToUnicode() [256]u21 {
     return map;
 }
 
+/// The same table the other way round: the byte that a character stands for, by its code point. Null: none.
+pub fn unicodeToByte() [256 + 68]?u8 {
+    var byte_of: [256 + 68]?u8 = @splat(null);
+    for (bytesToUnicode(), 0..) |code, byte| byte_of[code] = @intCast(byte);
+    return byte_of;
+}
+
 const TEST_CONFIG =
     \\{"pretokenize_regex":"\\s+","added_tokens_decoder":{"3":{"content":"<end>","lstrip":true,"special":true}}}
 ;

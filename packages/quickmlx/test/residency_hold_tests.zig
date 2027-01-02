@@ -1,5 +1,5 @@
 //! Headless + TSan unit tests of the residency hold lists, the reuse gate and the teardown that drive the `mlx_*` runtime (#528, #777).
-//! The core half is src/residency_hold_tests.zig; the test numbers in the section comments run through both files.
+//! The core half is packages/quicksilver-core/residency_hold_tests.zig; the test numbers in the section comments run through both files.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1588,28 +1588,59 @@ test "residency #2343: a writable host view waits for the GPU work that uses the
             self.done.store(true, .release);
         }
     };
+    const endsWithin = struct {
+        fn f(done: *const std.atomic.Value(bool), ms: usize) bool {
+            var i: usize = 0;
+            while (i < ms and !done.load(.acquire)) : (i += 1) _ = usleep(1_000);
+            return done.load(.acquire);
+        }
+    }.f;
+    // A view that must wait cannot end in this time, however slow the machine is. One that does not wait has time to end.
+    const NO_WAIT_MS = 50;
 
-    // 1. The view waits for epoch 1. Meanwhile this thread encodes epoch 2, which reads the array too and stays open.
-    FakeBackend.g_wait_delay_us.store(300_000, .release);
-    _ = try sa.runtimeOpenStream0Unflushed(rt);
-    try sa.runtimeUseOpenStream0(rt, arr);
+    // 1. The view waits for epoch 1. Meanwhile another thread encodes epoch 2, which reads the array too and stays open.
     {
+        const Encode = struct {
+            rt: *sa.TestRuntime,
+            arr: m.mlx_array,
+            done: std.atomic.Value(bool) = .init(false),
+            epoch: Error!u64 = 0,
+            fn encode(self: *@This()) Error!u64 {
+                const ep = try sa.runtimeOpenStream0Unflushed(self.rt);
+                try sa.runtimeUseOpenStream0(self.rt, self.arr);
+                return ep;
+            }
+            fn run(self: *@This()) void {
+                self.epoch = self.encode();
+                self.done.store(true, .release);
+            }
+        };
+        FakeBackend.pauseWorker();
+        defer FakeBackend.resumeWorker();
+        _ = try sa.runtimeOpenStream0Unflushed(rt);
+        try sa.runtimeUseOpenStream0(rt, arr);
         var view: View = .{ .arr = arr };
+        var encode: Encode = .{ .rt = rt, .arr = arr };
         const t = try std.Thread.spawn(.{}, View.run, .{&view});
         var i: usize = 0;
         while (i < HANG_LIMIT_S * 1000 and m.streamSubmittedEpochForTest() == 0) : (i += 1) _ = usleep(1_000);
-        const encoded = sa.runtimeOpenStream0Unflushed(rt);
-        const used = sa.runtimeUseOpenStream0(rt, arr);
-        const waited = !view.done.load(.acquire);
+        const e = std.Thread.spawn(.{}, Encode.run, .{&encode}) catch |err| {
+            FakeBackend.resumeWorker();
+            t.join();
+            return err;
+        };
+        const encoded = endsWithin(&encode.done, HANG_LIMIT_S * 1000);
+        const waited = !endsWithin(&view.done, NO_WAIT_MS);
+        FakeBackend.resumeWorker();
+        e.join();
         t.join();
-        try std.testing.expectEqual(@as(u64, 2), try encoded);
-        try used;
+        try std.testing.expect(encoded);
+        try std.testing.expectEqual(@as(u64, 2), try encode.epoch);
         try std.testing.expect(waited);
         try std.testing.expect(view.ok);
         try std.testing.expect(sa.handledThrough(&rt.streams[0]) >= 1);
         try std.testing.expectEqual(@as(u64, 1), m.streamSubmittedEpochForTest());
     }
-    FakeBackend.g_wait_delay_us.store(0, .release);
     try sa.runtimeFlushStream0(rt);
     try sa.runtimeSyncAll(rt);
 
@@ -1636,14 +1667,20 @@ test "residency #2343: a writable host view waits for the GPU work that uses the
     {
         const hold = sa.arrayOwnerHold(arr).?;
         const ctx = try m.getContext();
-        FakeBackend.g_wait_delay_us.store(50_000, .release);
-        defer FakeBackend.g_wait_delay_us.store(0, .release);
+        FakeBackend.pauseWorker();
+        defer FakeBackend.resumeWorker();
         var cb = try ctx.beginCommandBuffer(true);
         defer cb.release();
         try cb.addHold(hold);
         try cb.commitAsync();
         try std.testing.expectEqual(@as(u32, 1), hold.gpuCount());
-        try runBounded(View.read, .{arr});
+        var view: View = .{ .arr = arr };
+        const t = try std.Thread.spawn(.{}, View.run, .{&view});
+        const waited = !endsWithin(&view.done, NO_WAIT_MS);
+        FakeBackend.resumeWorker();
+        t.join();
+        try std.testing.expect(waited);
+        try std.testing.expect(view.ok);
         try std.testing.expectEqual(@as(u32, 0), hold.gpuCount());
     }
 
@@ -1679,9 +1716,7 @@ test "residency #2343: a writable host view waits for the GPU work that uses the
         const waited = !view.done.load(.acquire);
         _ = hold.releaseGpu();
         hold.ctx.notifyDrops();
-        var i: usize = 0;
-        while (i < 5_000 and !view.done.load(.acquire)) : (i += 1) _ = usleep(1_000);
-        const ended = view.done.load(.acquire);
+        const ended = endsWithin(&view.done, HANG_LIMIT_S * 1000);
         stop.store(true, .release);
         busy.join();
         t.join();
@@ -1702,9 +1737,7 @@ test "residency #2343: a writable host view waits for the GPU work that uses the
         try cb.addHold(hold);
         const opened = hold.openCount();
         const t = try std.Thread.spawn(.{}, View.run, .{&view});
-        var i: usize = 0;
-        while (i < 5_000 and !view.done.load(.acquire)) : (i += 1) _ = usleep(1_000);
-        const ended = view.done.load(.acquire);
+        const ended = endsWithin(&view.done, HANG_LIMIT_S * 1000);
         // Ends a view that did wait for this command buffer, so that the test fails and does not hang.
         cb.release();
         hold.ctx.notifyDrops();

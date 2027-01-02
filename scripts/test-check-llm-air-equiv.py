@@ -694,7 +694,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_mutant_changed_header_reaches_air_comparison(self) -> None:
         """Mutating qs_rope_math.h flows through build dump into AIR comparison with zero script edits."""
         mut_repo = _copy_worktree_for_mutant(self.tmp, "mut-header")
-        hdr = mut_repo / "packages/groups/common/include/qs_rope_math.h"
+        hdr = mut_repo / "packages/quickgroup-common/include/qs_rope_math.h"
         orig = hdr.read_text(encoding="utf-8")
         needle = "const float e = (a - (s - v)) + (b - v);"
         self.assertIn(needle, orig)
@@ -720,7 +720,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_mutant_changed_math_mode_reaches_air_comparison(self) -> None:
         """Mutating a KGDAG graph math group flows through build dump into AIR comparison with zero script edits."""
         mut_repo = _copy_worktree_for_mutant(self.tmp, "mut-math-mode")
-        gfile = mut_repo / "packages/groups/llm/src/graphs.zig"
+        gfile = mut_repo / "packages/quickgroup-llm/src/graphs.zig"
         orig = gfile.read_text(encoding="utf-8")
         needle = "const GROUP_DEFAULTS: fusion.gen_table.GroupDefaults = .{"
         self.assertIn(needle, orig)
@@ -755,8 +755,8 @@ class CheckLlmAirEquivTests(unittest.TestCase):
     def test_mutant_changed_entry_point_reaches_air_comparison(self) -> None:
         """Renaming an entry point in quickgroup-llm flows through build dump into AIR comparison with zero script edits."""
         mut_repo = _copy_worktree_for_mutant(self.tmp, "mut-entry-point")
-        root_zig = mut_repo / "packages/groups/llm/root.zig"
-        part_qk = mut_repo / "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
+        root_zig = mut_repo / "packages/quickgroup-llm/root.zig"
+        part_qk = mut_repo / "packages/quickgroup-llm/kernels/qs_llm_argmax_partials.qk.hpp"
         orig_root = root_zig.read_text(encoding="utf-8")
         orig_part = part_qk.read_text(encoding="utf-8")
         self.assertIn('"qs_llm_argmax_partials_f32"', orig_root)
@@ -927,7 +927,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             ("extra_tokens", "AIR-Change: llm_greedy_argmax_bf16_metal.metal #1340 extra"),
             ("wildcard_star", "AIR-Change: * #1340"),
             ("wildcard_all", "AIR-Change: all #1340"),
-            ("header_wildcard", "AIR-Change: header:packages/groups/* #1340"),
+            ("header_wildcard", "AIR-Change: header:packages/quickgroup-* #1340"),
             ("unknown_unit", "AIR-Change: kg_llm_nonexistent #1340"),
         ]
         for label, trailer_line in bad_trailers:
@@ -1002,8 +1002,8 @@ class CheckLlmAirEquivTests(unittest.TestCase):
 
     def test_header_trailer_scope_and_anti_wildcard_enforcement(self) -> None:
         """#1340: AIR-Change: header:<path> #<issue> covers only including units when the header actually changed."""
-        abi_hdr = "packages/groups/llm/kernels/qs_llm_abi.h"
-        kernel_hdr = "packages/groups/common/include/qs_kernel.h"
+        abi_hdr = "packages/quickgroup-llm/kernels/qs_llm_abi.h"
+        kernel_hdr = "packages/quickgroup-common/include/qs_kernel.h"
 
         # Case A: qs_llm_abi.h changed + kg_llm_argmax_partials AIR changed -> PASS with header trailer.
         cand_ok, m_ok, data_ok = self._copy_shared_dump("cand-1340-hdr-ok")

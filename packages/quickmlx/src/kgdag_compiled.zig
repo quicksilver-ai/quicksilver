@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single route & `op_contract` encoder owner for KGDAG-generated `mlx_*` compiled elementwise
-//! fusions (`packages/groups/fusion/src/mlx_compiled_graphs.zig`, `#1351`).
+//! fusions (`packages/quickgroup-fusion/src/mlx_compiled_graphs.zig`, `#1351`).
 //!
 //! Every kernel dispatched here is precompiled AOT into the single `.metallib` via `metal_units`
 //! under `.mlx_safe` and executes verbatim stock MLX 0.33.0 functors (0-ULP bit parity).

@@ -53,6 +53,7 @@ scripts/test-adapters.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:s
 scripts/test-build-dir-watch.sh	ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
+scripts/test-check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	-
 scripts/test-check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-consumer-fixture.sh	ci:ci.yml:macos-ci:package-graph	always	ci	-
@@ -84,6 +85,7 @@ scripts/test-qpk-metal.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-li
 scripts/test-qpk-migration.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-notices-symlink.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-optional-read-class.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
+scripts/test-qpk-other-repository.py	ci:ci.yml:quickpack-release-linux,ci:ci.yml:macos-ci:cpu,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-own-archives.sh	ci:ci.yml:quickpack-release-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-patch-differential.py	ci:ci.yml:quickpack-linux	always	quickpack	-
 scripts/test-qpk-patches.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-

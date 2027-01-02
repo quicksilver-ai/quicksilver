@@ -14,7 +14,7 @@ test {
     _ = @import("op_contract_tests.zig");
 }
 
-// The mlx half of the getter mode check in the `metal_units` test of src/tests.zig (#922 PR 1a / #1210 / #919 / #520 MM-2a):
+// The mlx half of the getter mode check in the `metal_units` test of packages/quicksilver-core/tests.zig (#922 PR 1a / #1210 / #919 / #520 MM-2a):
 // mlx getElemPso routes through `abi_caller` (`.mlx_stock`).
 test "metal_units: mlx elemBundle compiles .mlx_stock and refuses an unknown entry (#520 MM-2a)" {
     try std.testing.expectEqual(
@@ -553,7 +553,7 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
 // Completeness invariant (#919 / #520 MM-2b): every `mlx_*`-reachable Metal PSO lookup site lives in
 // one of six files (`ops.zig`, `mlx_nax_gemm.zig`, `mlx_nax_qmm.zig` and `mlx_nax_sdpa.zig` in `packages/quickgroup-ops-host/src`,
 // `mlx_mxfp.zig` and `mlx.zig` in `packages/quickmlx/src`), and each `get*Pso` helper delegates to an
-// exported `*Bundle` function that calls the single owner in `src/backend/math_mode.zig`
+// exported `*Bundle` function that calls the single owner in `packages/quicksilver-core/backend/math_mode.zig`
 // (`resolveMode` / `resolvePrimaryMode` / `resolveOrderMode` / `resolveFromOrder`).
 // When adding a new `mlx_*`-reachable unit or `get*Pso` helper, add its `.mlx_stock` mode in
 // `src/metal_units.zig`, route its `mlx_*` callers through `.mlx_abi`, and add a row to `sites`

@@ -782,6 +782,59 @@ assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 assert os.path.isfile(os.path.join(t5_home, '.quickdevice', 'device.yaml'))
 assert not os.path.exists(os.path.join(t5_dir, 'quickdevice.yaml'))
 
+# #2362: the user's file holds only what was declared, every program takes it, and a value that this
+# computer refuses leaves it as it was.
+t5_env = {'HOME': t5_home, 'PATH': os.environ['PATH']}
+t5_file = os.path.join(t5_home, '.quickdevice', 'device.yaml')
+with open(t5_file) as fh:
+    t5_text = fh.read()
+assert [l for l in t5_text.splitlines() if not l.startswith('#')] == ['schema_version: 1', 'add_tags:', '  - custom-box'], t5_text
+p = subprocess.run([qd_bin, 'probe', '--no-metal', '--json'], cwd=t5_dir, env=t5_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+assert p.returncode == 0 and json.loads(p.stdout)['tags'] == ['custom-box'], (p.returncode, p.stdout, p.stderr)
+t5_has_memory = json.loads(p.stdout)['provenance']['total_memory_bytes'] != 'missing'  # not on a computer without a GPU
+p =subprocess.run([qpk, 'list'], cwd=rt_dir, env=t5_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+for flag_args, want_key in [(['--feature', 'metal4'], 'features')] + ([(['--vram-gb', '7777'], 'vram_gb')] if t5_has_memory else []):
+    p = subprocess.run([qd_bin, 'declare', '--no-metal'] + flag_args, cwd=t5_dir, env=t5_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+    m = key_re.search(p.stderr)
+    assert p.returncode != 0 and m is not None and m.group(1) == want_key, (flag_args, p.returncode, p.stderr)
+    with open(t5_file) as fh:
+        assert fh.read() == t5_text, flag_args
+# #2090: an empty, blank or spaced override key gets the same refusal for the user's file and a complete
+# profile, and neither file changes.
+t5_complete = os.path.join(t5_dir, 'complete-2090.yaml')
+t5_complete_text = 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\n'
+with open(t5_complete, 'w') as fh:
+    fh.write(t5_complete_text)
+for ov_arg in ['=1', '  =1', ' TILE=1']:
+    want_key = ov_arg.split('=', 1)[0]
+    for path, text in [(t5_file, t5_text), (t5_complete, t5_complete_text)]:
+        p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', path, '--override', ov_arg], cwd=t5_dir, env=t5_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        want = f"quickdevice declare: '{path}' was not changed (key '{want_key}'): invalid override key (must be a C identifier [A-Za-z_][A-Za-z0-9_]*)"
+        assert p.returncode == 1 and want in p.stderr.splitlines(), (ov_arg, path, p.returncode, p.stdout, p.stderr)
+        with open(path) as fh:
+            assert fh.read() == text, (ov_arg, path)
+# The same file under another path gets the same check, before and after it exists.
+t5_link = os.path.join(ov_base, 't5-link')
+os.symlink(t5_home, t5_link)
+t5_new_home = os.path.join(ov_base, 't5-new-home')
+os.makedirs(t5_new_home)
+for home, cwd, spelling in (
+    (t5_home, os.path.dirname(t5_file), './device.yaml'),
+    (t5_home, t5_dir, f'{t5_home}//.quickdevice/../.quickdevice/device.yaml'),
+    (t5_home, t5_dir, os.path.join(t5_link, '.quickdevice', 'device.yaml')),
+    (t5_new_home, t5_new_home, '.quickdevice/device.yaml'),
+):
+    env = {'HOME': home, 'PATH': os.environ['PATH']}
+    p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', spelling, '--feature', 'metal4'], cwd=cwd, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+    m = key_re.search(p.stderr)
+    assert p.returncode != 0 and m is not None and m.group(1) == 'features', (spelling, p.returncode, p.stderr)
+with open(t5_file) as fh:
+    assert fh.read() == t5_text
+assert not os.path.exists(os.path.join(t5_new_home, '.quickdevice', 'device.yaml'))
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'QuickDevice.yaml'], cwd=t5_dir, env=t5_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+assert p.returncode != 0 and 'lower case' in p.stderr, (p.returncode, p.stderr)
+
 # Proof Test 6 (D05): declare --file quickdevice.yaml and QuickDevice.yaml both refused.
 for bad_name in ('quickdevice.yaml', 'QuickDevice.yaml'):
     p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', bad_name, '--tag', 'x'], cwd=t5_dir, env=ov_env, capture_output=True, text=True, timeout=HANG_LIMIT_S)

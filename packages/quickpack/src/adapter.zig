@@ -138,6 +138,7 @@ fn hasRegularMarker(allocator: Allocator, dir_fd: fsopen.Fd, dir_display: []cons
 // ── Extra Synthetic Transitive Dependencies ──────────────────────────────────
 
 fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.Map) !manifest.DepSpec {
+    try manifest.refuseLoginIn(dep_name, dmap, null);
     dmap.expectOnly(&EXTRA_DEP_KEYS, null) catch return error.InvalidAdapter;
     var kind: manifest.DepKind = .lib;
     if (dmap.getOptionalString("kind", null) catch return error.InvalidAdapter) |ks| {
@@ -469,7 +470,12 @@ pub const AdapterOverlay = struct {
     /// through `patchsrc` using `.field` semantics.
     pub fn loadOverlayFile(a: Allocator, io: std.Io, overlay_path: []const u8) !AdapterOverlay {
         _ = io;
-        var src = patchsrc.readWithMax(a, fsopen.CWD, overlay_path, adapter_max_bytes) catch |err| switch (err) {
+        return loadOverlayFileInDir(a, fsopen.CWD, overlay_path);
+    }
+
+    /// `loadOverlayFile` for the project in the folder `project_fd`.
+    pub fn loadOverlayFileInDir(a: Allocator, project_fd: fsopen.Fd, overlay_path: []const u8) !AdapterOverlay {
+        var src = patchsrc.readWithMax(a, project_fd, overlay_path, adapter_max_bytes) catch |err| switch (err) {
             patchsrc.Error.OutOfMemory => return error.OutOfMemory,
             patchsrc.Error.PathEscape => return error.PathEscape,
             else => return error.InvalidAdapter,
@@ -1977,6 +1983,23 @@ test "a backend under extra_deps keeps the files and the entrypoint of its short
     try std.testing.expectEqualDeep(want.files.items, got.files.items);
     const spec = got.entrypoints.get("metal") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(want.entrypoints.get("metal").?.library, spec.library);
+}
+
+test "error-path: AdapterOverlay.loadOverlayFileInDir" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ext.yaml", .data = "kind: overlay\nshim: shim.c\n" });
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, project_fd: fsopen.Fd) !void {
+            var overlay = try AdapterOverlay.loadOverlayFileInDir(a, project_fd, "ext.yaml");
+            defer overlay.deinit(a);
+            try std.testing.expectEqualStrings("shim.c", overlay.shim.?);
+        }
+    }.body, .{tmp.dir.handle});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.loadOverlayFileInDir(std.testing.allocator, tmp.dir.handle, "missing.yaml"));
 }
 
 test "error-path: parseExtraDepFromMap" {

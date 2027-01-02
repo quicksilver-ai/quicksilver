@@ -7,7 +7,7 @@
 //! host-copy validation (`acceptStruct`, `acceptStr`, `acceptLen`) live exclusively here.
 //!
 //! Enforced by `zigcheck` row `PLG-DLOPEN` (owners: `packages/fsopen/src/plugin_boundary.zig`
-//! and `src/backend/cuda_api.zig` for trusted system CUDA libraries).
+//! and `packages/quicksilver-core/backend/cuda_api.zig` for trusted system CUDA libraries).
 
 const std = @import("std");
 const builtin = @import("builtin");

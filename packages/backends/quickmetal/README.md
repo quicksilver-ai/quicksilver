@@ -54,7 +54,7 @@ The [backend overview](../README.md#example) has a program that shows whether th
 
 | File | What it holds |
 | --- | --- |
-| [src/backend/metal.zig](../../../src/backend/metal.zig) | The backend. |
+| [packages/quicksilver-core/backend/metal.zig](../../quicksilver-core/backend/metal.zig) | The backend. |
 | [src/plugin.zig](src/plugin.zig) | Exports it as a plugin. |
 | [quickpack.yaml](quickpack.yaml) | Describes the package for `qpk`. |
 

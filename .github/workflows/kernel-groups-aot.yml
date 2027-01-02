@@ -4,14 +4,13 @@ name: Kernel Groups AOT
     paths:
       - 'build.zig'
       - 'build.zig.zon'
-      - 'src/build.zig'
-      - 'src/build.zig.zon'
-      - 'packages/groups/**'
-      - 'packages/quickgroup-*-host/**'
+      - 'packages/quicksilver-core/build.zig'
+      - 'packages/quicksilver-core/build.zig.zon'
+      - 'packages/quickgroup-*/**'
       - 'tools/fusion_*'
       - 'tools/rdna_*'
       - 'packages/qs_nonfinite/**'
-      - 'src/backend/math_mode.zig'
+      - 'packages/quicksilver-core/backend/math_mode.zig'
       - 'scripts/check-kernel-groups-aot.sh'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
@@ -21,14 +20,13 @@ name: Kernel Groups AOT
     paths:
       - 'build.zig'
       - 'build.zig.zon'
-      - 'src/build.zig'
-      - 'src/build.zig.zon'
-      - 'packages/groups/**'
-      - 'packages/quickgroup-*-host/**'
+      - 'packages/quicksilver-core/build.zig'
+      - 'packages/quicksilver-core/build.zig.zon'
+      - 'packages/quickgroup-*/**'
       - 'tools/fusion_*'
       - 'tools/rdna_*'
       - 'packages/qs_nonfinite/**'
-      - 'src/backend/math_mode.zig'
+      - 'packages/quicksilver-core/backend/math_mode.zig'
       - 'scripts/check-kernel-groups-aot.sh'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
@@ -94,10 +92,16 @@ jobs:
       - name: Run quickgroup-common tests and AOT compile checks (CUDA, NVRTC, RDNA 3.5/4, CDNA3, IR, AMDGPU asm)
         run: |
           zig build quickgroup-common-test quickgroup-nax-int8-test quickgroup-nax-bf16-test kernel-groups-check qs-kg-validate qs-fusion-gen
-          (cd packages/groups/common && zig build test)
+          (cd packages/quickgroup-common && zig build test)
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
           rm -rf "${FUSION_OUT}"
-          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
+          group_args=()
+          for header in packages/quickgroup-*/kernels/*.qkh.hpp; do
+            folder="${header%/kernels/*}"
+            name="${folder#packages/quickgroup-}"
+            group_args+=(--group "${name//-/_}" "$folder" "$header")
+          done
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" "${group_args[@]}"
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --validator zig-out/bin/qs-kg-validate --fusion-dir "${FUSION_OUT}"
 
       - name: Verify gate-runner receipts

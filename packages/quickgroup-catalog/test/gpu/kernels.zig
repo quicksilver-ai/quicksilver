@@ -1,4 +1,4 @@
-//! Kernel bundles, precompiled metallibs and math modes. The kernels of a group are tested in packages/groups/<group>/test/gpu/.
+//! Kernel bundles, precompiled metallibs and math modes. The kernels of a group are tested in packages/quickgroup-<group>/test/gpu/.
 
 const std = @import("std");
 const qs = @import("quicksilver");

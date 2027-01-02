@@ -6,6 +6,8 @@ Each case runs a few qpk commands in a fresh project and then checks what the us
 All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -177,6 +179,95 @@ def rollback_past_damaged_files(p: Project) -> None:
             p.file("a", "data").write_text("damaged\n")
     p.ok("rollback")
     assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last good files"
+
+
+def previous_slot(p: Project, store: Path | None = None) -> Path:
+    """The folder that the pointer of `store`, or of the installed store, names."""
+    return p.dir / ".qpk-history" / ((store or p.dir / ".quickpack") / ".qpk-previous").read_text()
+
+
+def rollback_past_a_version_of_an_older_qpk(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    (p.dir / ".quickpack/.qpk-lock").write_text("version: 4\nsections: {}\n")
+    (pkg / "data").write_text("v3\n")
+    r = p.run("update")
+    assert r.returncode == 0 and "an older qpk wrote its lock" in r.stderr, r.stderr
+    r = p.run("gc")
+    assert r.returncode == 0 and r.stderr.count("qpk gc: kept") == 1, r.stderr
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last version that fits"
+
+
+def rollback_names_a_changed_version(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    slot = previous_slot(p)
+    (slot / "store/.DS_Store").write_text("x")
+    r = p.run("rollback")
+    assert r.returncode != 0 and "error: PreviousDamaged" in r.stderr, r.stderr
+    assert f"{slot.name}: its files changed" in r.stderr and "qpk lock" not in r.stderr, r.stderr
+    assert p.file("a", "data").read_text() == "v2\n", "a refused rollback changed the installed files"
+
+
+def uninstall_weight_points_to_a_version_that_fits(p: Project) -> None:
+    pkg = p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    changed = p.dir / ".quickpack/.qpk-lock"
+    second = changed.read_bytes()
+    p.ok("install", "--weight", "w")
+    slot = previous_slot(p)
+    assert (slot / "store/.qpk-lock").read_bytes() == second, "the pointer does not name the second version"
+    (slot / "store/.DS_Store").write_text("x")
+    p.ok("uninstall", "--weight", "w")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last version that fits"
+
+
+def uninstall_weight_with_a_broken_pointer(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("add", f"path:{p.package('b')}")
+    (previous_slot(p) / "store/.qpk-previous").write_text("../outside")
+    p.ok("uninstall", "--weight", "w")
+    assert not list(p.dir.glob(".qpk-history/*/store/weights/w")), "an older version with the weight is still there"
+    r = p.run("rollback")
+    assert r.returncode != 0 and "NoPreviousInstallation" in r.stderr, r.stderr
+
+
+def frozen_install_renews_the_lock_in_the_store(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    lock, copy = p.dir / "quickpack.lock", p.dir / ".quickpack/.qpk-lock"
+    before, inode = lock.read_bytes(), lock.stat().st_ino
+
+    def slots() -> list[str]:
+        return sorted(s.name for s in p.dir.glob(".qpk-history/*") if s.is_dir())
+
+    older = slots()
+    for option in ("--frozen", "--offline"):
+        copy.write_text("version: 4\nsections: {}\n")
+        p.ok("install", option)
+        assert copy.read_bytes() == before, f"{option} left an old lock in .quickpack"
+        assert slots() == older, f"{option} kept a second copy of the same files: {older} -> {slots()}"
+        assert (lock.read_bytes(), lock.stat().st_ino) == (before, inode), f"{option} wrote quickpack.lock"
+        installed = (p.dir / ".quickpack").stat().st_ino
+        p.ok("install", option)
+        assert (p.dir / ".quickpack").stat().st_ino == installed, f"{option} published a store that was good"
+        p.ok("verify")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "the way back is gone"
 
 
 def missing_older_version(p: Project) -> None:
@@ -627,9 +718,9 @@ class Monorepo:
         text = f"package:\n  name: {folder.name}\n  version: {version}\n  license: MIT\n"
         (folder / "quickpack.yaml").write_text(text + ("libs:\n" + needs if needs else ""))
 
-    def need(self, subdir: str, build: str = "") -> str:
+    def need(self, subdir: str, build: str = "", version: str = "^0.1.0") -> str:
         name = subdir.rsplit("/", 1)[-1]
-        text = f"  {name}:\n    source: github\n    repo: acme/mono\n    subdir: {subdir}\n    version: '^0.1.0'\n"
+        text = f"  {name}:\n    source: github\n    repo: acme/mono\n    subdir: {subdir}\n    version: '{version}'\n"
         return text + (f'    build: "{build}"\n' if build else "")
 
     def release(self, *subdirs: str, version: str = "0.1.0") -> None:
@@ -649,7 +740,7 @@ class Monorepo:
 
 
 MID_BUILD = "cat ../base/data > marker"
-TOP_BUILD = "cat ../../mid/marker ../../base/data > marker"
+TOP_BUILD = "cat ../mid/marker ../base/data > marker"
 
 
 def three_levels(p: Project) -> Monorepo:
@@ -657,14 +748,14 @@ def three_levels(p: Project) -> Monorepo:
     repo = Monorepo(p)
     repo.package("packages/base")
     repo.package("packages/mid", repo.need("packages/base"))
-    repo.package("packages/groups/top", repo.need("packages/mid", MID_BUILD))
-    repo.release("packages/base", "packages/mid", "packages/groups/top")
-    repo.depend("packages/groups/top", TOP_BUILD)
+    repo.package("packages/nested/top", repo.need("packages/mid", MID_BUILD))
+    repo.release("packages/base", "packages/mid", "packages/nested/top")
+    repo.depend("packages/nested/top", TOP_BUILD)
     return repo
 
 
 def build_finds_what_it_needs(p: Project) -> None:
-    """A build runs after those of its dependencies, and finds them where they are in the repository."""
+    """A build runs after those of its dependencies, and finds them beside itself, as in the project."""
     three_levels(p)
     p.install_built("mid", "top")
     assert p.file("mid", "marker").read_text() == "v1\n"
@@ -779,12 +870,12 @@ def approval_of_the_project_and_weights(p: Project) -> None:
 
 
 def build_with_another_repository(p: Project) -> None:
-    """A package from another repository lies in .quickpack/ at the top of the build folder."""
+    """A package from another repository lies beside the package too."""
     other = commit_on_github(p, p.package("other"), "other")
     repo = Monorepo(p)
-    repo.package("packages/groups/top", "  other:\n" + other)
-    repo.release("packages/groups/top")
-    repo.depend("packages/groups/top", "cat ../../../.quickpack/libs/other/data > marker")
+    repo.package("packages/nested/top", "  other:\n" + other)
+    repo.release("packages/nested/top")
+    repo.depend("packages/nested/top", "cat ../other/data > marker")
     p.install_built("top")
     assert p.file("top", "marker").read_text() == "v1\n"
 
@@ -814,16 +905,273 @@ def builds_in_a_circle(p: Project) -> None:
 
 
 def nested_packages_in_one_build(p: Project) -> None:
+    """Two packages lie side by side in a build, also if one holds the other in their repository."""
     repo = Monorepo(p)
     repo.package("packages/in")
     repo.package("packages/in/side")
     repo.package("packages/top", repo.need("packages/in") + repo.need("packages/in/side"))
     repo.release("packages/in", "packages/in/side", "packages/top")
-    repo.depend("packages/top", BUILD)
-    p.ok("approve", "top")
-    r = p.run("install")
-    assert r.returncode != 0 and "one of these folders holds the other" in r.stderr, r.stderr[-400:]
-    assert not p.file("top", "data").exists(), "a failed install left files"
+    repo.depend("packages/top", "cat ../in/data ../side/data > marker")
+    p.install_built("top")
+    assert p.file("top", "marker").read_text() == "v1\nv1\n"
+
+
+def neighbour(folder: Path, *paths: str) -> None:
+    """The build.zig.zon of the package names the folders `paths`. qpk only reads it."""
+    text = "".join(f'.@"{i}" = .{{ .path = "{path}" }}, ' for i, path in enumerate(paths))
+    (folder / "build.zig.zon").write_text(f".{{ .dependencies = .{{ {text}}} }}\n")
+
+
+def two_versions(p: Project, later: str = "0.1.5", want: str = "^0.1.5") -> Monorepo:
+    """The project has `one` with base 0.1.3. Then base `later` and `two`, which wants it, are released."""
+    repo = Monorepo(p)
+    repo.package("packages/base", version="0.1.3", data="old")
+    repo.package("packages/one", repo.need("packages/base"))
+    neighbour(repo.dir / "packages/one", "../base")
+    repo.release("packages/base", version="0.1.3")
+    git(repo.dir, "tag", "one-v0.1.0")
+    repo.depend("packages/one")
+    repo.package("packages/base", version=later, data="new")
+    repo.package("packages/two", repo.need("packages/base", version=want))
+    neighbour(repo.dir / "packages/two", "../base")
+    repo.release("packages/base", version=later)
+    git(repo.dir, "tag", "two-v0.1.0")
+    return repo
+
+
+def add_two(p: Project, repo: Monorepo) -> None:
+    p.deps["libs"]["two"] = repo.need("packages/two").split(":\n", 1)[1]
+    p.write()
+
+
+def refuses_two_versions(p: Project, *command: str, users: "tuple[str, ...]" = ("one", "two")) -> None:
+    before = (p.dir / "quickpack.lock").read_bytes()
+    r = p.run(*command)
+    end = r.stderr.strip()
+    assert r.returncode != 0 and "error: DependencyVersionConflict" in end, f"{command}: rc {r.returncode}: {end[-600:]}"
+    for text in ("two versions of 'base'", "`qpk update` takes it", *(f"'{user}'" for user in users)):
+        assert text in end, f"{command}: no {text!r} in: {end[-900:]}"
+    assert (p.dir / "quickpack.lock").read_bytes() == before, f"{command} changed the lock"
+
+
+def two_versions_beside_a_neighbour(p: Project) -> None:
+    """`one` and `two` both name ../base, and only one version can lie there. The printed update helps."""
+    add_two(p, two_versions(p))
+    refuses_two_versions(p, "lock")
+    p.ok("update")
+    p.ok("lock")
+    p.ok("install", "--frozen")
+    slots = sorted(f.name for f in (p.dir / ".quickpack/libs").iterdir())
+    assert slots == ["base", "one", "two"], f"the project has {slots}"
+    assert p.file("base", "data").read_text() == "new\n"
+
+
+def two_versions_that_never_meet(p: Project) -> None:
+    add_two(p, two_versions(p, "0.2.0", "^0.2.0"))
+    for command in (("lock",), ("update", "one"), ("update",)):
+        refuses_two_versions(p, *command)
+
+
+def two_versions_and_another_repository(p: Project) -> None:
+    """`one` names ../base, so the other user is refused wherever it comes from, also with a build of its own."""
+    cases = ((("../base",), ""), ((".quickpack/libs/base", "../base"), ""), ((".quickpack/libs/base",), BUILD))
+    for count, (places, build) in enumerate(cases):
+        q = Project(p.root / f"case{count}", p.qpk)
+        repo = two_versions(q, "0.2.0", "^0.2.0")
+        far = q.package("far")
+        text = far / "quickpack.yaml"
+        text.write_text(text.read_text() + "libs:\n" + repo.need("packages/base", version="^0.2.0"))
+        neighbour(far, *places)
+        q.deps["libs"]["far"] = commit_on_github(q, far, "far") + (f'    build: "{build}"\n' if build else "")
+        q.write()
+        refuses_two_versions(q, "lock", users=("one", "far"))
+
+
+def two_versions_in_two_builds(p: Project) -> None:
+    """qpk builds both users, each in a folder of its own with its own version, so the project may have two."""
+    repo = Monorepo(p)
+    repo.package("packages/base", data="old")
+    repo.release("packages/base")
+    repo.package("packages/base", version="0.2.0", data="new")
+    repo.release("packages/base", version="0.2.0")
+    for name, want in (("left", "^0.1.0"), ("right", "^0.2.0")):
+        folder = p.package(name)
+        text = folder / "quickpack.yaml"
+        text.write_text(text.read_text() + "libs:\n" + repo.need("packages/base", version=want))
+        neighbour(folder, ".quickpack/libs/base", "../base")
+        build = "cat .quickpack/libs/base/data > marker"
+        p.deps["libs"][name] = commit_on_github(p, folder, name) + f'    build: "{build}"\n'
+    p.write()
+    p.ok("lock")
+    p.ok("install", "--no-build")
+    p.ok("install", "--no-build", "--frozen")
+    p.ok("install", "--no-build", "left")
+    p.install_built("left", "right")
+    assert p.file("left", "marker").read_text() == "old\n"
+    assert p.file("right", "marker").read_text() == "new\n"
+    p.ok("install", "--frozen")
+    p.ok("verify")
+    # The build of the project reads the files of `left` too, and there ../base is only one version.
+    neighbour(p.dir, ".quickpack/libs/left")
+    for command in (("lock",), ("install", "--frozen")):
+        refuses_two_versions(p, *command, users=("left", "right"))
+
+
+def lock_with_two_versions(p: Project) -> None:
+    """The lock of an older qpk with two versions beside a neighbour. Every byte is fixed."""
+    add_two(p, two_versions(p))
+    (p.dir / "quickpack.lock").write_text(OLDER_TWO_VERSIONS_LOCK)
+    for command in (("install", "--frozen"), ("install",), ("lock",)):
+        refuses_two_versions(p, *command)
+    p.ok("update")
+    p.ok("install", "--frozen")
+    assert p.file("base", "data").read_text() == "new\n"
+
+
+def installed_two_versions(p: Project) -> None:
+    """An older qpk has installed both versions, so an install finds everything in place."""
+    repo = two_versions(p)
+    p.ok("install")
+    libs, kept = p.dir / ".quickpack/libs", p.root / "kept"
+    shutil.copytree(libs, kept)
+    one = p.deps["libs"].pop("one")
+    add_two(p, repo)
+    p.ok("lock")
+    p.ok("install")
+    second = next(line.strip(" :") for line in OLDER_TWO_VERSIONS_LOCK.splitlines() if line.startswith("      base__qpk_"))
+    (libs / "base").rename(libs / second)
+    for name in ("one", "base"):
+        shutil.copytree(kept / name, libs / name)
+    p.deps["libs"] = {"one": one, "two": p.deps["libs"]["two"]}
+    p.write()
+    (p.dir / "quickpack.lock").write_text(OLDER_TWO_VERSIONS_LOCK)
+    p.ok("verify")
+    for command in (("install", "--frozen"), ("install", "--offline"), ("install",)):
+        refuses_two_versions(p, *command)
+    p.ok("update")
+    p.ok("install", "--frozen")
+    assert p.file("base", "data").read_text() == "new\n"
+
+
+def only_version_gets_the_plain_name(p: Project) -> None:
+    """The last user of the locked base goes away or moves on. The new base then lies where its user looks for it."""
+    def slots(root: Path) -> list[str]:
+        return sorted(f.name for f in (root / ".quickpack/libs").iterdir())
+
+    q = Project(p.root / "replaced", p.qpk)
+    repo = two_versions(q)
+    q.ok("install")
+    del q.deps["libs"]["one"]
+    add_two(q, repo)
+    q.ok("lock")
+    q.ok("install")
+    q.ok("install", "--frozen")
+    assert slots(q.dir) == ["base", "two"], f"after another package: {slots(q.dir)}"
+    assert q.file("base", "data").read_text() == "new\n"
+
+    # A lock of an older qpk, which left the plain name to the version that is gone.
+    lock = q.dir / "quickpack.lock"
+    good = lock.read_text()
+    second = next(line.strip(" :") for line in OLDER_TWO_VERSIONS_LOCK.splitlines() if line.startswith("      base__qpk_"))
+    lock.write_text(good.replace("      base:\n", f"      {second}:\n").replace(".quickpack/libs/base\n", f".quickpack/libs/{second}\n"))
+    q.ok("lock")
+    assert lock.read_text() == good, f"qpk lock did not repair it:\n{lock.read_text()}"
+
+    for scope in ((), ("-g",)):
+        q = Project(p.root / f"moved{len(scope)}", p.qpk)
+        repo = two_versions(q)
+        root = q.dir
+        if scope:
+            root = q.root / "home/global"
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+            git(repo.dir, "tag", "-d", "base-v0.1.5")
+            q.ok("lock", *scope)
+            git(repo.dir, "tag", "base-v0.1.5")
+        q.ok("install", *scope)
+        repo.package("packages/one", repo.need("packages/base", version="^0.1.5"), version="0.1.1")
+        repo.release("packages/one", version="0.1.1")
+        q.ok("update", *scope, "one")
+        # An update of the user's own packages installs them too.
+        if not scope:
+            q.ok("install")
+        q.ok("install", *scope, "--frozen")
+        q.ok("verify", *scope)
+        assert slots(root) == ["base", "one"], f"after a new version {scope}: {slots(root)}"
+        assert (root / ".quickpack/libs/base/data").read_text() == "new\n"
+
+
+# Written by the qpk of commit 106c9341e for `lock_with_two_versions`.
+OLDER_TWO_VERSIONS_LOCK = """\
+# Auto-generated by quickpack (qpk). Do not edit manually.
+version: 5
+sections:
+  cpu/macos/arm64:
+    backend: cpu
+    os: macos
+    arch: arm64
+    build_mode: no-build
+    resolution: "276a26d053ae44dbf543ee7850009cd1fe59db350b5ca7466c05d4583c2917ef"
+    packages:
+      base:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/acme/mono.git
+        subdir: packages/base
+        base_identity_sha256: qpk-base-inputs-v1:82312ea5bfbc6a4847657559b185ed03bb582759f569ee77cf4809860a7bdcc6
+        commit: 9d9a233e1aeec4ecd6c2d0ea9582de12d3d965a9
+        install_path: .quickpack/libs/base
+        source_sha256: sha256-tree-v2:34d124befea651f80027803a8f88d384d5747fa231b2a87645938713c6c88118
+        prepared_sha256: sha256-tree-v2:34d124befea651f80027803a8f88d384d5747fa231b2a87645938713c6c88118
+        edges:
+          - from: one
+            want: ^0.1.0
+            tag: base-v0.1.3
+      base__qpk_fda179bf3d3abe0b16c2384b:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/acme/mono.git
+        subdir: packages/base
+        base_identity_sha256: qpk-base-inputs-v1:82312ea5bfbc6a4847657559b185ed03bb582759f569ee77cf4809860a7bdcc6
+        commit: df26a132215f461714f8b85692ca3565771d057f
+        install_path: .quickpack/libs/base__qpk_fda179bf3d3abe0b16c2384b
+        source_sha256: sha256-tree-v2:ba861a85b48cdc740916ef3a1fbb7d8565b0003ec8f8ce27a90af642a51de85b
+        prepared_sha256: sha256-tree-v2:ba861a85b48cdc740916ef3a1fbb7d8565b0003ec8f8ce27a90af642a51de85b
+        edges:
+          - from: two
+            want: ^0.1.5
+            tag: base-v0.1.5
+      one:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/acme/mono.git
+        subdir: packages/one
+        base_identity_sha256: qpk-base-inputs-v1:9b5da48b4041b826c2136c082cfa2ca2792d1c7c35310c454fdc4c116d71acd2
+        commit: 9d9a233e1aeec4ecd6c2d0ea9582de12d3d965a9
+        install_path: .quickpack/libs/one
+        source_sha256: sha256-tree-v2:b8aff93f2cf16a68d59841ec9190e069f6e770c270f2be68185c09ac84ea398b
+        prepared_sha256: sha256-tree-v2:b8aff93f2cf16a68d59841ec9190e069f6e770c270f2be68185c09ac84ea398b
+        edges:
+          - from: root:app
+            want: ^0.1.0
+            tag: one-v0.1.0
+            request_sha256: 956f97f1fd7ea11868d8bff8326e5bb174e9b10c700ab97b20f46b4cc01637d6
+      two:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/acme/mono.git
+        subdir: packages/two
+        base_identity_sha256: qpk-base-inputs-v1:d838adec921999b1f3d1ad5faa7943fdadd2d93b2a9ff24813b6b4158ca04103
+        commit: df26a132215f461714f8b85692ca3565771d057f
+        install_path: .quickpack/libs/two
+        source_sha256: sha256-tree-v2:7f73a4ee5224db11b134f3947ccfde4b061d235b2e03d39f65a688d8710ba01e
+        prepared_sha256: sha256-tree-v2:7f73a4ee5224db11b134f3947ccfde4b061d235b2e03d39f65a688d8710ba01e
+        edges:
+          - from: root:app
+            want: ^0.1.0
+            tag: two-v0.1.0
+            request_sha256: 3f14bae4378704c0622780dab39177ca9712a8739f150508db451fa5f44cbfac
+"""
 
 
 def program_from_source(p: Project) -> None:
@@ -833,15 +1181,23 @@ def program_from_source(p: Project) -> None:
     plain = manifest.read_text()
     script = "scripts:\n  build: mkdir -p out && echo '#!/bin/sh' > out/tool && chmod 755 out/tool\n"
     manifest.write_text(plain + script)
-    p.ok("install")
+    building = "qpk: building 'dep'"
+    r = p.run("install")
+    assert r.returncode == 0 and building not in r.stderr, r.stderr[-400:]
     assert not p.file("dep", "out").exists(), "the script of a package without a command ran"
     manifest.write_text(plain + "bin:\n  tool: out/tool\n" + script)
     r = p.run("install")
     assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    assert building not in r.stderr, r.stderr[-400:]
     p.ok("approve", "dep")
-    p.ok("install")
+    r = p.run("install")
+    assert r.returncode == 0 and r.stderr.count(building) == 1, r.stderr[-400:]
     assert p.file("dep", "out/tool").exists(), "the program was not built"
     p.ok("verify")
+    p.ok("clean")
+    r = p.run("install")
+    assert r.returncode == 0 and building not in r.stderr, "qpk says that it builds, but it took the stored build"
+    assert p.file("dep", "out/tool").exists(), "the stored build was not used"
     manifest.write_text(plain + "bin:\n  tool: out/other\n" + script)
     p.ok("approve", "dep")
     r = p.run("install")
@@ -1551,6 +1907,41 @@ def publish_needs_the_locked_files(p: Project) -> None:
     assert r.returncode != 0 and "may not set 'PATH'" in r.stderr, f"a refused setting: {r.stderr.strip()[-400:]}"
 
 
+def publish_needs_the_installed_shim(p: Project) -> None:
+    depend_on_commit(p, p.package("dep"))
+    p.deps["libs"]["dep"] += "    adapter: adapter.yaml\n"
+    p.write()
+    (p.dir / "adapter.yaml").write_text("adapter:\n  kind: overlay\n  shim: shim.c\n")
+    shim = p.dir / "shim.c"
+    shim.write_text("int first;\n")
+    p.ok("install")
+    p.ok("notices", "--write")
+    p.ok("citations", "--write")
+    (p.dir / ".gitignore").write_text(".quickpack/\n.qpk-history/\n")
+    git(p.dir, "init", "-q", "-b", "main")
+    git(p.dir, "add", "-A")
+    git(p.dir, "commit", "-qm", "first")
+
+    # The commit counts, not the file in the folder.
+    shim.write_text("int second;\n")
+    r = p.run("publish", "--check")
+    assert r.returncode == 0, f"publish refuses a commit that matches its lock: {messages(r)}"
+    git(p.dir, "commit", "-qam", "another shim")
+    shim.write_text("int first;\n")
+    r = p.run("publish", "--check")
+    assert r.returncode != 0, "publish takes a commit with another shim than the installed one"
+    assert "qpk publish: the adapter shim 'shim.c' of 'dep' changed" in r.stderr, messages(r)
+    assert "commit the shim and quickpack.lock" in r.stderr, messages(r)
+
+    shim.write_text("int second;\n")
+    p.ok("install")
+    p.ok("notices", "--write")
+    p.ok("citations", "--write")
+    git(p.dir, "commit", "-qam", "the lock of the new shim")
+    r = p.run("publish", "--check")
+    assert r.returncode == 0, f"publish refuses the new shim after an install: {messages(r)}"
+
+
 CASES = (
     update_keeps_builds,
     named_update_keeps_builds,
@@ -1562,6 +1953,11 @@ CASES = (
     gc_after_clean,
     rollback_after_lock,
     rollback_past_damaged_files,
+    rollback_past_a_version_of_an_older_qpk,
+    rollback_names_a_changed_version,
+    uninstall_weight_points_to_a_version_that_fits,
+    uninstall_weight_with_a_broken_pointer,
+    frozen_install_renews_the_lock_in_the_store,
     missing_older_version,
     pinned_weight_stays,
     second_uninstall_frees_the_weight,
@@ -1597,6 +1993,13 @@ CASES = (
     package_at_the_top_keeps_only_its_files,
     builds_in_a_circle,
     nested_packages_in_one_build,
+    two_versions_beside_a_neighbour,
+    two_versions_that_never_meet,
+    two_versions_and_another_repository,
+    two_versions_in_two_builds,
+    lock_with_two_versions,
+    installed_two_versions,
+    only_version_gets_the_plain_name,
     failed_build_leaves_nothing,
     program_from_source,
     compiled_program_from_source,
@@ -1628,6 +2031,7 @@ CASES = (
     weight_that_fits_no_model,
     table_of_two_weight_packs,
     publish_needs_the_locked_files,
+    publish_needs_the_installed_shim,
 )
 
 

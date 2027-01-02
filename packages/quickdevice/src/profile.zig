@@ -21,6 +21,7 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const isSafeEndpointName = @import("backend_catalog").isSafeEndpointName;
 
 pub const isSafeCIdent = @import("backend_catalog").isSafeCIdent;
+pub const INVALID_OVERRIDE_KEY = "invalid override key (must be a C identifier [A-Za-z_][A-Za-z0-9_]*)";
 
 /// Validates safe environment variable / override values: refuses NUL, CR, and LF.
 /// Single owner shared by `quickdevice` and `quickpack`.
@@ -481,19 +482,14 @@ pub const DeclareFlags = struct {
 pub const DeclareError = error{
     UnsetFlagValue,
     InvalidOverride,
+    InvalidOverrideKey,
     InconsistentProfile,
     OutOfMemory,
 };
 
-/// Applies `quickdevice declare` flags to `p`, stamping `.declared` provenance on all scalar
-/// fields, refusing unset scalar flag values (naming the offending flag in `bad_flag_out`),
-/// normalizing identity, and verifying `checkPresence`.
-pub fn applyDeclareFlags(
-    p: *DeviceProfile,
-    allocator: Allocator,
-    flags: DeclareFlags,
-    bad_flag_out: ?*[]const u8,
-) DeclareError!void {
+/// Refuses flag values that are unset, an override without `=` and an override key that is not a C
+/// identifier, and names the flag or key in `bad_flag_out`.
+pub fn checkDeclareFlags(flags: DeclareFlags, bad_flag_out: ?*[]const u8) error{ UnsetFlagValue, InvalidOverride, InvalidOverrideKey }!void {
     inline for (DECLARE_SCALAR_FLAGS) |entry| {
         if (flags.getScalar(entry.field)) |val| {
             if (isUnset(entry.field, val)) {
@@ -503,11 +499,26 @@ pub fn applyDeclareFlags(
         }
     }
     for (flags.overrides) |kv_raw| {
-        if (std.mem.indexOfScalar(u8, kv_raw, '=') == null) {
+        const eq = std.mem.indexOfScalar(u8, kv_raw, '=') orelse {
             if (bad_flag_out) |out| out.* = kv_raw;
             return error.InvalidOverride;
+        };
+        if (!isSafeCIdent(kv_raw[0..eq])) {
+            if (bad_flag_out) |out| out.* = kv_raw[0..eq];
+            return error.InvalidOverrideKey;
         }
     }
+}
+
+/// Applies `quickdevice declare` flags to `p`, stamping `.declared` provenance on all scalar
+/// fields, normalizing identity, and verifying `checkPresence`.
+pub fn applyDeclareFlags(
+    p: *DeviceProfile,
+    allocator: Allocator,
+    flags: DeclareFlags,
+    bad_flag_out: ?*[]const u8,
+) DeclareError!void {
+    try checkDeclareFlags(flags, bad_flag_out);
 
     const prior_source = p.source;
     p.source = .declared;

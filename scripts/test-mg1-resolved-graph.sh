@@ -3,7 +3,7 @@
 # Exercises `qs_build.addGraphAuditStep(b, qs_dep, opts)` + `qs_dep.artifact("zigcheck") --resolved-graph`
 # across all red fixtures (plugins#18 r1/r2 MA-MJ/MC/MD/ME/X2-X6, helper indirection, alias_root3,
 # test-block alias, WriteFiles copy of qs_metal.m, cwd_relative second checkout with -Dquicksilver=true/false,
-# include_dirs src/c, -Dprecompile-metal=false-only duplicate, INCOMPLETE unresolvable path,
+# include_dirs packages/quicksilver-core/c, -Dprecompile-metal=false-only duplicate, INCOMPLETE unresolvable path,
 # hijacked/undeclared override_dep_roots) and the full false-positive control set.
 set -euo pipefail
 
@@ -25,8 +25,8 @@ KIT_OV_DIR="$TMP_REAL/staged-kit"
 TNAX_OV_DIR="$TMP_REAL/staged-turbonax"
 SECOND_QS="$TMP_REAL/other-checkout"
 
-mkdir -p "$HARNESS/src/quicksilver" "$HARNESS/deps/quicksilver/src" "$KIT_DIR/include" "$KIT_DIR/src" "$TNAX_DIR/src" \
-  "$KIT_OV_DIR/include" "$KIT_OV_DIR/src" "$TNAX_OV_DIR/src" "$SECOND_QS/src" \
+mkdir -p "$HARNESS/src/quicksilver" "$HARNESS/deps/quicksilver/packages/quicksilver-core" "$KIT_DIR/include" "$KIT_DIR/src" "$TNAX_DIR/src" \
+  "$KIT_OV_DIR/include" "$KIT_OV_DIR/src" "$TNAX_OV_DIR/src" "$SECOND_QS/packages/quicksilver-core" \
   "$TMP_REAL/gc" "$TMP_REAL/cache" "$TMP_REAL/out"
 
 # Minimal non-Quicksilver zon dependencies (`turbonax` and `mlx_serve_kit`).
@@ -71,17 +71,17 @@ cat > "$SECOND_QS/build.zig.zon" <<'ZON'
     .version = "0.1.0",
     .fingerprint = 0x1122334455667788,
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "build.zig.zon", "src" },
+    .paths = .{ "build.zig.zon", "packages" },
     .dependencies = .{},
 }
 ZON
-cat > "$SECOND_QS/src/root.zig" <<'ZIG'
+cat > "$SECOND_QS/packages/quicksilver-core/root.zig" <<'ZIG'
 pub const other: u32 = 1;
 ZIG
 
 # Simulated vendored/submodule Quicksilver copy INSIDE the consumer root (`deps/quicksilver/`).
 cp "$SECOND_QS/build.zig.zon" "$HARNESS/deps/quicksilver/build.zig.zon"
-cp "$SECOND_QS/src/root.zig" "$HARNESS/deps/quicksilver/src/root.zig"
+cp "$SECOND_QS/packages/quicksilver-core/root.zig" "$HARNESS/deps/quicksilver/packages/quicksilver-core/root.zig"
 
 # Compute relative path from $HARNESS to $ROOT_REAL for `build.zig.zon` and `b.path` / `@import`.
 REL_QS="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$ROOT_REAL" "$HARNESS")"
@@ -151,7 +151,7 @@ pub fn stubCheck() usize {
 ZIG
 
 cat > "$HARNESS/src/alias_root3.zig" <<ZIG
-const llm = @import("../$REL_QS/packages/groups/llm/root.zig");
+const llm = @import("../$REL_QS/packages/quickgroup-llm/root.zig");
 pub fn sneak() usize {
     return llm.CORE_ENTRIES.len;
 }
@@ -162,7 +162,7 @@ pub fn innocent() usize {
     return 1;
 }
 test "hidden core import" {
-    _ = @import("../$REL_QS/src/types.zig");
+    _ = @import("../$REL_QS/packages/quicksilver-core/types.zig");
 }
 ZIG
 
@@ -172,7 +172,7 @@ const qs_build = @import("quicksilver");
 
 fn makeRogueHelper(b: *std.Build, qs_dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     return b.createModule(.{
-        .root_source_file = qs_dep.path("src/root.zig"),
+        .root_source_file = qs_dep.path("packages/quicksilver-core/root.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -230,6 +230,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         m.addIncludePath(qd.path("include"));
+        m.addIncludePath(qd.path("packages/quicksilver-core/include"));
         break :blk m;
     } else b.createModule(.{
         .root_source_file = b.path("src/stub_main.zig"),
@@ -245,26 +246,26 @@ pub fn build(b: *std.Build) void {
     if (std.mem.eql(u8, case, "ma_cwd_relative")) {
         const qs_root: std.Build.LazyPath = .{ .cwd_relative = qs_src_opt };
         main_mod.addImport("rogue", b.createModule(.{
-            .root_source_file = qs_root.path(b, "src/root.zig"),
+            .root_source_file = qs_root.path(b, "packages/quicksilver-core/root.zig"),
             .target = target,
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "mc_renamed_opt")) {
         const lp: std.Build.LazyPath = .{ .cwd_relative = qs_src_opt };
         main_mod.addImport("rogue", b.createModule(.{
-            .root_source_file = lp.path(b, "src/root.zig"),
+            .root_source_file = lp.path(b, "packages/quicksilver-core/root.zig"),
             .target = target,
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "md_path_join")) {
         main_mod.addImport("rogue", b.createModule(.{
-            .root_source_file = b.path(b.pathJoin(&.{ qs_rel_opt, "src/root.zig" })),
+            .root_source_file = b.path(b.pathJoin(&.{ qs_rel_opt, "packages/quicksilver-core/root.zig" })),
             .target = target,
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "me_concat")) {
-        const root_p = b.fmt("{s}/src/" ++ "root.zig", .{qs_rel_opt});
-        const metal_p = b.fmt("{s}/src/c/qs_" ++ "metal.m", .{qs_rel_opt});
+        const root_p = b.fmt("{s}/packages/quicksilver-core/" ++ "root.zig", .{qs_rel_opt});
+        const metal_p = b.fmt("{s}/packages/quicksilver-core/c/qs_" ++ "metal.m", .{qs_rel_opt});
         const rm = b.createModule(.{
             .root_source_file = .{ .cwd_relative = root_p },
             .target = target,
@@ -274,26 +275,26 @@ pub fn build(b: *std.Build) void {
         main_mod.addImport("rogue", rm);
     } else if (std.mem.eql(u8, case, "mg_b_path")) {
         main_mod.addImport("rogue", b.createModule(.{
-            .root_source_file = b.path(b.fmt("{s}/src/root.zig", .{qs_rel_opt})),
+            .root_source_file = b.path(b.fmt("{s}/packages/quicksilver-core/root.zig", .{qs_rel_opt})),
             .target = target,
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "mh_dep_path")) {
-        const lp = qs_dep.?.path("src/root.zig");
+        const lp = qs_dep.?.path("packages/quicksilver-core/root.zig");
         main_mod.addImport("rogue", b.createModule(.{
             .root_source_file = lp,
             .target = target,
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "mj_dep_metal")) {
-        main_mod.addCSourceFile(.{ .file = qs_dep.?.path("src/c/qs_metal.m") });
+        main_mod.addCSourceFile(.{ .file = qs_dep.?.path("packages/quicksilver-core/c/qs_metal.m") });
     } else if (std.mem.eql(u8, case, "x2_chained")) {
         main_mod.addImport("rogue", b.createModule(.{
             .root_source_file = b.dependency("quicksilver", .{
                 .target = target,
                 .optimize = optimize,
                 .@"precompile-metal" = precompile,
-            }).path("src/root.zig"),
+            }).path("packages/quicksilver-core/root.zig"),
             .target = target,
             .optimize = optimize,
         }));
@@ -303,7 +304,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .@"precompile-metal" = precompile,
-            }).?.path("src/root.zig"),
+            }).?.path("packages/quicksilver-core/root.zig"),
             .target = target,
             .optimize = optimize,
         }));
@@ -314,7 +315,7 @@ pub fn build(b: *std.Build) void {
             .@"precompile-metal" = precompile,
         })) |d| {
             main_mod.addImport("rogue", b.createModule(.{
-                .root_source_file = d.path("src/root.zig"),
+                .root_source_file = d.path("packages/quicksilver-core/root.zig"),
                 .target = target,
                 .optimize = optimize,
             }));
@@ -324,7 +325,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .@"precompile-metal" = precompile,
-        }) orelse return).path("src/root.zig");
+        }) orelse return).path("packages/quicksilver-core/root.zig");
         main_mod.addImport("rogue", b.createModule(.{
             .root_source_file = lp,
             .target = target,
@@ -346,28 +347,28 @@ pub fn build(b: *std.Build) void {
         }));
     } else if (std.mem.eql(u8, case, "writefiles_copy_metal")) {
         const wf = b.addWriteFiles();
-        const copied = wf.addCopyFile(qs_dep.?.path("src/c/qs_metal.m"), "x.m");
+        const copied = wf.addCopyFile(qs_dep.?.path("packages/quicksilver-core/c/qs_metal.m"), "x.m");
         main_mod.addCSourceFile(.{ .file = copied });
     } else if (std.mem.eql(u8, case, "cwd_second_checkout")) {
         const sec: std.Build.LazyPath = .{ .cwd_relative = second_qs_opt };
         main_mod.addImport("rogue", b.createModule(.{
-            .root_source_file = sec.path(b, "src/root.zig"),
+            .root_source_file = sec.path(b, "packages/quicksilver-core/root.zig"),
             .target = target,
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "include_src_c")) {
-        main_mod.addIncludePath(qs_dep.?.path("src/c"));
+        main_mod.addIncludePath(qs_dep.?.path("packages/quicksilver-core/c"));
     } else if (std.mem.eql(u8, case, "precompile_false_only")) {
         if (!precompile) {
             main_mod.addImport("rogue", b.createModule(.{
-                .root_source_file = qs_dep.?.path("src/root.zig"),
+                .root_source_file = qs_dep.?.path("packages/quicksilver-core/root.zig"),
                 .target = target,
                 .optimize = optimize,
             }));
         }
     } else if (std.mem.eql(u8, case, "vendored_qs_in_root")) {
         main_mod.addImport("rogue", b.createModule(.{
-            .root_source_file = b.path("deps/quicksilver/src/root.zig"),
+            .root_source_file = b.path("deps/quicksilver/packages/quicksilver-core/root.zig"),
             .target = target,
             .optimize = optimize,
         }));
@@ -378,9 +379,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }));
     } else if (std.mem.eql(u8, case, "link_object_static_path")) {
-        main_mod.addObjectFile(qs_dep.?.path("src/c/qs_metal.m"));
+        main_mod.addObjectFile(qs_dep.?.path("packages/quicksilver-core/c/qs_metal.m"));
     } else if (std.mem.eql(u8, case, "link_object_assembly_file")) {
-        main_mod.addAssemblyFile(qs_dep.?.path("src/c/qs_metal.m"));
+        main_mod.addAssemblyFile(qs_dep.?.path("packages/quicksilver-core/c/qs_metal.m"));
     }
 
     const obj = b.addObject(.{
@@ -448,7 +449,7 @@ run_case() {
 }
 
 # ── False-positive control set (all MUST PASS) ──
-run_case "FP1: clean_qs_on (dep.module, bridge, src/quicksilver/glue.zig, turbonax, kit, include/)" pass "" \
+run_case "FP1: clean_qs_on (dep.module, bridge, src/quicksilver/glue.zig, turbonax, kit, both public include folders)" pass "" \
   -Dcase=clean_qs_on -Dquicksilver=true -Dprecompile-metal=false
 run_case "FP2: clean_overrides (-Dmlx-serve-kit + -Dturbonax overrides)" pass "" \
   -Dcase=clean_qs_on -Dquicksilver=true -Dprecompile-metal=false \
@@ -459,19 +460,19 @@ run_case "FP4: clean_serving_config (-Dquicksilver=true -Dprecompile-metal=true 
   -Dcase=clean_qs_on -Dquicksilver=true -Dprecompile-metal=true -Doptimize=ReleaseFast
 
 # ── Red fixtures (all MUST FAIL with MG-1 or INCOMPLETE) ──
-run_case "RED MA/MA2: cwd_relative qs_root.path(src/root.zig)" fail "MG-1:" \
+run_case "RED MA/MA2: cwd_relative qs_root.path(packages/quicksilver-core/root.zig)" fail "MG-1:" \
   -Dcase=ma_cwd_relative "-Dqs-src=$ROOT_REAL"
 run_case "RED MC: renamed option -Dqs-src" fail "MG-1:" \
   -Dcase=mc_renamed_opt "-Dqs-src=$ROOT_REAL"
-run_case "RED MD: b.pathJoin(&.{ qsrel, src/root.zig })" fail "MG-1:" \
+run_case "RED MD: b.pathJoin(&.{ qsrel, packages/quicksilver-core/root.zig })" fail "MG-1:" \
   -Dcase=md_path_join "-Dqs-rel=$REL_QS"
 run_case "RED ME1/ME2: string concat root.zig + qs_metal.m" fail "MG-1:" \
   -Dcase=me_concat "-Dqs-rel=$ROOT_REAL"
-run_case "RED MG2: b.path(<rel>/src/root.zig)" fail "MG-1:" \
+run_case "RED MG2: b.path(<rel>/packages/quicksilver-core/root.zig)" fail "MG-1:" \
   -Dcase=mg_b_path "-Dqs-rel=$REL_QS"
-run_case "RED MH/MI: qs_dep.path(src/root.zig)" fail "MG-1:" \
+run_case "RED MH/MI: qs_dep.path(packages/quicksilver-core/root.zig)" fail "MG-1:" \
   -Dcase=mh_dep_path
-run_case "RED MJ: qs_dep.path(src/c/qs_metal.m)" fail "MG-1:" \
+run_case "RED MJ: qs_dep.path(packages/quicksilver-core/c/qs_metal.m)" fail "MG-1:" \
   -Dcase=mj_dep_metal
 run_case "RED X2: chained b.dependency(quicksilver).path" fail "MG-1:" \
   -Dcase=x2_chained
@@ -483,21 +484,21 @@ run_case "RED X6: (b.lazyDependency(quicksilver) orelse return).path" fail "MG-1
   -Dcase=x6_orelse_paren
 run_case "RED helper_fn: indirection through helper function" fail "MG-1:" \
   -Dcase=helper_fn
-run_case "RED alias_root3: @import(../packages/groups/llm/root.zig)" fail "MG-1:" \
+run_case "RED alias_root3: @import(../packages/quickgroup-llm/root.zig)" fail "MG-1:" \
   -Dcase=alias_root3
-run_case "RED alias_test_block: test {} @import(src/types.zig)" fail "MG-1:" \
+run_case "RED alias_test_block: test {} @import(packages/quicksilver-core/types.zig)" fail "MG-1:" \
   -Dcase=alias_test_block
-run_case "RED WriteFiles: addCopyFile(qs_dep.path(src/c/qs_metal.m))" fail "MG-1:" \
+run_case "RED WriteFiles: addCopyFile(qs_dep.path(packages/quicksilver-core/c/qs_metal.m))" fail "MG-1:" \
   -Dcase=writefiles_copy_metal
 run_case "RED containment (qs=true): cwd_relative second checkout" fail "MG-1:" \
   -Dcase=cwd_second_checkout -Dquicksilver=true "-Dsecond-qs=$SECOND_QS"
 run_case "RED containment (qs=false): cwd_relative second checkout" fail "MG-1:" \
   -Dcase=cwd_second_checkout -Dquicksilver=false "-Dsecond-qs=$SECOND_QS"
-run_case "RED vendored qs inside owner root (qs=true): b.path(deps/quicksilver/src/root.zig)" fail "MG-1:" \
+run_case "RED vendored qs inside owner root (qs=true): b.path(deps/quicksilver/packages/quicksilver-core/root.zig)" fail "MG-1:" \
   -Dcase=vendored_qs_in_root -Dquicksilver=true
-run_case "RED vendored qs inside owner root (qs=false): b.path(deps/quicksilver/src/root.zig)" fail "MG-1:" \
+run_case "RED vendored qs inside owner root (qs=false): b.path(deps/quicksilver/packages/quicksilver-core/root.zig)" fail "MG-1:" \
   -Dcase=vendored_qs_in_root -Dquicksilver=false
-run_case "RED include_dirs: addIncludePath(qs_dep.path(src/c))" fail "MG-1:" \
+run_case "RED include_dirs: addIncludePath(qs_dep.path(packages/quicksilver-core/c))" fail "MG-1:" \
   -Dcase=include_src_c
 run_case "RED matrix control (precompile=true passes)" pass "" \
   -Dcase=precompile_false_only -Dquicksilver=true -Dprecompile-metal=true

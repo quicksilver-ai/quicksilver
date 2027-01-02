@@ -15,7 +15,7 @@ Use this skill when you write or change `.qkh.hpp` units, so that hooks compile 
 
 Every hook (weight loader, activation loader, `KFold`, epilogue, `Store`) is a **stateless tag struct**. It exposes only `QS_STATIC_CONSTEXPR` traits and `static QS_DEVICE QS_FORCEINLINE` methods.
 
-Keep quant decoding and activation transforms inside per-format hook structs, so the shared core stays format-agnostic. An in-tree example is `Hint4lG16TgpWeightLoader` in `packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp`. It declares traits that the core branches on:
+Keep quant decoding and activation transforms inside per-format hook structs, so the shared core stays format-agnostic. An in-tree example is `Hint4lG16TgpWeightLoader` in `packages/quickgroup-nax-int8/kernels/nax_int8_hint_loaders.qkh.hpp`. It declares traits that the core branches on:
 
 ```cpp
 namespace qs_hooks {
@@ -37,7 +37,7 @@ struct Hint4lG16TgpWeightLoader {
 } // namespace qs_hooks
 ```
 
-The core selects the path at compile time, for example `if constexpr (WeightLoader::uses_tgp_staging)` in `packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp`.
+The core selects the path at compile time, for example `if constexpr (WeightLoader::uses_tgp_staging)` in `packages/quickgroup-nax-int8/kernels/nax_int8_matmul_core.qkh.hpp`.
 
 ### Rules That Keep Sibling Hooks Unchanged
 
@@ -52,7 +52,7 @@ When you add a hook to an existing core:
 A weight hook's tile sizes (`BN`, `BK`) and threadgroup memory are compile-time constants from the core's tile config. Matrix sizes and the row count `M` stay run-time parameters.
 
 1. **Compute threadgroup memory at compile time and bound it with `static_assert`.**
-   - The generator caps typed `smem_decls` at `MAX_SMEM_BYTES = 32768` with 16-byte alignment between arrays (`packages/groups/fusion/src/contract.zig:120-122`, `validateSmemDecls` at `:206`).
+   - The generator caps typed `smem_decls` at `MAX_SMEM_BYTES = 32768` with 16-byte alignment between arrays (`packages/quickgroup-fusion/src/contract.zig:120-122`, `validateSmemDecls` at `:206`).
    - Declare the same byte count in `graphs.zig` (`MapCore.smem_bytes` or `smem_decls`).
    - Do not assume a size below which more threadgroups fit per core. Read the pipeline's threadgroup memory and measure occupancy on the box.
 2. **Unpack tiles cooperatively into threadgroup memory.**
@@ -63,7 +63,7 @@ A weight hook's tile sizes (`BN`, `BK`) and threadgroup memory are compile-time 
 
 ## 3. Portable `qs_kernel.h` and Identifier Hygiene
 
-1. **Use the `qs_kernel.h` macros** (`packages/groups/common/include/qs_kernel.h`):
+1. **Use the `qs_kernel.h` macros** (`packages/quickgroup-common/include/qs_kernel.h`):
    - Pointers: `QS_GLOBAL_CONST_PTR(T)`, `QS_GLOBAL_PTR(T)`, `QS_CONST_PTR(T)`, `QS_SHARED_PTR(T)`.
    - Attributes: `QS_DEVICE`, `QS_FORCEINLINE`, `QS_STATIC_CONSTEXPR`, `QS_CONST_REF(T)`, `QS_PARAM_REF(T)`.
    - System attributes: match the node's `MetalAttrProfile` (`contract.zig:125`), for example `QS_METAL_ATTRS` (full), `QS_METAL_MIN_ATTRS` (minimal) or `QS_METAL_MIN_TIDX_ATTRS` (minimal plus flat thread index). A minimal profile does not pass thread-ID attributes that the kernel does not use.
@@ -71,18 +71,18 @@ A weight hook's tile sizes (`BN`, `BK`) and threadgroup memory are compile-time 
    - Do not start operand or array names with `qs_`, `Qs` or `QS_`.
    - Do not use a double underscore (`__`). It is reserved for generated names such as `<Node>__Ctx` and `qs__op_<name>`.
    - Do not use C++14 keywords or the Metal/CUDA/HIP words `device`, `constant`, `threadgroup`, `kernel`, `half`, `bfloat` or `uint`.
-3. **No `#include "..."` and no `#pragma once` in a unit.** `qs-fusion-gen` concatenates `qs_kernel.h`, the generated ABI header and each required unit through `assemblePortableUnits`, which refuses both (`packages/groups/common/header.zig:239-273`). An `#ifndef` include guard is allowed.
-4. **Compile-time sizes.** Assert every divisibility and alignment invariant with `static_assert` (or `QS_STATIC_ASSERT`) at the top of the unit. A size that a template needs, such as the extents of a `metal::tensor` on a store path, must be a compile-time constant (for example `MatmulTileConfig.comptime_n` / `comptime_k`, emitted into `Binding::Tile`), never a `[[function_constant]]`. For floating-point min and max, use the helpers from `packages/qs_nonfinite/qs_nonfinite.h` (for example `qs_fmax_mlx_gt`), which the build splices into `qs_kernel.h` (`packages/groups/common/nonfinite_splice.zig`).
+3. **No `#include "..."` and no `#pragma once` in a unit.** `qs-fusion-gen` concatenates `qs_kernel.h`, the generated ABI header and each required unit through `assemblePortableUnits`, which refuses both (`packages/quickgroup-common/header.zig:239-273`). An `#ifndef` include guard is allowed.
+4. **Compile-time sizes.** Assert every divisibility and alignment invariant with `static_assert` (or `QS_STATIC_ASSERT`) at the top of the unit. A size that a template needs, such as the extents of a `metal::tensor` on a store path, must be a compile-time constant (for example `MatmulTileConfig.comptime_n` / `comptime_k`, emitted into `Binding::Tile`), never a `[[function_constant]]`. For floating-point min and max, use the helpers from `packages/qs_nonfinite/qs_nonfinite.h` (for example `qs_fmax_mlx_gt`), which the build splices into `qs_kernel.h` (`packages/quickgroup-common/nonfinite_splice.zig`).
 
 ## 4. Narrowed `<Node>__Ctx` and `QsChain` Unwrapping
 
 - **Elementwise, loader, `k_fold`, epilogue and store hooks:** implement `static QS_DEVICE QS_FORCEINLINE OutType apply(InType x, const <Node>__Ctx& ctx)` (or `load` / `store`), so the hook touches only its narrowed context.
-- **A core whose slot holds a `QsChain<Pro, Mid, Epi>`:** unwrap the slot type (`Binding::<slot>_t`, for example `weight_t` or `store_t`) with a small trait struct, as `qs_i8_gemv_unwrap_store` does in `packages/groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp`. Declare every operand in `graphs.zig`. Never read a buffer that the graph's node contracts do not list.
+- **A core whose slot holds a `QsChain<Pro, Mid, Epi>`:** unwrap the slot type (`Binding::<slot>_t`, for example `weight_t` or `store_t`) with a small trait struct, as `qs_i8_gemv_unwrap_store` does in `packages/quickgroup-nax-int8/kernels/nax_int8_gemv_core.qkh.hpp`. Declare every operand in `graphs.zig`. Never read a buffer that the graph's node contracts do not list.
 
 ## 5. Exactness and Math-Mode Discipline in Hooks
 
 - **Never use floating-point atomics.** Use integer or fixed-point accumulators, fixed-order tiled writes, or split-K with a deterministic merge.
-- **Compile with the reference's math mode.** The four modes and their flags are in `src/backend/math_mode.zig` (modes at lines 24-33, Metal flags at 159-173):
+- **Compile with the reference's math mode.** The four modes and their flags are in `packages/quicksilver-core/backend/math_mode.zig` (modes at lines 24-33, Metal flags at 159-173):
   - `.fast`: `-fmetal-math-mode=fast` with fast fp32 functions. NaN, Inf and clamp behavior can differ from the reference.
   - `.precise`: `-fmetal-math-mode=safe` with precise fp32 functions.
   - `.mlx_safe`: `-fmetal-math-mode=safe` with fast fp32 functions and FP contraction on.

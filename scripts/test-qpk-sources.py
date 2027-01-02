@@ -619,6 +619,8 @@ class Inputs(unittest.TestCase):
             text = (source / manifest).read_text().split("  mlx_serve_text:\n")[0]
             text = text.replace("quicksilver-ai/quicksilver", "fixture/monorepo")
             package = (repo / manifest).parent
+            if package.name == "quickmlx":  # Plays the internal package below; quickserve does not need it.
+                text = text.replace("  kind: lib\n", "  standalone: false\n  kind: lib\n", 1)
             package.mkdir(parents=True)
             (package / "quickpack.yaml").write_text(text)
             (package / "LICENSE").write_bytes((source / "LICENSE").read_bytes())
@@ -794,6 +796,14 @@ class PackageArguments(unittest.TestCase):
         r = subprocess.run([qpk, *args], cwd=self.project, env=self.env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
         self.assertEqual(r.returncode != 0, reject, f"qpk {args}: rc={r.returncode}\n{r.stderr[-1500:]}")
         return r
+
+    def clear(self, *paths):
+        """Removes the folders that exist. The shared store makes its folders read-only, and rmtree cannot empty those."""
+        for path in paths:
+            if path.exists():
+                for folder, _, _ in os.walk(path):
+                    os.chmod(folder, 0o700)
+                shutil.rmtree(path)
 
     def package(self, name, manifest):
         pkg = self.root/name
@@ -1084,10 +1094,8 @@ sys.exit(rc)
                 # `--update` needs a lock.
                 for args in (["approve"], ["approve", "--update"])[:1+locked]:
                     with self.subTest(answers=answers, locked=locked, args=args):
-                        shutil.rmtree(self.root/"qpk-home", ignore_errors=True)
-                        shutil.rmtree(self.root/"home", ignore_errors=True)
+                        self.clear(self.root/"qpk-home", self.root/"home", self.project/".quickpack")
                         (self.root/"home").mkdir()
-                        shutil.rmtree(self.project/".quickpack", ignore_errors=True)
                         (self.project/"quickpack.lock").unlink(missing_ok=True)
                         if locked:
                             self.call("lock")
@@ -1137,6 +1145,144 @@ sys.exit(rc)
         self.assertIn("qpk: QUICKSILVER_ENDPOINT: 'bad name' is not", self.call("lock", reject=True).stderr)
         del self.env["QUICKSILVER_ENDPOINT"]
 
+    def test_an_address_with_a_login_is_refused(self):
+        """From the command line, a variable or quickpack.yaml: nothing is written, and the login is not shown."""
+        secret = "Zx9token"
+        https, ssh = f"https://me:{secret}@fixture.local/a", f"ssh://git:{secret}@fixture.local/a.git"
+        base = self.manifest.read_text()
+
+        def refused(*args, says):
+            r = self.call(*args, reject=True)
+            self.assertIn(says, r.stderr)
+            self.assertTrue(r.stderr.endswith("\nerror: AddressHoldsLogin\n"), r.stderr)
+            self.assertNotIn(secret, r.stdout+r.stderr)
+            self.assertFalse((self.project/"quickpack.lock").exists())
+            self.assertEqual([p for p in self.root.rglob("*") if p.is_file() and p != self.manifest and secret.encode() in p.read_bytes()], [])
+
+        for args, place in (
+            (("add", https), 2), (("add", f"git+{https}.git@v1", "--no-install"), 2), (("install", ssh), 2),
+            (("install", "--frozen", f"HTTPS://{secret}@fixture.local/a"), 3), (("approve", https), 2), (("lock", https), 2),
+            (("update", ssh), 2), (("remove", https), 2), (("why", https), 2), (("publish", "--remote", https), 3),
+            (("publish", f"--remote={https}"), 2), (("add", "../a", "--unknown", https), 4), ((https,), 1),
+        ):
+            with self.subTest(args=args):
+                refused(*args, says=f"qpk: argument {place} is an address with a login")
+                self.assertEqual(self.manifest.read_text(), base)
+        for name in ("QPK_REGISTRY_URL", "QPK_GITHUB_API_URL"):
+            with self.subTest(variable=name):
+                before = self.env.get(name)
+                self.env[name] = https
+                refused("install", "qwen4", says=f"qpk: {name} is an address with a login")
+                self.env.pop(name) if before is None else self.env.update({name: before})
+        for entry in (f"  dep: {https}\n", f"  dep:\n    source: git\n    url: {ssh}\n    rev: v1\n"):
+            self.manifest.write_text(base+"libs:\n"+entry)
+            for command in (("install",), ("lock",), ("list",), ("remove", "dep"), ("add", "qsrv", "--no-install")):
+                with self.subTest(entry=entry, command=command):
+                    refused(*command, says="the address of dependency 'dep' holds a login")
+        # A user name without a password is how ssh works, and the words after `--` are for the script.
+        self.manifest.write_text(base.replace("\nscripts:\n", "\nscripts:\n  show: echo\n"))
+        self.call("add", "git+ssh://git@fixture.local/a.git@v1", "--name", "legal", "--kind", "lib", "--no-install")
+        self.assertIn(https, self.call("run", "show", "--", https).stdout)
+
+    def test_a_lock_with_a_login_in_an_address(self):
+        """`qpk lock` and `qpk install` take it out and keep the versions; other commands stop and do not show it."""
+        secret = "Zx9token"
+        spec = self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+        self.call("install", spec)
+        lock, installed = self.project/"quickpack.lock", self.project/".quickpack/.qpk-lock"
+        good, commit = lock.read_text(), spec.rpartition("@")[2]
+        address = "git+https://fixture.local/dep.git"
+        self.assertEqual(good.count(address), 1)
+        # The same entry for another kind of computer, and the login in both.
+        here = re.search(r"(?m)^  (\S+/\S+/\S+):\n", good)
+        other = good[here.start():].replace(here[1], "cuda/linux/x86_64", 1)
+        backend, system, arch = here[1].split("/")
+        for key, was, now in (("backend", backend, "cuda"), ("os", system, "linux"), ("arch", arch, "x86_64")):
+            other = other.replace(f"    {key}: {was}\n", f"    {key}: {now}\n", 1)
+        bad = (good+other).replace(address, f"git+https://me:{secret}@fixture.local/dep.git")
+        self.assertEqual(bad.count(secret), 2)
+        for command in (("install", "--frozen"), ("verify",)):
+            with self.subTest(command=command):
+                lock.write_text(bad)
+                r = self.call(*command, reject=True)
+                self.assertIn("the address of 'dep' holds a login", r.stderr)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                self.assertEqual(lock.read_text(), bad)
+        for command in (("notices",), ("citations",)):
+            with self.subTest(command=command):
+                r = self.call(*command)
+                self.assertIn(address, r.stdout)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+        for command in ("install", "lock"):
+            with self.subTest(command=command):
+                lock.write_text(bad)
+                r = self.call(command)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                text = lock.read_text()
+                self.assertNotIn(secret, text)
+                self.assertEqual(text.count(f"commit: {commit}"), 2)
+                self.assertEqual(text.count("resolution: null"), 1)
+                self.call("install", "--frozen")
+        # The store has a copy of the lock. The next version of the store has a clean one, and rollback does not
+        # bring the old one back: the install points past it, and a pointer of an older qpk is refused.
+        reason = "the address of 'dep' in its lock holds a login"
+        installed.write_text(installed.read_text().replace(address, f"git+https://{secret}@fixture.local/dep.git"))
+        r = self.call("install", self.git_package("more", self.declared("  kind: lib\n", "more")))
+        self.assertIn(reason, r.stderr)
+        self.assertNotIn(secret, r.stdout+r.stderr+installed.read_text()+lock.read_text())
+        slot, = (f.parents[1] for f in self.project.glob(".qpk-history/qpk-*/store/.qpk-lock") if secret in f.read_text())
+        pointer = self.project/".quickpack/.qpk-previous"
+        self.assertNotEqual(pointer.read_text() if pointer.exists() else None, slot.name)
+        before = lock.read_bytes()
+        pointer.write_text(slot.name)
+        r = self.call("rollback", reject=True)
+        self.assertIn(f"cannot go back to .qpk-history/{slot.name}: {reason}", r.stderr)
+        self.assertTrue(r.stderr.endswith("\nerror: AddressHoldsLogin\n"), r.stderr)
+        self.assertNotIn(secret, r.stdout+r.stderr)
+        self.assertEqual(lock.read_bytes(), before)
+
+    def test_the_commit_stays_when_the_login_goes(self):
+        """One place decides whether an address holds or held a login, and the entry keeps its commit."""
+        ident = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        base, lock = self.manifest.read_text(), self.project/"quickpack.lock"
+        for name, want in (("branch", "rev: main"), ("ranged", 'version: "^1.0.0"')):
+            with self.subTest(want=want):
+                address, _, commit = self.git_package(name, self.declared("  kind: lib\n", name))[4:].rpartition("@")
+                repo = self.root/name
+                subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True)
+                subprocess.run(["git", "tag", "v1.0.0"], cwd=repo, check=True)
+                self.manifest.write_text(base+f"libs:\n  {name}:\n    source: git\n    url: {address}\n    {want}\n")
+                lock.unlink(missing_ok=True)
+                self.call("lock")
+                good = lock.read_text()
+                self.assertIn(f"commit: {commit}", good)
+                # An entry with a login in its address, for this computer and for one of another kind.
+                real = re.search(r'base_identity_sha256: "?(\S+?)"?\n', good)[1]
+                here = re.search(r"(?m)^  (\S+/\S+/\S+):\n", good)
+                other = good[here.start():].replace(here[1], "cuda/linux/x86_64", 1)
+                for key, was, now in zip(("backend", "os", "arch"), here[1].split("/"), ("cuda", "linux", "x86_64")):
+                    other = other.replace(f"    {key}: {was}\n", f"    {key}: {now}\n", 1)
+                old = (good+other).replace(f"git+{address}", f"git+{address.replace('://', '://key@')}")
+                old = old.replace(real, "qpk-base-inputs-v1:"+"ab"*32)
+                lock.write_text(old)
+                (repo/"src.txt").write_text("newer\n")
+                subprocess.run(["git", *ident, "commit", "-qam", "newer"], cwd=repo, check=True)
+                subprocess.run(["git", "tag", "v1.1.0"], cwd=repo, check=True)
+                self.call("lock")
+                text = lock.read_text()
+                self.assertEqual(text.count(f"commit: {commit}"), 2, text)
+                self.assertNotIn("key@", text)
+                # Now the other computer. Its section has no login any more.
+                self.call("lock", "--endpoint", "cuda", "--device", self.device("cuda", "linux", "x86_64"))
+                text = lock.read_text()
+                self.assertEqual(text.count(f"commit: {commit}"), 2, text)
+                self.assertEqual(text.count(real), 2, text)
+
+    def device(self, endpoint, system, arch):
+        profile = self.root/f"{endpoint}-{system}.yaml"
+        profile.write_text(f"schema_version: 1\ndevice_id: test-{endpoint}\nvendor: nvidia\nos: {system}\narch: {arch}\nendpoints: [{endpoint}]\n")
+        return profile
+
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
         self.call("add", "qsrv", "--version", "^0.0.7", "--no-install")
@@ -1161,6 +1307,28 @@ sys.exit(rc)
                 with self.subTest(command=command, name=name):
                     self.call(command, name, reject=True)
         self.assertEqual(asked, [])
+
+    def test_a_long_name_in_two_versions(self):
+        """A second version adds 30 bytes to the name, and a name has at most 128 (#2090)."""
+        base = self.manifest.read_text()
+        for length in (98, 99):
+            with self.subTest(length=length):
+                name = "n" * length
+                for parent, child in ((f"p{length}", f"one{length}"), (f"q{length}", f"two{length}")):
+                    self.package(child, self.declared("  kind: lib\n", name))
+                    self.package(parent, self.declared("  kind: lib\n", parent, f"libs:\n  {name}:\n    source: path\n    path: ../{child}\n"))
+                (self.project/"quickpack.lock").unlink(missing_ok=True)
+                entries = f"libs:\n  p{length}:\n    source: path\n    path: ../p{length}\n"
+                self.manifest.write_text(base+entries)
+                self.call("lock")
+                self.manifest.write_text(base+entries+f"  q{length}:\n    source: path\n    path: ../q{length}\n")
+                r = self.call("lock", reject=length > 98)
+                if length > 98:
+                    self.assertIn(f"qpk: 'libs/{name}' is needed in two versions, by 'p{length}' and by 'q{length}'. "
+                                  f"A name that needs a second version may have at most 98 bytes, and this one has {length}.", r.stderr)
+                    self.assertTrue(r.stderr.endswith("\nerror: DependencyVersionConflict\n"), r.stderr)
+                else:
+                    self.assertIn(f"{name}__qpk_", (self.project/"quickpack.lock").read_text())
 
     def test_a_dependency_of_a_user_package_keeps_its_name(self):
         asked = self.parent_and_child()
@@ -1484,6 +1652,144 @@ sys.exit(rc)
                     self.assertNotIn("resolution: null", lock.read_text())
                     self.call("verify")
 
+    def test_install_compares_a_commit_that_nothing_confirms(self):
+        """A full install or lock derives the entries again. Another commit than the tag or the files show is refused."""
+        for selector in ("version: ^1.0.0", "rev: main"):
+            for command in ("install", "lock"):
+                with self.subTest(selector=selector, command=command):
+                    self.clear(self.root/"dep", self.project, self.root/"qpk-home")
+                    self.project.mkdir()
+                    self.call("init", "demo")
+                    self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+                    def git(*args):
+                        ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+                        return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+                    git("branch", "-M", "main")
+                    git("tag", "v1.0.0")
+                    good = git("rev-parse", "HEAD")
+                    self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                             f"    url: https://fixture.local/dep.git\n    {selector}\n")
+                    self.call("lock")
+                    self.call("install")
+                    (self.root/"dep/src.txt").write_text("another commit\n")
+                    git("commit", "-qam", "next")
+                    lock = self.project/"quickpack.lock"
+                    text = lock.read_text()
+                    self.assertIn(good, text)
+                    wrong = text.replace(good, git("rev-parse", "HEAD"))
+                    lock.write_text(wrong)
+                    r = self.call(command, reject=True)
+                    self.assertIn("'dep'", r.stderr)
+                    self.assertIn("commit", r.stderr)
+                    self.assertIn("qpk update dep", r.stderr)
+                    # Not a crash after the message.
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                    # Nothing changed, and both ways out work.
+                    self.assertEqual(lock.read_text(), wrong)
+                    self.assertEqual((self.project/".quickpack/libs/dep/src.txt").read_text(), "dep\n")
+                    self.call("update", "dep")
+                    lock.write_text(text)
+                    self.call("install")
+                    self.call("verify")
+                    # Without the tag, the digest of the files decides.
+                    git("tag", "-d", "v1.0.0")
+                    lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", text))
+                    self.call(command)
+                    self.assertEqual(lock.read_text(), text)
+                    lock.write_text(wrong)
+                    self.assertTrue(self.call(command, reject=True).stderr.endswith("\nerror: LockedCommitMismatch\n"))
+                    self.assertEqual(lock.read_text(), wrong)
+
+    def test_a_wrong_commit_is_refused_before_its_build(self):
+        """A tag, and an entry without a digest, are checked before the fetch; the digest of the files before the build."""
+        patch = "    patches:\n      - replace: src.txt\n        path: fix.txt\n"
+        for selector, extra, drop_digest, fetched, version in (
+            ("version: ^1.0.0", "", False, False, 5),
+            ("rev: main", "", False, True, 5),
+            ("rev: main", patch, True, False, 5),
+            ("rev: main", patch, False, True, 5),
+            ("rev: main", "", False, True, 4),
+            ("rev: main", patch, True, False, 4),
+        ):
+            with self.subTest(selector=selector, patched=bool(extra), drop_digest=drop_digest, version=version):
+                self.clear(self.root/"dep", self.project, self.root/"qpk-home")
+                self.project.mkdir()
+                self.call("init", "demo")
+                (self.project/"fix.txt").write_text("patched\n")
+                self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD if version == 5 else ""))
+                def git(*args):
+                    ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+                    return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+                git("branch", "-M", "main")
+                git("tag", "v1.0.0")
+                good = git("rev-parse", "HEAD")
+                self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                         f"    url: https://fixture.local/dep.git\n    {selector}\n{extra}")
+                self.call("lock")
+                (self.root/"dep/other.txt").write_text("another commit\n")
+                git("add", "-A")
+                git("commit", "-qm", "next")
+                lock = self.project/"quickpack.lock"
+                wrong = lock.read_text().replace(good, git("rev-parse", "HEAD"))
+                if drop_digest:
+                    wrong, n = re.subn(r"(?m)^ +source_sha256: .*\n", "", wrong)
+                    self.assertEqual(n, 1)
+                if version == 4:
+                    wrong = re.sub(r"(?m)^ +(build_mode|built): .*\n", "", wrong.replace("version: 5\n", "version: 4\n"))
+                    wrong = re.sub(r"(?m)^( +)prepared_sha256: (.*)\n", r"\1sha256: \2\n\1prepared_sha256: \2\n", wrong)
+                lock.write_text(wrong)
+                # The second run finds what the first one left.
+                for _ in range(2):
+                    r = self.call("install", reject=True)
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                    self.assertNotIn("approve", r.stderr)
+                    self.assertEqual(lock.read_text(), wrong)
+                    self.assertEqual(list((self.root/"qpk-home").rglob("other.txt")), [])
+                self.assertFalse((self.project/".quickpack/libs/dep").exists())
+                self.assertEqual("does not fit the digest of its files" in r.stderr, fetched, r.stderr[-600:])
+                if version == 4:
+                    self.call("update", "dep")
+                    self.call("install")
+                    self.call("verify")
+
+    def test_install_accepts_the_files_of_another_umask(self):
+        """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""
+        self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"dep", check=True)
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                 "    url: https://fixture.local/dep.git\n    rev: main\n")
+        lock = self.project/"quickpack.lock"
+        locks = {}
+        def with_umask(mask, *args, reject=False):
+            before = os.umask(mask)
+            try:
+                return self.call(*args, reject=reject)
+            finally:
+                os.umask(before)
+        for mask in (0o022, 0o027, 0o077):
+            lock.unlink(missing_ok=True)
+            self.clear(self.project/".quickpack", self.root/"qpk-home")
+            with_umask(mask, "lock")
+            locks[mask] = lock.read_text()
+        self.assertEqual(len(set(locks.values())), 3)
+        for theirs, mine in ((0o077, 0o022), (0o022, 0o077), (0o027, 0o022)):
+            with self.subTest(theirs=oct(theirs), mine=oct(mine)):
+                self.clear(self.root/"qpk-home")
+                lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[theirs]))
+                self.assertIn("under another umask", with_umask(mine, "install").stderr)
+                self.assertEqual(lock.read_text(), locks[mine])
+        # An update looks up every commit again, so it needs no confirmation and refuses nothing.
+        lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[0o077]))
+        with_umask(0o022, "update")
+        self.assertEqual(lock.read_text(), locks[0o022])
+        # Other files are refused, whatever the umask.
+        digest = re.search(r"prepared_sha256: .*:([0-9a-f]{64})", locks[0o022])[1]
+        wrong = re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[0o022]).replace(digest, "0"*64)
+        lock.write_text(wrong)
+        r = self.call("install", reject=True)
+        self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+        self.assertEqual(lock.read_text(), wrong)
+
     def test_rollback_confirms_only_a_lock_that_fits(self):
         """A rollback makes the lock and its copy in the store equal, so the copy confirms nothing after that."""
         for name in ("kept", "extra"):
@@ -1507,6 +1813,25 @@ sys.exit(rc)
         self.call("verify")
         self.manifest.write_bytes(before)
 
+    def test_rollback_names_the_commands_that_help(self):
+        """Only `qpk lock` selects a version for a package that the older lock does not have."""
+        self.package("kept", self.declared("  kind: lib\n", "kept"))
+        self.call("add", "../kept")
+        address = self.git_package("ranged", self.declared("  kind: lib\n", "ranged")).rpartition("@")[0]
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.root/"ranged", check=True)
+        self.call("add", address+"@^1.0.0")
+        self.assertIn("to complete it, run `qpk lock && qpk install`", self.call("rollback").stderr)
+        self.call("install", reject=True)
+        self.call("lock")
+        self.call("install")
+        self.call("verify")
+        # A local folder needs no version, so `qpk install` is enough.
+        self.package("near", self.declared("  kind: lib\n", "near"))
+        self.call("add", "../near")
+        self.assertIn("to complete it, run `qpk install`", self.call("rollback").stderr)
+        self.call("install")
+        self.call("verify")
+
     def test_add_says_what_it_replaces(self):
         for parent in ("x", "y"):
             (self.root/parent).mkdir()
@@ -1529,6 +1854,56 @@ sys.exit(rc)
         self.registry({"0lib": self.found("0lib", repo="fixture/hublib")})
         self.assertIn("replaced 'hublib' (was path:../hublib)", self.call("install", "0lib").stderr)
 
+    # Every command whose usage takes a package name, and the test that gives it a short name. `qpk resolve` was the
+    # second command that missed the declared package (#1891, #2090), so a new command fails until it is listed here.
+    PACKAGE_NAME_COMMANDS = {
+        "why": "test_short_name_reaches_declared_package",
+        "path": "test_short_name_reaches_declared_package",
+        "inspect": "test_short_name_reaches_declared_package",
+        "lock": "test_short_name_reaches_declared_package",
+        "update": "test_short_name_reaches_declared_package",
+        "approve": "test_short_name_reaches_declared_package",
+        "resolve": "test_short_name_reaches_declared_package",
+        "patch list": "test_short_name_reaches_declared_package",
+        # One handler (runPatchOp) reads the name for every patch command.
+        "patch edit": "test_short_name_reaches_declared_package",
+        "patch add": "test_short_name_reaches_declared_package",
+        "patch remove": "test_short_name_reaches_declared_package",
+        "remove": "test_short_name_removes_declared_package",
+        "uninstall": "test_short_name_removes_declared_package",
+        "install": "test_short_name_keeps_declared_pin",
+        "add": "test_add_says_that_the_package_is_declared",
+    }
+    # Names of other things: the new project, a signing key, a bundled skill.
+    OTHER_NAME_COMMANDS = {"init", "key generate", "key select", "key show", "key export", "registry invite", "registry rotate",
+                           "skill print", "skill install"}
+
+    def test_every_command_with_a_package_name_is_tested(self):
+        usage = self.call("--help")
+        found = set()
+        for line in (usage.stdout + usage.stderr).splitlines():
+            if not line.startswith("  qpk "):
+                continue
+            words, command, alias = line.split()[1:], [], False
+            for i, word in enumerate(words):
+                if alias:
+                    alias = False
+                elif word == "|":
+                    alias = True
+                elif word.startswith(("<", "[")):
+                    rest = words[i:]
+                    end = next((j for j, w in enumerate(rest) if w.startswith("[-")), len(rest))
+                    parts = {part.strip("<>[].") for token in rest[:end] for part in token.split("|")}
+                    if command and parts & {"name", "dep", "spec", "target"}:
+                        found.add(" ".join(command))
+                    break
+                else:
+                    command.append(word)
+        self.assertIn("resolve", found, usage.stderr)
+        self.assertEqual(found, set(self.PACKAGE_NAME_COMMANDS) | self.OTHER_NAME_COMMANDS)
+        for test in set(self.PACKAGE_NAME_COMMANDS.values()):
+            self.assertTrue(hasattr(self, test), test)
+
     def test_short_name_reaches_declared_package(self):
         before = self.pin_quickserve()
         for command in (("lock",), ("approve", "--update"), ("update",), ("why",), ("path",), ("inspect",),
@@ -1537,6 +1912,23 @@ sys.exit(rc)
                 with self.subTest(command=command, name=name):
                     self.call(*command, name)
                     self.assertEqual(self.manifest.read_bytes(), before)
+        self.call("approve", "quickserve")
+        self.call("install")
+        resolved = {name: self.call("resolve", name).stdout for name in ("quickserve", "qsrv")}
+        self.assertIn("library: ", resolved["quickserve"])
+        self.assertEqual(resolved["qsrv"], resolved["quickserve"])
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_short_name_removes_declared_package(self):
+        for command in ("remove", "uninstall"):
+            for name in ("quickserve", "qsrv"):
+                with self.subTest(command=command, name=name):
+                    self.manifest.unlink()
+                    self.call("init", "demo")
+                    shutil.rmtree(self.root/"local-serve", ignore_errors=True)
+                    self.pin_quickserve()
+                    self.call(command, name)
+                    self.assertNotIn("quickserve", self.manifest.read_text())
 
     def test_short_name_reaches_user_package(self):
         pkg = self.package("quickserve", self.declared("  kind: lib\n", "quickserve"))

@@ -1,6 +1,6 @@
 .{
     .name = .qsyaml,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x4bb9340b3aff4e5,
     .minimum_zig_version = "0.17.1",
     .paths = .{

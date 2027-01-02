@@ -205,7 +205,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_math_order = .fast_lossless,
         .grammar_hint = "`fast_lossless` \\| `mlx`",
-        .consumer = "src/types.zig (defaultOrder)",
+        .consumer = "packages/quicksilver-core/types.zig (defaultOrder)",
         .doc = "Default floating-point reduction order of the native API (`qs_*`, `llm.Step`). The `mlx_*` ABI ignores it and always runs the `mlx` math order.",
     },
     .{
@@ -227,7 +227,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true, .qpk = true },
         .default_path = null,
         .grammar_hint = "colon-separated path list",
-        .consumer = "src/backend/registry.zig (backendSearchPath) + qpk run",
+        .consumer = "packages/quicksilver-core/backend/registry.zig (backendSearchPath) + qpk run",
         .doc = "Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none).",
     },
     .{
@@ -240,7 +240,7 @@ pub const TABLE = [_]VarSpec{
         .step_uint = 32,
         .default_path = "max:256",
         .grammar_hint = "<limit>:<threads>,...,max:<threads>",
-        .consumer = "src/config.zig + packages/quickgroup-ops-host/src/ops.zig (rmsNorm)",
+        .consumer = "packages/quicksilver-core/config.zig + packages/quickgroup-ops-host/src/ops.zig (rmsNorm)",
         .doc = "RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load.",
     },
     .{
@@ -260,7 +260,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/config.zig (quickmlx custom-kernel write guards)",
+        .consumer = "packages/quicksilver-core/config.zig (quickmlx custom-kernel write guards)",
         .doc = "Fail closed with SharedBufferAlias when an explicit write_in_mask custom-kernel input is aliased by another live CPU owner.",
     },
     .{
@@ -271,7 +271,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true, .quickdevice = true, .qpk = true, .qsrv = true, .python_binding = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "src/device_facts.zig + quickdevice (c_abi/CLI) + qpk/qsrv CLIs + bindings/python",
+        .consumer = "packages/quicksilver-core/device_facts.zig + quickdevice (c_abi/CLI) + qpk/qsrv CLIs + bindings/python",
         .doc = "User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`. The Python binding (`bindings/python`) also reads `HOME` directly for `~/.quickpack/current`.",
     },
     .{
@@ -281,7 +281,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "src/device_facts.zig + quickdevice (c_abi + CLI) + qsrv CLI",
+        .consumer = "packages/quicksilver-core/device_facts.zig + quickdevice (c_abi + CLI) + qsrv CLI",
         .doc = "Optional declared YAML device overlay file loaded by `quickdevice`, `qsrv`, and `libquicksilver` after `./quickdevice.yaml`.",
     },
     .{
@@ -303,7 +303,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true, .quickdevice = true, .qpk = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "endpoint name",
-        .consumer = "src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig, packages/quickserve/src/main.zig",
+        .consumer = "packages/quicksilver-core/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig, packages/quickserve/src/main.zig",
         .doc = "Default backend endpoint for `libquicksilver`, `quickdevice`, `qpk`, and `qsrv`. Accepted values: `metal`, `cuda`, `rdna4`, `hip`, `cpu`. Device profile endpoint names such as `metal4` are not accepted. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`.",
     },
     .{
@@ -570,7 +570,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "absolute path (if relative: config/trust dir falls back to `$HOME/.config/qpk`; fish start-file edit is skipped with a note)",
         .consumer = "packages/quickpack/src/bin_links.zig + home_env.zig",
-        .doc = "Optional XDG config directory honored by `qpk` for `$XDG_CONFIG_HOME/qpk/{config.yaml,allowed_signers}` (falls back to `$HOME/.config/qpk` when unset or relative) and `$XDG_CONFIG_HOME/fish/conf.d/qpk.fish` (skipped with a note when relative).",
+        .doc = "Optional XDG config directory honored by `qpk` for `$XDG_CONFIG_HOME/qpk/{config.yaml,allowed_signers,logins}` (falls back to `$HOME/.config/qpk` when unset or relative) and `$XDG_CONFIG_HOME/fish/conf.d/qpk.fish` (skipped with a note when relative).",
     },
     .{
         .id = .qpk_github_api_url,
@@ -609,7 +609,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_path = null,
         .grammar_hint = "`auto` \\| `pm4` \\| `aql`",
-        .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
+        .consumer = "packages/quicksilver-core/device.zig (backendConfigForKind -> BackendConfig.flags)",
         .doc = "Select AMD RDNA submission transport on Linux: `auto` (default: direct `/dev/kfd` PM4 on `gfx1151` and `gfx1201`, falling back to ROCr HSA AQL on pre-`ACQUIRE_VM` rejection such as unsupported GPU, missing Large-BAR, non-numeric `ROCR_VISIBLE_DEVICES`, or inaccessible `/dev/kfd`; post-`ACQUIRE_VM` init failures fail closed and require `QUICKSILVER_RDNA_BACKEND=aql`), `pm4` (require direct `/dev/kfd` PM4, fail closed if unavailable), or `aql` (force ROCr HSA AQL).",
     },
     .{
@@ -619,7 +619,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_path = null,
         .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
-        .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
+        .consumer = "packages/quicksilver-core/device.zig (backendConfigForKind -> BackendConfig.flags)",
         .doc = "Select AMD ROCm GPU ordinal for direct /dev/kfd PM4 node matching (mirrors ROCr HSA ROCR_VISIBLE_DEVICES).",
     },
     .{

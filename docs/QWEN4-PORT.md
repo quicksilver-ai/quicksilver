@@ -73,7 +73,7 @@ No automatic fallback to upstream MLX runs today. A future adapter must use an e
 | `precompiled_graph.zig`, `quicksilver_bridge.zig` | Graph selection, compilation and `runIntoBuf` |
 | `mtp.zig`, `draft_overlap.zig` | Solo and grouped segment builders, verdict, commit and reuse checks |
 
-Within Quicksilver, follow [NativeGraph](../packages/quickmlx/src/mlx.zig), [dispatch replay](../src/replay.zig), [Metal backend](../src/backend/metal.zig) and the [qualification gates](METAL-EPIC.md).
+Within Quicksilver, follow [NativeGraph](../packages/quickmlx/src/mlx.zig), [dispatch replay](../packages/quicksilver-core/replay.zig), [Metal backend](../packages/quicksilver-core/backend/metal.zig) and the [qualification gates](METAL-EPIC.md).
 
 ## Rechecking the native path
 

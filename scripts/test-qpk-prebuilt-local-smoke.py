@@ -111,6 +111,17 @@ def pack_deterministic_tar_gz(src_dir: str, out_path: str) -> None:
                 tf.addfile(ti, f)
 
 
+def pack_package_source(repo: str, package: str, stage: str, out_path: str) -> None:
+    """The source archive as `qpk publish` packs it: the folder of the package at HEAD, and the license files of the repository that it lacks."""
+    os.makedirs(stage)
+    run_cmd(["git", "archive", "-o", f"{stage}.tar", f"HEAD:packages/{package}"], cwd=repo)
+    run_cmd(["tar", "-xf", f"{stage}.tar", "-C", stage])
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):    # INJECTED_ROOT_NOTICE_FILES in publish_release.zig
+        if os.path.isfile(f"{repo}/{name}") and not os.path.lexists(f"{stage}/{name}"):
+            shutil.copyfile(f"{repo}/{name}", f"{stage}/{name}")
+    pack_deterministic_tar_gz(stage, out_path)
+
+
 def public_key(ssh_key: str) -> str:
     """'ssh-ed25519 <key>' of a private key, without the comment."""
     with open(ssh_key + ".pub", encoding="utf-8") as f:
@@ -1074,6 +1085,13 @@ def main() -> None:
         assert qsrv_arc_name in receipt_text, receipt_text
         assert qm_arc_name in receipt_text, receipt_text
         assert q4_meta["name"] in receipt_text, receipt_text
+        # A ready-built package needs none of the packages that its source needs: each has `source_only: true`.
+        installed = []
+        for kind in ("backends", "kernels", "libs", "models"):
+            folder = os.path.join(consumer, ".quickpack", kind)
+            installed += [f"{kind}/{name}" for name in sorted(os.listdir(folder))] if os.path.isdir(folder) else []
+        wanted = ["backends/quickmetal", "libs/quickserve", "models/qwen4"]
+        assert installed == wanted, f"installed {installed}, expected only {wanted}"
 
         run_cmd([qpk_test_key, "verify", "--endpoint", "metal"], cwd=consumer, env=tk_install_env)
         assert not os.path.exists(zig_trap_log), "zig was invoked during qpk verify!"

@@ -2731,7 +2731,7 @@ test "#896 B2: Verdict.accept sanitizes invalid enum code and unterminated why w
 
     // 3. Unterminated `why` buffer becomes .failed refusal.
     var bad_why_bytes: [@sizeOf(abi.Verdict)]u8 align(@alignOf(abi.Verdict)) = @splat('X');
-    bad_why_bytes[@offsetOf(abi.Verdict, "code")] = @intFromEnum(abi.Verdict.Code.unsupported);
+    bad_why_bytes[@offsetOf(abi.Verdict, "code")] = @backingInt(abi.Verdict.Code.unsupported);
     const raw_bad_why = @as(*const abi.Verdict, @ptrCast(&bad_why_bytes)).*;
     const acc_bad_why = abi.Verdict.accept(raw_bad_why);
     try std.testing.expectEqual(abi.Verdict.Code.failed, acc_bad_why.code);
@@ -4054,4 +4054,457 @@ test "conc-ux: Open.max_concurrent = 0 uses model-reported max_concurrent (> 1)"
     // Mock model reports QsModelInfo.max_concurrent = 4; Open.max_concurrent = 0 (auto)
     // must preserve the model's auto-chosen slot count rather than clamping it to 1.
     try std.testing.expectEqual(@as(u32, 4), info.max_concurrent);
+}
+
+test "quickengine: supports_prompt_logprobs emits exact chunked .prefilled logprobs without prompt_logits_dump" {
+    const a = std.testing.allocator;
+
+    // 1. QsModelInfo.validate refuses non-boolean supports_prompt_logprobs (> 1).
+    {
+        var bad_info: mv.QsModelInfo = .{
+            .vocab_size = 16,
+            .context_window = 64,
+            .supports_prompt_logprobs = 2,
+        };
+        try std.testing.expect(!bad_info.validate());
+    }
+
+    // 2. Model declaring supports_prompt_logprobs=1 exposes Caps.prompt_logprobs without
+    //    prompt_logits_dump, preserves max_concurrent, and emits exact log-softmax prompt logprobs
+    //    across multiple prefill chunks and MAX_EVENT_TOKENS boundaries.
+    const PromptLpModel = struct {
+        const vocab_size: usize = CausalDumpModel.vocab_size;
+        const chunk_size: u32 = 4;
+        const Inner = struct {
+            tokens: [128]u32 = @splat(0),
+            len: u32 = 0,
+        };
+        fn probe(model_dir: abi.Str, _: abi.Str, out_v: *abi.Verdict) callconv(.c) bool {
+            if (std.mem.eql(u8, abi.items(u8, model_dir), "prompt-lp://model")) {
+                out_v.* = abi.Verdict.ok;
+                return true;
+            }
+            return false;
+        }
+        fn loadBytes(_: *const abi.Open, out_bytes: *u64) callconv(.c) abi.Verdict {
+            out_bytes.* = 1024;
+            return abi.Verdict.ok;
+        }
+        fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+            const m = std.heap.smp_allocator.create(Inner) catch {
+                out_v.* = abi.Verdict.refuse(.failed, "oom");
+                return null;
+            };
+            m.* = .{};
+            out_info.* = .{
+                .vocab_size = vocab_size,
+                .context_window = 128,
+                .max_concurrent = 2,
+                .prefill_chunk_size = chunk_size,
+                .supports_prompt_logprobs = 1,
+            };
+            const eos = [_]u32{vocab_size - 1};
+            out_info.setEos(&eos);
+            out_v.* = abi.Verdict.ok;
+            return @ptrCast(m);
+        }
+        fn close(h: *anyopaque) callconv(.c) void {
+            const m: *Inner = @ptrCast(@alignCast(h));
+            std.heap.smp_allocator.destroy(m);
+        }
+        fn allocSlot(h: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) abi.Verdict {
+            const m: *Inner = @ptrCast(@alignCast(h));
+            m.len = 0;
+            out_slot.* = 1;
+            out_cached.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.ok;
+        }
+        fn prefill(
+            h: *anyopaque,
+            _: u64,
+            tokens: abi.Span(u32),
+            start_pos: u32,
+            last: bool,
+            out_logits: ?[*]f32,
+            logits_cap: usize,
+            out_written: *usize,
+        ) callconv(.c) abi.Verdict {
+            const m: *Inner = @ptrCast(@alignCast(h));
+            const toks = abi.items(u32, tokens);
+            for (toks, 0..) |t, i| {
+                m.tokens[start_pos + i] = t;
+            }
+            m.len = start_pos + @as(u32, @intCast(toks.len));
+            if (out_logits) |ptr| {
+                const want_all = toks.len * vocab_size;
+                if (logits_cap >= want_all) {
+                    for (0..toks.len) |i| {
+                        const prefix_end = start_pos + i + 1;
+                        CausalDumpModel.fillCausalLogits(m.tokens[0..prefix_end], ptr[i * vocab_size .. (i + 1) * vocab_size]);
+                    }
+                    out_written.* = want_all;
+                    return abi.Verdict.ok;
+                }
+                if (last and logits_cap >= vocab_size) {
+                    CausalDumpModel.fillCausalLogits(m.tokens[0..m.len], ptr[0..vocab_size]);
+                    out_written.* = vocab_size;
+                    return abi.Verdict.ok;
+                }
+            }
+            out_written.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn decodeStep(
+            h: *anyopaque,
+            _: abi.Span(u64),
+            tokens: abi.Span(u32),
+            out_logits: [*]f32,
+            logits_cap: usize,
+            out_written: *usize,
+        ) callconv(.c) abi.Verdict {
+            const m: *Inner = @ptrCast(@alignCast(h));
+            const toks = abi.items(u32, tokens);
+            if (logits_cap < toks.len * vocab_size) return abi.Verdict.refuse(.failed, "small");
+            m.tokens[m.len] = toks[0];
+            m.len += 1;
+            CausalDumpModel.fillCausalLogits(m.tokens[0..m.len], out_logits[0..vocab_size]);
+            out_written.* = vocab_size;
+            return abi.Verdict.ok;
+        }
+        fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn vtable() mv.QsModelVtable {
+            return .{
+                .name = mv.QsModelVtable.encodeName("prompt-lp-mock"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .alloc_slot = allocSlot,
+                .free_slot = freeSlot,
+                .rewind_slot = rewindSlot,
+                .prefill = prefill,
+                .decode_step = decodeStep,
+                .memory_stats = memoryStats,
+            };
+        }
+    };
+
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("prompt-lp://model"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    {
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, PromptLpModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
+
+        try std.testing.expect(info.caps.prompt_logprobs);
+        try std.testing.expectEqual(@as(u32, 2), info.max_concurrent);
+
+        const PromptLpCollector = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            finished: bool = false,
+            reason: abi.Reason = .stop,
+            terminal_prefill_seen: bool = false,
+            prompt_lps: [32]abi.Logprob = undefined,
+            prompt_lps_len: usize = 0,
+
+            fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.mu.lockUncancelable(runtime.io);
+                defer self.mu.unlock(runtime.io);
+                switch (ev.kind) {
+                    .prefilled => {
+                        for (ev.logprobsSlice()) |lp| {
+                            self.prompt_lps[self.prompt_lps_len] = lp;
+                            self.prompt_lps_len += 1;
+                        }
+                        if (ev.prompt_tokens > 0) self.terminal_prefill_seen = true;
+                    },
+                    .finished => {
+                        self.reason = ev.reason;
+                        self.finished = true;
+                        self.cond.broadcast(runtime.io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+            fn sink(self: *@This()) abi.Sink {
+                return .{ .ctx = @ptrCast(self), .event = onEvent };
+            }
+            fn waitFinished(self: *@This()) void {
+                self.mu.lockUncancelable(runtime.io);
+                defer self.mu.unlock(runtime.io);
+                while (!self.finished) self.cond.waitUncancelable(runtime.io, &self.mu);
+            }
+        };
+
+        // 20-token prompt (> MAX_EVENT_TOKENS=16, across 5 chunks of 4) -> 19 prompt logprobs.
+        const prompt_20 = [_]u32{ 2, 7, 1, 13, 4, 9, 0, 11, 5, 8, 3, 6, 10, 12, 14, 1, 4, 2, 8, 5 };
+        var col: PromptLpCollector = .{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_20),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 2,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(1, &req, col.sink()).isOk());
+        col.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, col.reason);
+        try std.testing.expect(col.terminal_prefill_seen);
+        try std.testing.expectEqual(@as(usize, prompt_20.len - 1), col.prompt_lps_len);
+
+        var row_buf: [PromptLpModel.vocab_size]f32 = undefined;
+        var top_buf: [2]abi.Bias = undefined;
+        for (0..prompt_20.len - 1) |pos| {
+            CausalDumpModel.fillCausalLogits(prompt_20[0 .. pos + 1], &row_buf);
+            const want = qe.sampler.computeLogprob(&row_buf, prompt_20[pos + 1], &top_buf);
+            const got = col.prompt_lps[pos];
+            try std.testing.expectEqual(want.token, got.token);
+            try std.testing.expectEqual(@as(u32, @bitCast(want.logprob)), @as(u32, @bitCast(got.logprob)));
+            try std.testing.expectEqual(want.top_len, got.top_len);
+            for (0..want.top_len) |j| {
+                try std.testing.expectEqual(want.top[j].token, got.top[j].token);
+                try std.testing.expectEqual(@as(u32, @bitCast(want.top[j].bias)), @as(u32, @bitCast(got.top[j].bias)));
+            }
+        }
+
+        // 1-token prompt -> 0 prompt logprobs emitted, still succeeds cleanly.
+        const prompt_1 = [_]u32{3};
+        var col1: PromptLpCollector = .{};
+        const req1: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_1),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 2,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(2, &req1, col1.sink()).isOk());
+        col1.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, col1.reason);
+        try std.testing.expectEqual(@as(usize, 0), col1.prompt_lps_len);
+    }
+
+    // 3. Large vocab + large prefill_chunk_size: scratch stays capped at MAX_PROMPT_LOGPROBS_SCRATCH_BYTES
+    //    (sub-chunking each prefill call to <= max_rows) while still emitting exact prompt logprobs.
+    const LargeVocabModel = struct {
+        const vocab_size: usize = 524_288; // 2 MiB per row -> 64 MiB cap = 32 rows max, < chunk_size 128
+        const chunk_size: u32 = 128;
+        const max_expected_rows: usize = runtime.MAX_PROMPT_LOGPROBS_SCRATCH_BYTES / (vocab_size * @sizeOf(f32));
+        var max_seen_step: std.atomic.Value(usize) = .init(0);
+        var max_seen_cap_bytes: std.atomic.Value(usize) = .init(0);
+
+        fn rowValue(prefix_sum: u32, token: usize) f32 {
+            if (token == (prefix_sum % 16)) return 10.0;
+            if (token == ((prefix_sum + 1) % 16)) return 8.0;
+            return 0.0;
+        }
+
+        const State = struct {
+            sum: u32 = 0,
+        };
+
+        fn probe(model_dir: abi.Str, _: abi.Str, out_v: *abi.Verdict) callconv(.c) bool {
+            if (std.mem.eql(u8, abi.items(u8, model_dir), "prompt-lp://large-vocab")) {
+                out_v.* = abi.Verdict.ok;
+                return true;
+            }
+            return false;
+        }
+        fn loadBytes(_: *const abi.Open, out_bytes: *u64) callconv(.c) abi.Verdict {
+            out_bytes.* = 1024;
+            return abi.Verdict.ok;
+        }
+        fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+            const st = std.heap.smp_allocator.create(State) catch {
+                out_v.* = abi.Verdict.refuse(.failed, "oom");
+                return null;
+            };
+            st.* = .{};
+            out_info.* = .{
+                .vocab_size = vocab_size,
+                .context_window = 256,
+                .max_concurrent = 1,
+                .prefill_chunk_size = chunk_size,
+                .supports_prompt_logprobs = 1,
+            };
+            const eos = [_]u32{vocab_size - 1};
+            out_info.setEos(&eos);
+            out_v.* = abi.Verdict.ok;
+            return @ptrCast(st);
+        }
+        fn close(h: *anyopaque) callconv(.c) void {
+            const st: *State = @ptrCast(@alignCast(h));
+            std.heap.smp_allocator.destroy(st);
+        }
+        fn allocSlot(h: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) abi.Verdict {
+            const st: *State = @ptrCast(@alignCast(h));
+            st.sum = 0;
+            out_slot.* = 1;
+            out_cached.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.ok;
+        }
+        fn prefill(
+            h: *anyopaque,
+            _: u64,
+            tokens: abi.Span(u32),
+            _: u32,
+            _: bool,
+            out_logits: ?[*]f32,
+            logits_cap: usize,
+            out_written: *usize,
+        ) callconv(.c) abi.Verdict {
+            const st: *State = @ptrCast(@alignCast(h));
+            const toks = abi.items(u32, tokens);
+            const prev_step = max_seen_step.load(.acquire);
+            if (toks.len > prev_step) max_seen_step.store(toks.len, .release);
+            const cap_bytes = logits_cap * @sizeOf(f32);
+            const prev_cap = max_seen_cap_bytes.load(.acquire);
+            if (cap_bytes > prev_cap) max_seen_cap_bytes.store(cap_bytes, .release);
+
+            const ptr = out_logits orelse return abi.Verdict.refuse(.failed, "null logits");
+            const want = toks.len * vocab_size;
+            if (logits_cap < want) return abi.Verdict.refuse(.failed, "small logits");
+            @memset(ptr[0..want], 0.0);
+            for (toks, 0..) |t, i| {
+                st.sum +%= t;
+                const row = ptr[i * vocab_size .. (i + 1) * vocab_size];
+                row[st.sum % 16] = 10.0;
+                row[(st.sum + 1) % 16] = 8.0;
+            }
+            out_written.* = want;
+            return abi.Verdict.ok;
+        }
+        fn decodeStep(_: *anyopaque, _: abi.Span(u64), _: abi.Span(u32), out_logits: [*]f32, logits_cap: usize, out_written: *usize) callconv(.c) abi.Verdict {
+            if (logits_cap < vocab_size) return abi.Verdict.refuse(.failed, "small");
+            @memset(out_logits[0..vocab_size], 0.0);
+            out_logits[0] = 10.0;
+            out_written.* = vocab_size;
+            return abi.Verdict.ok;
+        }
+        fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn vtable() mv.QsModelVtable {
+            return .{
+                .name = mv.QsModelVtable.encodeName("prompt-lp-large-vocab"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .alloc_slot = allocSlot,
+                .free_slot = freeSlot,
+                .rewind_slot = rewindSlot,
+                .prefill = prefill,
+                .decode_step = decodeStep,
+                .memory_stats = memoryStats,
+            };
+        }
+    };
+
+    LargeVocabModel.max_seen_step.store(0, .release);
+    LargeVocabModel.max_seen_cap_bytes.store(0, .release);
+    const o_lg: abi.Open = .{
+        .model_dir = abi.Str.of("prompt-lp://large-vocab"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info_lg: abi.Info = undefined;
+    var v_lg: abi.Verdict = .{};
+    const rt_lg = runtime.EngineRuntime.openWithVtable(a, LargeVocabModel.vtable(), &o_lg, &info_lg, &v_lg) orelse return error.OpenFailed;
+    defer rt_lg.close();
+
+    // 40 tokens > max_expected_rows (32) < chunk_size (128) -> must sub-chunk into 32 + 8!
+    var prompt_40: [40]u32 = undefined;
+    for (&prompt_40, 0..) |*p, idx| p.* = @intCast(idx % 16);
+    const LargeCollector = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        finished: bool = false,
+        reason: abi.Reason = .stop,
+        lps: [48]abi.Logprob = undefined,
+        lps_len: usize = 0,
+        fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mu.lockUncancelable(runtime.io);
+            defer self.mu.unlock(runtime.io);
+            switch (ev.kind) {
+                .prefilled => {
+                    for (ev.logprobsSlice()) |lp| {
+                        self.lps[self.lps_len] = lp;
+                        self.lps_len += 1;
+                    }
+                },
+                .finished => {
+                    self.reason = ev.reason;
+                    self.finished = true;
+                    self.cond.broadcast(runtime.io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+        fn sink(self: *@This()) abi.Sink {
+            return .{ .ctx = @ptrCast(self), .event = onEvent };
+        }
+        fn waitFinished(self: *@This()) void {
+            self.mu.lockUncancelable(runtime.io);
+            defer self.mu.unlock(runtime.io);
+            while (!self.finished) self.cond.waitUncancelable(runtime.io, &self.mu);
+        }
+    };
+    var col_lg: LargeCollector = .{};
+    const req_lg: abi.Request = .{
+        .prompt = abi.span(u32, &prompt_40),
+        .max_tokens = 1,
+        .sampling = .{ .temperature = 0 },
+        .logprobs = 1,
+        .prompt_logprobs = true,
+    };
+    try std.testing.expect(rt_lg.submit(3, &req_lg, col_lg.sink()).isOk());
+    col_lg.waitFinished();
+    try std.testing.expectEqual(abi.Reason.length, col_lg.reason);
+    try std.testing.expectEqual(@as(usize, prompt_40.len - 1), col_lg.lps_len);
+    try std.testing.expectEqual(LargeVocabModel.max_expected_rows, LargeVocabModel.max_seen_step.load(.acquire));
+    try std.testing.expect(LargeVocabModel.max_seen_cap_bytes.load(.acquire) <= runtime.MAX_PROMPT_LOGPROBS_SCRATCH_BYTES);
+    // Verify logprob parity on every position across the 32-row sub-chunk boundary.
+    const z: f64 = @exp(@as(f64, 10.0)) + @exp(@as(f64, 8.0)) + @as(f64, @floatFromInt(LargeVocabModel.vocab_size - 2));
+    const log_z: f64 = @log(z);
+    var psum: u32 = 0;
+    for (0..prompt_40.len - 1) |pos| {
+        psum +%= prompt_40[pos];
+        const expected_logit: f64 = LargeVocabModel.rowValue(psum, prompt_40[pos + 1]);
+        try std.testing.expectApproxEqAbs(expected_logit - log_z, @as(f64, col_lg.lps[pos].logprob), 1e-4);
+    }
 }

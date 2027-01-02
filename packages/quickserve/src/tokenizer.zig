@@ -657,7 +657,7 @@ pub fn formatOpenModelDirErrorAlloc(
         }
         return std.fmt.allocPrint(
             allocator,
-            "qsrv: weight directory '{s}' is missing tokenizer.json. Ensure the weight pack includes tokenizer.json (or pin a verified tokenizer.json in quickpack.yaml 'files:').",
+            "qsrv: weight directory '{s}' has no tokenizer: qsrv reads tokenizer.json, tiktoken.model or a .gguf file, and the folder has none of them. If the download of the model was interrupted, download the model again; a weight pack must include tokenizer.json or tiktoken.model (or pin a verified one in quickpack.yaml 'files:').",
             .{model_dir},
         );
     }

@@ -34,6 +34,17 @@ const rows = [_]Row{
         .tip = "write for example `github:<owner>/<repo>@<version>` or `path:<folder>`",
     },
     .{
+        .names = &.{ "InvalidLoginFile", "LoginFileReadableByOthers" },
+        .what = "the file with the logins for downloads cannot be used",
+        .tip = "each line of ~/.config/qpk/logins is `<host> <user> <password>`, and only you may read the file (`chmod 600`)",
+    },
+    .{
+        .names = &.{"AddressHoldsLogin"},
+        .what = "an address holds a login: a user name, a password or a token",
+        .tip = "write the address without it; for git, use ssh or a credential helper of git; for a direct download, " ++
+            "use ~/.config/qpk/logins. If others could see the address, make a new password or token",
+    },
+    .{
         .names = &.{"InvalidName"},
         .what = "a name is not allowed",
         .tip = "use letters, digits, `-`, `_` and `.`",
@@ -208,6 +219,11 @@ const rows = [_]Row{
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
     },
     .{
+        .names = &.{"LockedCommitMismatch"},
+        .what = "quickpack.lock names a commit that its package does not have under that tag or with those files",
+        .tip = "somebody changed the lock by hand, or a merge mixed two locks",
+    },
+    .{
         .names = &.{"NoSectionForBackend"},
         .what = "quickpack.lock does not cover this kind of computer",
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
@@ -254,6 +270,12 @@ const rows = [_]Row{
     .{
         .names = &.{"NoPreviousInstallation"},
         .what = "there is no earlier installation to go back to",
+    },
+    .{
+        .names = &.{ "PreviousDamaged", "PreviousTooOld" },
+        .what = "the earlier installation cannot be used any more",
+        .next = &.{.{ .id = .install }},
+        .tip = "but first put the earlier quickpack.yaml and quickpack.lock back, for example with git",
     },
     .{
         .names = &.{"RecoveryRequired"},

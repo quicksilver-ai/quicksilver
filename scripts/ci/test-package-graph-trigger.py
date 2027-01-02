@@ -35,20 +35,20 @@ class PackageGraphTriggerTests(unittest.TestCase):
         self.assertTrue(should_run, f"Case 1t must trigger E1-E4, got reasons={reasons}")
         self.assertTrue(any(r.startswith("import:packages/quickstream/src/weight_stream.zig:") for r in reasons))
 
-    def test_removed_non_relative_import_in_src_triggers(self) -> None:
-        ns = ["M\tsrc/root.zig"]
+    def test_removed_non_relative_import_in_core_triggers(self) -> None:
+        ns = ["M\tpackages/quicksilver-core/root.zig"]
         diff = "\n".join(
             [
-                "diff --git a/src/root.zig b/src/root.zig",
-                "--- a/src/root.zig",
-                "+++ b/src/root.zig",
+                "diff --git a/packages/quicksilver-core/root.zig b/packages/quicksilver-core/root.zig",
+                "--- a/packages/quicksilver-core/root.zig",
+                "+++ b/packages/quicksilver-core/root.zig",
                 "@@ -3,1 +3,0 @@",
                 '-const qf = @import("quickformats");',
             ]
         )
         should_run, reasons = trig.evaluate_diff(ns, diff)
         self.assertTrue(should_run)
-        self.assertTrue(any(r.startswith("import:src/root.zig:") for r in reasons))
+        self.assertTrue(any(r.startswith("import:packages/quicksilver-core/root.zig:") for r in reasons))
 
     def test_relative_import_and_ordinary_edits_do_not_trigger(self) -> None:
         ns = [
@@ -94,7 +94,7 @@ class PackageGraphTriggerTests(unittest.TestCase):
             "build.zig",
             "packages/quickstream/build.zig",
             "build.zig.zon",
-            "packages/groups/common/build.zig.zon",
+            "packages/quickgroup-common/build.zig.zon",
             "scripts/qpk-source-archive.sh",
             "scripts/install-qpk.sh",
             "packages/quickpack/test/stage_e4_test.zig",

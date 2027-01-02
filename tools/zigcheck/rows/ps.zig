@@ -42,7 +42,7 @@ pub const rows = [_]Row{
         .added_by = "pagesize-306-slice-b",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/types.zig" },
+            .{ .path = "packages/quicksilver-core/types.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -59,13 +59,13 @@ pub const rows = [_]Row{
         .added_by = "pagesize-306-slice-b",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/buffer.zig", .decl = "wrapHostRange" },
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/cuda.zig" },
-            .{ .path = "src/backend/hip.zig" },
-            .{ .path = "src/backend/rdna4_hsa.zig" },
-            .{ .path = "src/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/buffer.zig", .decl = "wrapHostRange" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig" },
+            .{ .path = "packages/quicksilver-core/backend/hip.zig" },
+            .{ .path = "packages/quicksilver-core/backend/rdna4_hsa.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
         },
         .allow = &.{
             .{
@@ -118,13 +118,13 @@ pub const rows = [_]Row{
         .added_by = "pagesize-306-slice-b",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/buffer.zig", .decl = "Buffer.allocDomainWithHoldContext" },
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/cuda.zig" },
-            .{ .path = "src/backend/hip.zig" },
-            .{ .path = "src/backend/rdna4_hsa.zig" },
-            .{ .path = "src/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/buffer.zig", .decl = "Buffer.allocDomainWithHoldContext" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig" },
+            .{ .path = "packages/quicksilver-core/backend/hip.zig" },
+            .{ .path = "packages/quicksilver-core/backend/rdna4_hsa.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
         },
         .allow = &.{
             .{
@@ -304,12 +304,12 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
         }
     }
 
-    // #1056: OG-2 narrows src/root.zig to Context.initFromDeviceAndStream / Context.commitResidency
+    // #1056: OG-2 narrows packages/quicksilver-core/root.zig to Context.initFromDeviceAndStream / Context.commitResidency
     // and removes ConstRingCore.create; MEM-2 confines recommended_working_set_bytes to its owners.
     {
         const og2 = findLiveRow("OG-2") orelse return error.MissingOg2Row;
         for (og2.owners) |own| {
-            if (std.mem.eql(u8, own.path, "src/root.zig")) {
+            if (std.mem.eql(u8, own.path, "packages/quicksilver-core/root.zig")) {
                 try std.testing.expect(own.decl != null);
             }
             if (std.mem.eql(u8, own.path, "packages/quickmlx/src/mlx.zig") and own.decl != null) {
@@ -319,12 +319,12 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
         const single_og2 = [_]zc.Row{og2};
         const bad_root = "pub fn sneaky(q: anytype, b: *anyopaque) void { q.makeBufferResident(b); }\n";
         try expectCleanParse(a, bad_root);
-        var r_og2_bad = try zc.checkSource(a, "src/root.zig", bad_root, &single_og2, NO_ALLOW);
+        var r_og2_bad = try zc.checkSource(a, "packages/quicksilver-core/root.zig", bad_root, &single_og2, NO_ALLOW);
         defer r_og2_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_og2_bad, "OG-2"));
 
         var mem2 = findLiveRow("MEM-2") orelse return error.MissingMem2Row;
-        mem2.owners = &.{.{ .path = "src/device_facts.zig" }};
+        mem2.owners = &.{.{ .path = "packages/quicksilver-core/device_facts.zig" }};
         mem2.allow = &.{};
         const single_mem2 = [_]zc.Row{mem2};
         const bad_ws = "pub fn f(info: anytype) u64 { return info.recommended_working_set_bytes; }\n";
@@ -333,7 +333,7 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
         defer r_mem2_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_mem2_bad, "MEM-2"));
 
-        var r_mem2_ok = try zc.checkSource(a, "src/device_facts.zig", bad_ws, &single_mem2, NO_ALLOW);
+        var r_mem2_ok = try zc.checkSource(a, "packages/quicksilver-core/device_facts.zig", bad_ws, &single_mem2, NO_ALLOW);
         defer r_mem2_ok.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), r_mem2_ok.findings.items.len);
     }

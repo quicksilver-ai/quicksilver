@@ -660,7 +660,7 @@ test "nonfinite_lint: ignores comments, strings, member ops, declarations, numer
 test "nonfinite_lint: shrinking allowlist passes exact match, fails on growth, and fails on stale over-count" {
     const a = std.testing.allocator;
     const src = "kernel void k() { float y = metal::max(a, b) + metal::min(a, b); }\n";
-    const rel = "packages/groups/ops/kernels/sample.qkh.hpp";
+    const rel = "packages/quickgroup-ops/kernels/sample.qkh.hpp";
 
     // Exact match (2 == 2) passes.
     {

@@ -12,17 +12,18 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickgroup-catalog/src/metal_units.zig" },
-            // Each kernel package embeds its own sources here, and build.zig the two shared headers.
-            .{ .path = "build.zig" },
-            .{ .path = "packages/groups/common/header.zig" },
-            .{ .path = "packages/groups/common/smoke_msl.zig" },
-            .{ .path = "packages/groups/formats/msl.zig" },
-            .{ .path = "packages/groups/fusion/msl.zig" },
-            .{ .path = "packages/groups/llm/root.zig" },
-            .{ .path = "packages/groups/nax/root.zig" },
-            .{ .path = "packages/groups/nax_bf16/src/root.zig" },
-            .{ .path = "packages/groups/nax_int8/src/root.zig" },
-            .{ .path = "packages/groups/ops/root.zig" },
+            // Each kernel package embeds its own sources here, and two build files the two shared headers.
+            .{ .path = "packages/quickgroup-common/build.zig" },
+            .{ .path = "packages/qs_nonfinite/build.zig" },
+            .{ .path = "packages/quickgroup-common/header.zig" },
+            .{ .path = "packages/quickgroup-common/smoke_msl.zig" },
+            .{ .path = "packages/quickgroup-formats/msl.zig" },
+            .{ .path = "packages/quickgroup-fusion/msl.zig" },
+            .{ .path = "packages/quickgroup-llm/root.zig" },
+            .{ .path = "packages/quickgroup-nax/root.zig" },
+            .{ .path = "packages/quickgroup-nax-bf16/src/root.zig" },
+            .{ .path = "packages/quickgroup-nax-int8/src/root.zig" },
+            .{ .path = "packages/quickgroup-ops/root.zig" },
             .{ .path = "packages/mlx_stock_metal/root.zig" },
         },
         .allow = &.{},
@@ -34,39 +35,39 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickgroup-catalog/src/precompiled_catalog.zig" },
-            .{ .path = "src/device.zig" },
+            .{ .path = "packages/quicksilver-core/device.zig" },
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" },
+                .site = .{ .path = "packages/quicksilver-core/tests.zig", .decl = "test:PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" },
                 .name = "getOrCompileBundleFc",
                 .count = 4,
                 .reason = "PipelineCache unit test on mock backend exercising getOrCompileBundleFc directly",
                 .remover = "none: PipelineCache self-test",
             },
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" },
+                .site = .{ .path = "packages/quicksilver-core/tests.zig", .decl = "test:PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" },
                 .name = "getOrCompileBundle",
                 .count = 1,
                 .reason = "PipelineCache unit test on mock backend exercising getOrCompileBundle directly",
                 .remover = "none: PipelineCache self-test",
             },
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM.BgCtx.run" },
+                .site = .{ .path = "packages/quicksilver-core/tests.zig", .decl = "test:PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM.BgCtx.run" },
                 .name = "getOrCompileStaticFcBackground",
                 .count = 1,
                 .reason = "PipelineCache single-flight unit test on mock backend",
                 .remover = "none: PipelineCache self-test",
             },
             .{
-                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM.FgCtx.run" },
+                .site = .{ .path = "packages/quicksilver-core/tests.zig", .decl = "test:PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM.FgCtx.run" },
                 .name = "getOrCompileStaticFc",
                 .count = 1,
                 .reason = "PipelineCache single-flight unit test on mock backend",
                 .remover = "none: PipelineCache self-test",
             },
             .{
-                .site = .{ .path = "packages/groups/ops/test/gpu/device_nax.zig", .decl = "test:gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" },
+                .site = .{ .path = "packages/quickgroup-ops/test/gpu/device_nax.zig", .decl = "test:gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" },
                 .name = "getOrCompileBundle",
                 .count = 1,
                 .reason = "red-first regression test verifying Device.init registers AOT before any precompiled_catalog call (#1644)",
@@ -91,11 +92,11 @@ pub const rows = [_]Row{
         .added_by = "1644-pr12",
         .scope = &.{""},
         .except = &.{
-            .{ .path = "src/build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module; everybody else calls setKernelCatalog" },
-            .{ .path = "tools/package_deps_check.zig", .names = &.{"aot_hook_impl"}, .reason = "A5 lets src/aot_hook.zig import it (CORE_HOOKS)" },
+            .{ .path = "packages/quicksilver-core/build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module; everybody else calls setKernelCatalog" },
+            .{ .path = "tools/package_deps_check.zig", .names = &.{"aot_hook_impl"}, .reason = "A5 lets packages/quicksilver-core/aot_hook.zig import it (CORE_HOOKS)" },
         },
         .owners = &.{
-            .{ .path = "src/aot_hook.zig" },
+            .{ .path = "packages/quicksilver-core/aot_hook.zig" },
             .{ .path = "tools/zigcheck/rows/mu.zig" },
         },
         .allow = &.{
@@ -114,10 +115,10 @@ pub const rows = [_]Row{
         } },
     },
     .{
-        // Only the backends: the rest of `src/` reaches the catalog through `src/aot_hook.zig` (MU-4).
+        // Only the backends: the rest of `packages/quicksilver-core/` reaches the catalog through `packages/quicksilver-core/aot_hook.zig` (MU-4).
         .id = "MU-5",
         .added_by = "1644-pr2",
-        .scope = &.{"src/backend/"},
+        .scope = &.{"packages/quicksilver-core/backend/"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = true,
@@ -157,7 +158,7 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     );
     try zc.rules.checkBytes(
         a,
-        "src/device.zig",
+        "packages/quicksilver-core/device.zig",
         "fn ok(c: anytype, d: anytype, b: anytype) !void { _ = try c.getOrCompileBundle(d, b); }\n",
         &single,
         NO_ALLOW,
@@ -188,7 +189,7 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     try expectSingleFinding(&r, "MU-3", 1, 66, "bad");
 }
 
-test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid catalog/hook imports in src/backend/" {
+test "live rows MU-4 and MU-5: pin aot_hook_impl to packages/quicksilver-core/aot_hook.zig and forbid catalog/hook imports in packages/quicksilver-core/backend/" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -198,7 +199,7 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
     const a = std.testing.allocator;
 
     var mu4 = findLiveRow("MU-4") orelse return error.MissingMu4Row;
-    mu4.owners = &.{.{ .path = "src/aot_hook.zig" }};
+    mu4.owners = &.{.{ .path = "packages/quicksilver-core/aot_hook.zig" }};
     mu4.allow = &.{};
     const mu5 = findLiveRow("MU-5") orelse return error.MissingMu5Row;
 
@@ -208,8 +209,8 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/aot_hook.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/device.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/aot_hook.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/device.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MU-4", 1, 22, "impl");
     }
@@ -220,7 +221,7 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/aot_hook.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/aot_hook.zig", "const impl = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickgroup-catalog/src/compiled_kernels.zig", "const pc = @import(\"precompiled_catalog.zig\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MU-4", 1, 20, "pc");
@@ -232,7 +233,7 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/backend/metal.zig", "const mu = @import(\"metal_units\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/metal.zig", "const mu = @import(\"metal_units\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MU-5", 1, 20, "mu");
     }
@@ -243,13 +244,13 @@ test "live rows MU-4 and MU-5: pin aot_hook_impl to src/aot_hook.zig and forbid 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/backend/metal.zig", "const ah = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/metal.zig", "const ah = @import(\"aot_hook_impl\");\n", &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MU-5", 1, 20, "ah");
     }
 }
 
-test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing non-Metal .tsv/.cu embeds" {
+test "live row MU-1: rejects Metal/kernel source embeds in packages/quicksilver-core/ while allowing non-Metal .tsv/.cu embeds" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");

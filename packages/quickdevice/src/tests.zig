@@ -13,6 +13,10 @@ const std = @import("std");
 const qd = @import("quickdevice");
 const cabi_error = @import("cabi_error");
 
+test {
+    _ = @import("device_file_tests.zig");
+}
+
 const M5_ULTRA_YAML =
     \\# Host hardware profile for qualification-host-1
     \\schema_version: 1
@@ -3889,9 +3893,16 @@ test "#415 (Guard Test 6): applyDeclareFlags stamps .declared provenance and ref
         try std.testing.expectError(error.UnsetFlagValue, qd.applyDeclareFlags(&p, a, tc.flags, &bad_flag));
         try std.testing.expectEqualStrings(tc.want_flag, bad_flag);
     }
+    // #2090: an override key that is empty, blank or not a C identifier is refused, not dropped or trimmed.
+    for ([_][]const u8{ "=1", " =1", "\t=1", " TILE=1", "TILE =1", "1TILE=1" }) |raw| {
+        var bad_flag: []const u8 = "";
+        try std.testing.expectError(error.InvalidOverrideKey, qd.applyDeclareFlags(&p, a, .{ .overrides = &.{raw} }, &bad_flag));
+        try std.testing.expectEqualStrings(raw[0..std.mem.indexOfScalar(u8, raw, '=').?], bad_flag);
+    }
     // Refused calls leave the profile untouched and consistent.
     try std.testing.expectEqual(@as(u32, 8), p.gpu_cores);
     try std.testing.expectEqualStrings("Apple M5", p.chip);
+    try std.testing.expectEqual(@as(usize, 0), p.overrides.len);
     try p.checkPresence();
 }
 

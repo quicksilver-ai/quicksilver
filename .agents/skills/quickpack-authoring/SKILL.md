@@ -53,7 +53,7 @@ my-package/
 - **Upstream adapters (`adapter:` / `qpk adapt`)**:
   - Run `qpk adapt <dir> [--write]` to synthesize a manifest for a non-Quicksilver repo (Cargo, CMake, Make, Zig, or raw C ABI).
   - Commit adapter overlay YAML files and shims inside your package (never rely on files in the consumer's project).
-  - Adapter `env:` cannot override toolchain/loader/cache variables (`PATH`, `HOME`, `DEVELOPER_DIR`, `GIT_*`, `ZIG_*`).
+  - The `env:` of an adapter that a package declares cannot override toolchain/loader/cache variables (`PATH`, `HOME`, `DEVELOPER_DIR`, `GIT_*`, `ZIG_*`). The adapters of your own project can set `PATH` and `DEVELOPER_DIR`; no adapter can set `GIT_CONFIG_*`, and qpk sets `HOME`, `TMPDIR` and the Zig cache folders of every build itself.
   - Use `endpoints: [cuda]` / `endpoints: [metal]` to skip platform-specific dependencies cleanly on non-matching hosts.
 - **Safe dependency patches (`patches:`)**:
   - Use pure-Zig unified `.patch` diffs or `{ replace: target/file, path: patches/file }` overlays committed inside your package.

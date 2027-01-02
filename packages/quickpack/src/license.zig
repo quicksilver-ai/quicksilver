@@ -15,6 +15,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const address = @import("address.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const toml = @import("toml.zig");
@@ -2787,6 +2788,11 @@ pub const NoticeEntryInput = struct {
     bibtex: ?[]const u8 = null,
 };
 
+/// The address of the package, as it goes into a file that others read.
+fn sourceOf(e: NoticeEntryInput) address.WithoutLogins {
+    return .{ .text = e.resolved };
+}
+
 fn collectMatchingFilesSorted(
     allocator: Allocator,
     dir: *const store.Dir,
@@ -3018,10 +3024,10 @@ pub fn generateNotices(
         };
         const ver = e.version orelse "-";
         const scope = if (e.transitive) "transitive" else "direct";
-        const display_hex = if (manifest.parseTreeDigest(e.sha256, null)) |td| td.hex else |_| e.sha256;
+        const display_hex = if (manifest.parseTreeDigest(e.sha256)) |td| td.hex else |_| e.sha256;
         const short_sha = display_hex[0..@min(display_hex.len, 16)];
-        try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{s}` | `{s}` |\n", .{
-            e.name, ver, spdx, scope, e.resolved, short_sha,
+        try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{f}` | `{s}` |\n", .{
+            e.name, ver, spdx, scope, sourceOf(e), short_sha,
         });
     }
 
@@ -3050,7 +3056,7 @@ pub fn generateNotices(
         try w.print("- Kind: `{s}` ({s})\n", .{ e.kind, if (e.transitive) "transitive" else "direct" });
         if (e.version) |v| try w.print("- Version: `{s}`\n", .{v});
         try w.print("- SPDX License: `{s}`\n", .{spdx});
-        try w.print("- Source: `{s}`\n", .{e.resolved});
+        try w.print("- Source: `{f}`\n", .{sourceOf(e)});
         if (e.subdir) |sd| try w.print("- Subdir: `{s}`\n", .{sd});
         if (e.commit) |cm| try w.print("- Commit: `{s}`\n", .{cm});
         try w.print("- Content SHA-256: `{s}`\n", .{e.sha256});
@@ -3575,8 +3581,8 @@ pub fn generateCitations(
         const e = entries[idx];
         const ver = e.version orelse "-";
         const scope = if (e.transitive) "transitive" else "direct";
-        try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{s}` | `{s}` |\n", .{
-            e.name, ver, e.kind, scope, e.resolved, bundles[pos].summary_source,
+        try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{f}` | `{s}` |\n", .{
+            e.name, ver, e.kind, scope, sourceOf(e), bundles[pos].summary_source,
         });
     }
 
@@ -3589,7 +3595,7 @@ pub fn generateCitations(
         try w.print("\n## {s}\n\n", .{e.name});
         try w.print("- Kind: `{s}` ({s})\n", .{ e.kind, if (e.transitive) "transitive" else "direct" });
         if (e.version) |v| try w.print("- Version: `{s}`\n", .{v});
-        try w.print("- Source: `{s}`\n", .{e.resolved});
+        try w.print("- Source: `{f}`\n", .{sourceOf(e)});
         if (e.subdir) |sd| try w.print("- Subdir: `{s}`\n", .{sd});
         if (e.commit) |cm| try w.print("- Commit: `{s}`\n", .{cm});
         try w.print("- Content SHA-256: `{s}`\n", .{e.sha256});
@@ -3621,7 +3627,7 @@ pub fn generateCitations(
             try writeBibtexKey(w, e.name);
             try w.print(",\n  title = {{{s}}},\n", .{e.name});
             if (e.version) |v| try w.print("  version = {{{s}}},\n", .{v});
-            try w.print("  url = {{{s}}},\n", .{e.resolved});
+            try w.print("  url = {{{f}}},\n", .{sourceOf(e)});
             if (e.commit) |cm| {
                 try w.print("  note = {{Kind: {s}; Commit: {s}; SHA-256: {s}}}\n", .{ e.kind, cm, short_sha });
             } else {
@@ -3788,7 +3794,7 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Real codegen and test string-literal patterns from packages/groups/{fusion,nax_bf16,nax_int8}
+    // 1. Real codegen and test string-literal patterns from packages/quickgroup-{fusion,nax-bf16,nax-int8}
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\");"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\"));"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\");"));

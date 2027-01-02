@@ -248,6 +248,21 @@ COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
 sign_release
 expect_failure
 expect_message 'the new qpk does not run on this machine'
+case_name=program-says-why-it-does-not-run
+# As on a Linux without glibc: the program starts, says why it stops, and exits with 127.
+cat > "$work/no-library.c" <<'C'
+#include <stdio.h>
+int main(void) {
+  fputs("first line\nqpk: error while loading shared libraries: libc.so.6\n\n", stderr);
+  return 127;
+}
+C
+"${ZIG:-zig}" cc -o "$work/wrong/qpk" "$work/no-library.c"
+COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
+sign_release
+expect_failure
+expect_message 'qpk exited with 127: qpk: error while loading shared libraries: libc.so.6'
+if [[ $target == linux-* ]]; then expect_message 'the new qpk does not run on this machine (the Linux archives need glibc)'; fi
 case_name=unsafe-archive
 rm "$work/wrong/qpk"
 ln -s /bin/sh "$work/wrong/qpk"

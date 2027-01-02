@@ -15,7 +15,7 @@
 #define QUICKSILVER_ABI_VERSION 2u
 #define QUICKSILVER_VERSION_STRING "0.1.0"
 
-#include "quicksilver_backend.h"
+#include "../packages/quicksilver-core/include/quicksilver_backend.h"
 #include "quicksilver_ext.h"
 
 #ifdef __cplusplus

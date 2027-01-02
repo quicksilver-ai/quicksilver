@@ -23,7 +23,7 @@ pub const Entry = struct {
 
 /// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
 /// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
-const QUICKSERVE_RANGE = "^0.1.4";
+const QUICKSERVE_RANGE = "^0.1.6";
 
 pub const TABLE = [_]Entry{
     .{
@@ -126,9 +126,20 @@ test "ownListFor" {
     }
 }
 
-/// Every path that the public qpk 0.7.0 to 0.7.3 wrote under `files:` for `packages/quickserve` and
-/// `packages/quickdevice`. These lists stay in the quickpack.yaml of users. The table never changes.
-const OLD_FILE_LIST = [_][]const u8{
+/// Every path that the public qpk 0.7.0 to 0.7.3 wrote under `files:` for `packages/quickdevice`. These
+/// lists stay in the quickpack.yaml of users. The table never changes.
+const OLD_QUICKDEVICE_FILES = [_][]const u8{
+    "LICENSE",
+    "THIRD-PARTY-MLX.txt",
+    "packages/fsopen",
+    "packages/qsenv",
+    "packages/qsgate",
+    "packages/qsyaml",
+    "packages/quickdevice",
+};
+
+/// The same for `packages/quickserve`.
+const OLD_QUICKSERVE_FILES = [_][]const u8{
     "LICENSE",
     "THIRD-PARTY-MLX.txt",
     "packages/fsopen",
@@ -176,9 +187,30 @@ const OLD_FILE_LIST = [_][]const u8{
 
 /// True when an older qpk, and not the user, wrote `path` under the `files:` of `dep`.
 pub fn olderQpkWrote(dep: *const manifest.DepSpec, path: []const u8) bool {
-    if (!isFirstPartyFolder(dep, "packages/quickserve") and !isFirstPartyFolder(dep, "packages/quickdevice")) return false;
-    for (OLD_FILE_LIST) |known| if (std.mem.eql(u8, known, path)) return true;
+    const list: []const []const u8 = if (isFirstPartyFolder(dep, "packages/quickserve"))
+        &OLD_QUICKSERVE_FILES
+    else if (isFirstPartyFolder(dep, "packages/quickdevice"))
+        &OLD_QUICKDEVICE_FILES
+    else
+        return false;
+    for (list) |known| if (std.mem.eql(u8, known, path)) return true;
     return false;
+}
+
+test "olderQpkWrote: each package has its own list" {
+    const gpa = std.testing.allocator;
+    for ([_]struct { spec: []const u8, path: []const u8, want: bool }{
+        .{ .spec = "github:quicksilver-ai/quicksilver//packages/quickserve@main", .path = "packages/quicktok", .want = true },
+        .{ .spec = "github:quicksilver-ai/quicksilver//packages/quickdevice@main", .path = "packages/qsyaml", .want = true },
+        // qpk wrote this path only for quickserve. In the list of quickdevice it comes from the user.
+        .{ .spec = "github:quicksilver-ai/quicksilver//packages/quickdevice@main", .path = "packages/quicktok", .want = false },
+        .{ .spec = "github:quicksilver-ai/quicksilver//packages/quickserve@main", .path = "docs/extra", .want = false },
+        .{ .spec = "github:someone/quicksilver//packages/quickserve@main", .path = "packages/quicktok", .want = false },
+    }) |case| {
+        var dep = try manifest.parseShorthandSpec(gpa, case.spec, null, null);
+        defer dep.deinit(gpa);
+        try std.testing.expectEqual(case.want, olderQpkWrote(&dep, case.path));
+    }
 }
 
 /// The first-party package with its own releases that `dep` takes by version, or null.

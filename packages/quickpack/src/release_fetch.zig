@@ -18,6 +18,7 @@ const semver = @import("semver.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 const tree_walk = @import("tree_walk.zig");
+const address = @import("address.zig");
 const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
@@ -26,7 +27,7 @@ pub const DEFAULT_GITHUB_API_BASE: []const u8 = "https://api.github.com";
 pub const MAX_RELEASE_PAGES: usize = 50;
 
 /// Host compile-time ABI constants matched against `release.json` prebuilt `abi` fields (#1641).
-/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`),
+/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`packages/quicksilver-core/include/quicksilver_backend.h`),
 /// `QS_ENGINE_ABI_VERSION` (`packages/quickengine/include/quickengine.h`), and
 /// `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`).
 pub const HOST_BACKEND_ABI: u32 = 8;
@@ -176,6 +177,9 @@ pub const MetadataAsset = struct {
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    /// `"library": "default"`: the archive holds `entrypoints.default.library`, which no backend needs. A qpk
+    /// that does not know the key takes the source archive.
+    library_default: bool = false,
     gpu_families: [][]u8 = &.{},
     min_metal: ?[]u8 = null,
     required_features: [][]u8 = &.{},
@@ -221,6 +225,7 @@ pub const MetadataAsset = struct {
         const arch_s = self.arch orelse return false;
         if (!std.mem.eql(u8, os_s, host.os) or !std.mem.eql(u8, arch_s, host.arch)) return false;
         if (self.binaries.len == 0) return false;
+        if (self.library_default and self.backend != null) return false;
 
         // min_os: required on macOS, disallowed on Linux.
         if (std.mem.eql(u8, os_s, "macos")) {
@@ -325,13 +330,13 @@ pub fn formatPrebuiltSelectionNoteAlloc(a: Allocator, asset: *const MetadataAsse
 }
 
 pub const SOURCE_FALLBACK_NO_MATCH_NOTE: []const u8 =
-    "no ready-built package for this machine: building from source, needs Zig 0.17.1";
+    "no ready-built package for this machine: using the source archive";
 pub const SOURCE_FALLBACK_FROM_SOURCE_NOTE: []const u8 =
-    "--from-source: building from source, needs Zig 0.17.1";
+    "--from-source: using the source archive";
 pub const SOURCE_FALLBACK_LOCKED_SOURCE_NOTE: []const u8 =
-    "locked source archive: building from source, needs Zig 0.17.1";
+    "using the locked source archive";
 pub const SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE: []const u8 =
-    "third-party ready-built package has no trusted publisher key: building from source, needs Zig 0.17.1";
+    "third-party ready-built package has no trusted publisher key: using the source archive";
 
 pub const HostAbiExpectation = struct {
     backend_abi: u32 = HOST_BACKEND_ABI,
@@ -479,6 +484,12 @@ pub const ReleaseMetadata = struct {
         return null;
     }
 
+    /// Whether the release has a ready-built archive, for any kind of machine. Every machine gets the same answer.
+    pub fn hasReadyBuilt(self: *const ReleaseMetadata) bool {
+        for (self.assets.items) |*as| if (as.is_prebuilt) return true;
+        return false;
+    }
+
     /// Selects a unique ready-built archive matching `host` when `!from_source`,
     /// fails closed with `error.AmbiguousPrebuiltAsset` if >=2 prebuilt assets match,
     /// or selects `source_archive` with an explanatory one-line note when 0 match or
@@ -522,7 +533,7 @@ pub const ReleaseMetadata = struct {
         return .{
             .asset = src,
             .selection_note = if (needed_os) |v|
-                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): using the source archive", .{ v, host.os_version })
             else
                 try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
@@ -612,11 +623,14 @@ pub const SelectedReleaseArchive = struct {
     source_layout: ?SourceLayout = null,
     source_subdir: ?[]u8 = null,
     is_prebuilt: bool,
+    /// `ReleaseMetadata.hasReadyBuilt`: the lock entry of a release without one has the kind `source`.
+    release_has_ready_built: bool,
     signature_verified: bool = false,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    library_default: bool = false,
     abi: ?AbiSpec = null,
     binaries: []BinaryEntry = &.{},
     selection_note: []u8 = &.{},
@@ -656,7 +670,7 @@ fn isLowerHex64(s: []const u8) bool {
 }
 
 pub fn validateGithubApiBase(base: []const u8) Error!void {
-    if (base.len == 0) return error.InsecureUrl;
+    if (base.len == 0 or address.holdsLogin(base)) return error.InsecureUrl;
     if (std.mem.startsWith(u8, base, "https://")) return;
     if (std.mem.startsWith(u8, base, "http://127.0.0.1:") or
         std.mem.startsWith(u8, base, "http://127.0.0.1/") or
@@ -1674,6 +1688,12 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
                         continue;
                     }
                     ma.backend = try a.dupe(u8, v.string);
+                } else if (std.mem.eql(u8, k, "library")) {
+                    if (v != .string or !std.mem.eql(u8, v.string, "default")) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
+                    ma.library_default = true;
                 } else if (std.mem.eql(u8, k, "min_metal")) {
                     if (v != .string or v.string.len == 0) {
                         ma.has_unknown_constraint = true;
@@ -1928,11 +1948,13 @@ fn buildSelectedArchiveAlloc(
         .source_layout = meta.source_layout,
         .source_subdir = src_sub_d,
         .is_prebuilt = chosen.is_prebuilt,
+        .release_has_ready_built = meta.hasReadyBuilt(),
         .signature_verified = signature_verified,
         .os = os_d,
         .arch = arch_d,
         .min_os = min_os_d,
         .backend = backend_d,
+        .library_default = chosen.library_default,
         .abi = chosen.abi,
         .binaries = bins_d,
         .selection_note = note_d,
@@ -2358,6 +2380,14 @@ pub fn verifyFrozenEntryReleasePin(
     }
 }
 
+/// The entrypoint of a library that no backend needs, and the value of `"library"` for its archives.
+pub const LIBRARY_DEFAULT = "default";
+
+/// The entrypoint whose library an archive holds, from its `backend` and `library`. Null: only programs.
+pub fn archiveEntrypoint(backend: ?[]const u8, library_default: bool) ?[]const u8 {
+    return backend orelse if (library_default) LIBRARY_DEFAULT else null;
+}
+
 pub const DeclaredBinary = struct {
     rel_path: []u8,
     role: binary_inspect.BinaryRole,
@@ -2371,6 +2401,7 @@ pub const DeclaredBinary = struct {
 /// - `asset_backend` present: `entrypoints.<backend>.library` (falling back to `entrypoints.default.library`
 ///   via `manifest.resolveEntrypoint`, with `{ext}` expanded for `expected_os`) plus any `bin:` targets.
 /// - `asset_backend` absent: `bin:` targets only (e.g. `qsrv`).
+/// - `LIBRARY_DEFAULT` as `asset_backend`: `entrypoints.default.library` of a package with `kind: lib`.
 pub fn collectDeclaredPrebuiltBinariesAlloc(
     a: Allocator,
     pkg_m: *const manifest.Manifest,
@@ -2404,6 +2435,8 @@ pub fn collectDeclaredPrebuiltBinariesAlloc(
     }
 
     if (asset_backend) |bname| {
+        // Backends, models and kernels name what they run on.
+        if (std.mem.eql(u8, bname, LIBRARY_DEFAULT) and (pkg_m.package_kind orelse .lib) != .lib) return error.InvalidReleaseMetadata;
         const ep = pkg_m.resolveEntrypoint(bname) orelse return error.InvalidReleaseMetadata;
         const lib_rel = manifest.resolveLibraryPathAlloc(a, ep.library, expected_os) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2991,6 +3024,15 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     var meta = try parseReleaseMetadataJsonAlloc(a, sample_meta);
     defer meta.deinit(a);
     {
+        // The ready-built archive is for a Mac, and the answer is the same everywhere.
+        try std.testing.expect(meta.hasReadyBuilt());
+        var source_only = meta;
+        source_only.assets = .empty;
+        try source_only.assets.append(a, meta.findSourceArchive().?.*);
+        defer source_only.assets.deinit(a);
+        try std.testing.expect(!source_only.hasReadyBuilt());
+    }
+    {
         var c1 = (try meta.selectArchiveForHost(a, mac_host, false)).?;
         defer c1.deinit(a);
         try std.testing.expectEqualStrings("demo-0.1.0-darwin-arm64.tar.gz", c1.asset.name);
@@ -3376,7 +3418,7 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
-        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): using the source archive";
         var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
         defer ch.deinit(a);
         try std.testing.expect(!ch.asset.is_prebuilt);
@@ -3883,6 +3925,59 @@ test "release_fetch (#1641): install Gate 3 verifyPrebuiltTreeAgainstManifest di
     );
     // Exact matching model ABI -> passes.
     try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 3 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4");
+}
+
+test "a library that no backend needs: collectDeclaredPrebuiltBinariesAlloc, archiveEntrypoint" {
+    const a = std.testing.allocator;
+    const yaml = "package:\n  name: demo\n  version: 0.1.0\n  kind: {s}\nentrypoints:\n  default:\n    library: zig-out/lib/libdemo{{ext}}\n";
+    for ([_][]const u8{ "lib", "model", "backend" }, [_]bool{ true, false, false }) |kind, ok| {
+        const text = try std.fmt.allocPrint(a, yaml, .{kind});
+        defer a.free(text);
+        var m = try manifest.Manifest.parseFromYaml(a, text);
+        defer m.deinit();
+        const entrypoint = archiveEntrypoint(null, true);
+        if (!ok) {
+            try std.testing.expectError(error.InvalidReleaseMetadata, collectDeclaredPrebuiltBinariesAlloc(a, &m, "linux", entrypoint));
+            continue;
+        }
+        for ([_][]const u8{ "linux", "macos" }, [_][]const u8{ "zig-out/lib/libdemo.so", "zig-out/lib/libdemo.dylib" }) |os, path| {
+            const found = try collectDeclaredPrebuiltBinariesAlloc(a, &m, os, entrypoint);
+            defer {
+                for (found) |*d| d.deinit(a);
+                a.free(found);
+            }
+            try std.testing.expectEqual(@as(usize, 1), found.len);
+            try std.testing.expectEqualStrings(path, found[0].rel_path);
+            try std.testing.expectEqual(binary_inspect.BinaryRole.shared_library, found[0].role);
+        }
+        // Without the key an archive holds only programs, as before.
+        try std.testing.expectEqual(@as(usize, 0), (try collectDeclaredPrebuiltBinariesAlloc(a, &m, "linux", archiveEntrypoint(null, false))).len);
+    }
+    try std.testing.expectEqualStrings("metal", archiveEntrypoint("metal", false).?);
+}
+
+test "a library that no backend needs: release.json" {
+    const a = std.testing.allocator;
+    const host: PrebuiltHost = .{ .os = "linux", .arch = "x86_64", .backend = "cpu", .pkg_kind = .lib };
+    const text =
+        \\{{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-0.1.0-source.tar.gz","assets":[
+        \\  {{"name":"demo-0.1.0-source.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"}},
+        \\  {{"name":"demo-0.1.0-linux-x86_64.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"linux","arch":"x86_64",{s}"binaries":[{{"path":"zig-out/lib/libdemo.so","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}}]}}
+        \\]}}
+    ;
+    for (
+        [_][]const u8{ "\"library\":\"default\",", "\"library\":\"other\",", "\"library\":1,", "\"library\":\"default\",\"backend\":\"cpu\"," },
+        [_]bool{ true, false, false, false },
+    ) |key, ready_built| {
+        const json = try std.fmt.allocPrint(a, text, .{key});
+        defer a.free(json);
+        var meta = try parseReleaseMetadataJsonAlloc(a, json);
+        defer meta.deinit(a);
+        var choice = (try meta.selectArchiveForHost(a, host, false)).?;
+        defer choice.deinit(a);
+        try std.testing.expectEqual(ready_built, choice.asset.is_prebuilt);
+        if (ready_built) try std.testing.expect(choice.asset.library_default);
+    }
 }
 
 test "source_layout parsing and validateDeclaredClosureSubdir (#1807)" {

@@ -85,9 +85,16 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/groups/common/include"
-FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/groups/fusion/kernels"
-FORMATS_HDR_INC_DIR="${ROOT_DIR}/packages/groups/formats/kernels"
+RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/quickgroup-common/include"
+FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/quickgroup-fusion/kernels"
+FORMATS_HDR_INC_DIR="${ROOT_DIR}/packages/quickgroup-formats/kernels"
+# The group `nax_bf16` lies in packages/quickgroup-nax-bf16. The glob also matches the packages that only
+# hold host code, where a kernel file is checked too.
+GROUP_DIRS=("${ROOT_DIR}"/packages/quickgroup-*)
+if [ ! -d "${GROUP_DIRS[0]}" ]; then
+    echo "ERROR: no packages/quickgroup-* folder in ${ROOT_DIR}" >&2
+    exit 1
+fi
 ZIG_BIN="${ZIG_BIN:-zig}"
 CLANG_BIN="${CLANG_BIN:-clang++}"
 
@@ -99,11 +106,11 @@ if [ "$#" -gt 0 ]; then
 else
     while IFS= read -r kfile; do
         [ -n "$kfile" ] && KERNEL_SRCS+=("$kfile")
-    done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qk.hpp' | sort)
+    done < <(find "${GROUP_DIRS[@]}" -type f -name '*.qk.hpp' | sort)
 fi
 
 if [ "${#KERNEL_SRCS[@]}" -eq 0 ]; then
-    echo "ERROR: no .qk.hpp kernel sources found under packages/groups/" >&2
+    echo "ERROR: no .qk.hpp kernel sources found under packages/quickgroup-*/" >&2
     exit 1
 fi
 
@@ -222,7 +229,7 @@ validate_backends_tsv_row() {
     return 0
 }
 
-# Single-owner per-unit `.unit` sidecar backend & math-mode declarations (`packages/groups/<group>/kernels/**/*.unit`, #1424).
+# Single-owner per-unit `.unit` sidecar backend & math-mode declarations (`packages/quickgroup-<group>/kernels/**/*.unit`, #1424).
 # Fail closed: any `.qk.hpp` with no declaration compiles on ALL backends in `precise` mode.
 DECL_QK_PATHS=()
 DECL_QK_BACKENDS=()
@@ -250,7 +257,7 @@ while IFS= read -r ufile; do
         esac
     done < "$ufile"
     math_modes="$(printf '%s' "$modes" | sed 's/[[:space:]]*,[[:space:]]*/,/g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-    rel_path="${full_qk#"${ROOT_DIR}/packages/groups/"}"
+    rel_path="${full_qk#"${ROOT_DIR}/packages/quickgroup-"}"
     if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_modes:-}" ""; then
         echo "ERROR: failed to parse ${ufile}" >&2
         exit 1
@@ -264,7 +271,7 @@ while IFS= read -r ufile; do
     DECL_QK_PATHS+=("$full_qk")
     DECL_QK_BACKENDS+=("$backends")
     DECL_QK_MATH_MODES+=("$math_modes")
-done < <(find "${ROOT_DIR}/packages/groups" -path '*/kernels/*' -type f -name '*.unit' | sort)
+done < <(find "${GROUP_DIRS[@]}" -path '*/kernels/*' -type f -name '*.unit' | sort)
 
 lookup_qk_backends() {
     local target="$1"
@@ -316,7 +323,7 @@ done
 while IFS= read -r qkh_all; do
     [ -n "$qkh_all" ] || continue
     check_no_source_fp_contract_define "$qkh_all"
-done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qkh.hpp' | sort)
+done < <(find "${GROUP_DIRS[@]}" -type f -name '*.qkh.hpp' | sort)
 
 QKH_PATHS=()
 QKH_BACKENDS=()
@@ -327,9 +334,9 @@ UNIT_BACKENDS=()
 UNIT_MSTDS=()
 UNIT_MATH_MODES=()
 
-if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
+if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/quickgroup-fusion" ]; then
     if [ -z "$FUSION_DIR" ]; then
-        echo "ERROR: packages/groups/fusion present; --fusion-dir containing manifest.tsv is required" >&2
+        echo "ERROR: packages/quickgroup-fusion present; --fusion-dir containing manifest.tsv is required" >&2
         exit 1
     fi
     if [ ! -d "$FUSION_DIR" ]; then
@@ -342,7 +349,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
         exit 1
     fi
     if [ ! -d "$FUSION_HDR_INC_DIR" ]; then
-        echo "ERROR: packages/groups/fusion/kernels directory missing" >&2
+        echo "ERROR: packages/quickgroup-fusion/kernels directory missing" >&2
         exit 1
     fi
 
@@ -398,7 +405,8 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                     */*)
                         pkg_name="${rel_path%%/*}"
                         hdr_rel="${rel_path#*/}"
-                        if [ -z "$pkg_name" ] || [ -z "$hdr_rel" ]; then
+                        # The manifest writes the group name with '_', its folder has '-'.
+                        if [ -z "$pkg_name" ] || [[ "$pkg_name" == *-* ]] || [ -z "$hdr_rel" ]; then
                             echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
                             exit 1
                         fi
@@ -410,7 +418,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                                 exit 1
                             fi
                         fi
-                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_rel}"
+                        full_hdr="${ROOT_DIR}/packages/quickgroup-${pkg_name//_/-}/kernels/${hdr_rel}"
                         ;;
                     *)
                         full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
@@ -458,7 +466,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
         fi
     done < <(find "$FUSION_DIR" -maxdepth 1 -type f -name '*.metal' | sort)
 
-    # Fail closed if any .qkh.hpp header on disk under packages/groups/ is missing from manifest.tsv.
+    # Fail closed if any .qkh.hpp header on disk under packages/quickgroup-*/ is missing from manifest.tsv.
     while IFS= read -r disk_hdr; do
         [ -z "$disk_hdr" ] && continue
         found=0
@@ -472,14 +480,14 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
             echo "ERROR: .qkh.hpp header missing from manifest.tsv: ${disk_hdr}" >&2
             exit 1
         fi
-    done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qkh.hpp' | sort)
+    done < <(find "${GROUP_DIRS[@]}" -type f -name '*.qkh.hpp' | sort)
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_kg_aot.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Resolve the single-owner flattened `qs_kernel.h` artifact (never read raw disk
-# `packages/groups/common/include/qs_kernel.h`, which carries `#include "qs_nonfinite.h"`).
+# `packages/quickgroup-common/include/qs_kernel.h`, which carries `#include "qs_nonfinite.h"`).
 if [ -n "$kernel_h_path" ]; then
     if [ ! -r "$kernel_h_path" ]; then
         echo "ERROR: --qs-kernel-h file missing or unreadable: ${kernel_h_path}" >&2
@@ -731,9 +739,9 @@ if validate_manifest_math_modes_list "relaxed" "metal" 2>/dev/null; then
 fi
 echo "[kg-aot] negative fixture PASS: malformed manifest.tsv math_modes (empty / invalid / duplicate / relaxed / non-Metal mlx_safe) rejected"
 
-# Single-owner compiler flags read from `packages/groups/common/math-mode-args.tsv`
-# (byte-checked against `src/backend/math_mode.zig` by `qs-test`, #520 MM-3).
-MATH_MODE_ARGS_TSV="${ROOT_DIR}/packages/groups/common/math-mode-args.tsv"
+# Single-owner compiler flags read from `packages/quickgroup-common/math-mode-args.tsv`
+# (byte-checked against `packages/quicksilver-core/backend/math_mode.zig` by `qs-test`, #520 MM-3).
+MATH_MODE_ARGS_TSV="${ROOT_DIR}/packages/quickgroup-common/math-mode-args.tsv"
 if [ ! -f "$MATH_MODE_ARGS_TSV" ]; then
     echo "[kg-aot] ERROR: missing single-owner math-mode args file: ${MATH_MODE_ARGS_TSV}" >&2
     exit 1
@@ -1839,7 +1847,7 @@ EOF
     ASM_SRCS=()
     while IFS= read -r -d '' afile; do
         [ -n "$afile" ] && ASM_SRCS+=("$afile")
-    done < <(find "${ROOT_DIR}/packages/groups" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f \( -name '*.s' -o -name '*.S' \) -print0 | sort -z)
+    done < <(find "${GROUP_DIRS[@]}" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f \( -name '*.s' -o -name '*.S' \) -print0 | sort -z)
 
     # Single-owner `asm_contracts.tsv` validation via `qs-kg-validate list-contracts` (zero bash TSV parsing):
     # validates every contract file strictly and refuses stale rows pointing to missing `.s` files.
@@ -1854,7 +1862,7 @@ EOF
                 exit 1
             fi
         done <<< "$listed_rels"
-    done < <(find "${ROOT_DIR}/packages/groups" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f -name 'asm_contracts.tsv' -print0 | sort -z)
+    done < <(find "${GROUP_DIRS[@]}" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f -name 'asm_contracts.tsv' -print0 | sort -z)
 
     ASM_COUNT=0
     if [ "${#ASM_SRCS[@]}" -gt 0 ]; then
@@ -1880,14 +1888,14 @@ EOF
                 exit 1
             fi
 
-            # Extract `<group>`, `<chip>`, and group-relative path `kernels/<chip>/<name>.s`.
-            ASM_REL_ALL="${ASRC#"${ROOT_DIR}/packages/groups/"}"
+            # Extract `<group>` as in the folder name, `<chip>`, and group-relative path `kernels/<chip>/<name>.s`.
+            ASM_REL_ALL="${ASRC#"${ROOT_DIR}/packages/quickgroup-"}"
             ASM_GROUP="${ASM_REL_ALL%%/*}"
             ASM_REL="${ASM_REL_ALL#*/}"
             ASM_CHIP="$(basename "$(dirname "$ASRC")")"
             ASM_BASE="$(basename "$ASRC" .s)"
             if [ "$ASM_REL" != "kernels/${ASM_CHIP}/${ASM_BASE}.s" ]; then
-                echo "[kg-aot] ERROR: assembly file '${ASRC}' must live at packages/groups/<group>/kernels/<chip>/<name>.s" >&2
+                echo "[kg-aot] ERROR: assembly file '${ASRC}' must live at packages/quickgroup-<group>/kernels/<chip>/<name>.s" >&2
                 exit 1
             fi
             case "$ASM_CHIP" in
@@ -1910,7 +1918,7 @@ EOF
             esac
 
             # Look up contract strictly through single-owner `qs-kg-validate parse-contract`.
-            CONTRACTS_FILE="${ROOT_DIR}/packages/groups/${ASM_GROUP}/asm_contracts.tsv"
+            CONTRACTS_FILE="${ROOT_DIR}/packages/quickgroup-${ASM_GROUP}/asm_contracts.tsv"
             if [ ! -r "$CONTRACTS_FILE" ]; then
                 echo "[kg-aot] ERROR: missing asm_contracts.tsv for group '${ASM_GROUP}': ${CONTRACTS_FILE}" >&2
                 exit 1

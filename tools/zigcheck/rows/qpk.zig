@@ -801,6 +801,7 @@ pub const rows = [_]Row{
         .rule = .{ .no_call_with_arg = .{
             .callees = &.{
                 .{ .name = "replaceFile", .arg_index = 2 },
+                .{ .name = "replaceVerifiedFile", .arg_index = 2 },
                 .{ .name = "replaceFileTracked", .arg_index = 2 },
                 .{ .name = "replaceFileChunks", .arg_index = 2 },
                 .{ .name = "appendChunks", .arg_index = 2 },
@@ -1324,7 +1325,7 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
         try expectSingleFinding(&r, "QPK-4", 11, 26, "Lockfile.sneaky");
     }
 
-    // 4. Red: caller under src/ is also refused.
+    // 4. Red: caller under packages/quicksilver-core/ is also refused.
     {
         const bad_src =
             \\pub fn bypassCore(a: anytype, bytes: []const u8) !void {
@@ -1333,7 +1334,7 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
             \\
         ;
         try expectCleanParse(a, bad_src);
-        var r = try runWithOwners(a, clean_manifest, "src/core_lock_probe.zig", bad_src, &single);
+        var r = try runWithOwners(a, clean_manifest, "packages/quicksilver-core/core_lock_probe.zig", bad_src, &single);
         defer r.deinit(a);
         try expectSingleFinding(&r, "QPK-4", 2, 22, "bypassCore");
     }

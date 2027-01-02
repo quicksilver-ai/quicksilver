@@ -2,8 +2,8 @@
 //! Single authoritative comptime table of static Metal kernel units and compile options.
 //!
 //! Static unit metadata (`UnitId`, `static_units`, and flattened Stock MLX MSL wrappers) is
-//! generated at build time by `scripts/metal_flatten.zig` from per-unit `*.unit` sidecars under
-//! `packages/groups/**` (`#1424`). Both the host AOT precompiler (`scripts/qs_aot.zig`) and the
+//! generated at build time by `packages/quickgroup-common/metal_flatten.zig` from per-unit `*.unit` sidecars under
+//! `packages/quickgroup-*/kernels/**` (`#1424`). Both the host AOT precompiler (`qs_aot.zig`) and the
 //! runtime (`quicksilver`) read this exact table so unit membership, exact source bytes, math
 //! modes, Metal std, and compiler macros cannot drift apart.
 
@@ -26,7 +26,7 @@ const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 
-/// Single-owner math-mode and Metal-std definitions re-exported from `src/backend/math_mode.zig`.
+/// Single-owner math-mode and Metal-std definitions re-exported from `packages/quicksilver-core/backend/math_mode.zig`.
 pub const MetalStd = math_mode.MetalStd;
 pub const MathMode = math_mode.MathMode;
 pub const MetalApiMathMode = math_mode.MetalApiMathMode;
@@ -42,7 +42,7 @@ pub const AotPolicy = enum {
 };
 
 /// Single authoritative owner of Metal AOT and JIT compile options (delegates to `math_mode.zig`).
-/// Both `scripts/qs_aot.zig` (AOT) and `src/backend/metal.zig` -> `src/c/qs_metal.m` (JIT)
+/// Both `qs_aot.zig` (AOT) and `packages/quicksilver-core/backend/metal.zig` -> `packages/quicksilver-core/c/qs_metal.m` (JIT)
 /// consume this function directly.
 pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
     return math_mode.metalCompileOptions(mode, metal_std);
@@ -247,7 +247,7 @@ const nax_gemm_fused_all_msl = buildCollapsedNaxUnit(
 
 const nax_splitk_accum_msl: []const u8 = kg_nax.SPLITK_ACCUM_MSL;
 
-/// Static Metal compilation units generated from per-unit `*.unit` sidecars under `packages/groups/**` (`#1424`).
+/// Static Metal compilation units generated from per-unit `*.unit` sidecars under `packages/quickgroup-*/kernels/**` (`#1424`).
 pub const static_units = gen_units.makeStaticUnits(.{
     .Unit = Unit,
     .kg_elem = kg_elem,
@@ -293,7 +293,7 @@ pub const generated_fusion_unit_count: usize = kg_fusion_msl.units.len;
 
 /// Single authoritative table of ALL Metal compilation units — static kernel groups AND
 /// generated fusion units (`qs-fusion-gen --device-msl`, #851). No second list exists:
-/// both `scripts/qs_aot.zig` (AOT precompile) and runtime `expectsPrecompiled` consume this table.
+/// both `qs_aot.zig` (AOT precompile) and runtime `expectsPrecompiled` consume this table.
 pub const units: [static_units.len + kg_fusion_msl.units.len]Unit = blk: {
     @setEvalBranchQuota(2_000_000);
     var all: [static_units.len + kg_fusion_msl.units.len]Unit = undefined;
@@ -648,7 +648,7 @@ pub const PrewarmEntry = struct {
 };
 
 /// Build-generated list of static Metal `(UnitId, MathMode)` entries marked `prewarm = ...`
-/// in their `.unit` sidecars (`#1477`). Single owner shared by `scripts/qs_aot.zig` and
+/// in their `.unit` sidecars (`#1477`). Single owner shared by `qs_aot.zig` and
 /// `packages/quickmlx/src/prewarm.zig`.
 pub const prewarm_units: []const PrewarmEntry = blk: {
     @setEvalBranchQuota(2_000_000);

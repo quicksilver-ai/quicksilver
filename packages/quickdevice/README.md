@@ -12,16 +12,22 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Install with qpk
 
-First [install `qpk`](../quickpack/README.md#install). Then run this in a [`qpk` project](../quickpack/README.md#example):
+First [install `qpk`](../quickpack/README.md#install).
+
+This package needs [fsopen](../fsopen/README.md), [qsenv](../qsenv/README.md), [qsgate](../qsgate/README.md) and [qsyaml](../qsyaml/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsenv
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
 ```
 
-`qpk` also takes the packages that quickdevice needs, from the same commit, and keeps the folders of the repository. Use this path in your `build.zig.zon`:
+Then use the installed folder in your `build.zig.zon`:
 
 ```zig
-.quickdevice = .{ .path = ".quickpack/libs/quickdevice/packages/quickdevice" },
+.quickdevice = .{ .path = ".quickpack/libs/quickdevice" },
 ```
 
 The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
@@ -42,8 +48,8 @@ export PATH="$PWD/zig-out/bin:$PATH"
 | `quickdevice probe` | Detects this computer and prints the result. `--no-overlay` ignores your own device files. |
 | `quickdevice show` | Prints the first GPU after your device files are applied, or the device in `--file <path>`. |
 | `quickdevice check --recipe <file>` | Tells whether a recipe fits this computer, or the one in `--file <path>`. Repeat `--recipe` for each file, or pass a folder such as `recipes`, which has one subfolder per backend. |
-| `quickdevice init` | Detects this computer and writes the result to `~/.quickdevice/device.yaml`. `--force` replaces an existing file. |
-| `quickdevice declare` | Changes values in that file, or in the one in `--file <path>`. Example: `--feature <name>`. |
+| `quickdevice init` | Writes the file `~/.quickdevice/device.yaml` for you to edit. It changes nothing yet. `--force` replaces an existing file. |
+| `quickdevice declare` | Writes a value to that file, for example with `--tag <name>`. With `--file <path>` it changes a complete profile, which can describe another computer. |
 
 This is the output of `quickdevice probe --no-overlay` on an Apple M5 Max, shortened:
 
@@ -176,6 +182,10 @@ quickdevice starts with the detected values and then applies these files, if the
 
 `qpk` does not read `QUICKDEVICE_FILE`. For `qpk`, pass `--device <file>` or set `QPK_DEVICE`.
 
+The user's file holds only what you declare. quickdevice detects everything else at every start, so the file stays right after an update of the system. One file is used for all GPUs of the computer. `quickdevice declare` therefore checks the new text on each of them, and changes nothing if one refuses it. On a computer with different GPUs it refuses a name, a chip or a `device_id`.
+
+To save everything that was detected, for example to use it on another computer with `--file` or `--device`, run `quickdevice probe --no-overlay > my-computer.yaml`.
+
 For example, this project file turns off a feature, so that recipes that need it no longer fit:
 
 ```yaml
@@ -195,7 +205,7 @@ No file can raise the memory that was detected. A file may only lower `max_buffe
 | `unknown key` | A key in the named device file is misspelled or does not exist. Correct its name or remove the line. |
 | `retired alias` | The named device file uses an old key. Use the key that the message gives. |
 | `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds or changes something. Remove that line, or put it in the user file. |
-| `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. |
+| `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. If an older `quickdevice init` wrote the file, replace it: `quickdevice init --force`. |
 | `MissingFallback` | You passed a recipe without the recipe that it extends. Pass both to `check`. |
 | `ChildViolatesParent` | A recipe leaves out or changes a `target` value of the recipe that it extends. Repeat that value. |
 | `AmbiguousOffChain` | Two recipes could fit the same device, and neither extends the other. Add `extends` to one, or give both the same field with different values, for example `gpu_family`. |
