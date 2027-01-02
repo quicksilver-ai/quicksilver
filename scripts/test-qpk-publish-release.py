@@ -859,6 +859,30 @@ def test_key_commands(qpk: str, work: str, base_env: dict[str, str]):
     print("PASS T24: qpk key makes, selects, lists and exports keys, and never replaces one")
 
 
+def test_publish_asks_for_a_kind(qpk: str, work: str, base_env: dict[str, str]):
+    """T33: `qpk publish` warns about a package without `kind:`, and each kind that the warning offers ends it (#2473)."""
+    os.makedirs(work)
+    run_cmd(["git", "init", "-q", "-b", "main"], cwd=work)
+    run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/plain.git"], cwd=work)
+    Path(work, "LICENSE").write_text(APACHE_TEXT)
+
+    def check(kind: str) -> str:
+        Path(work, "quickpack.yaml").write_text(f"package:\n  name: plain\n  version: 1.0.0\n{kind}  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=work)
+        run_cmd(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "-m", "plain"], cwd=work)
+        r = run_cmd([qpk, "publish", "--check"], cwd=work, env=base_env)
+        assert "ok v1.0.0" in r.stdout, r.stdout
+        return r.stderr
+
+    warned = check("")
+    assert "'plain' names no kind" in warned and "`kind: kernel`" in warned, warned
+    for kind in ("kernel", "lib"):
+        said = check(f"  kind: {kind}\n")
+        assert "names no kind" not in said, said
+    print("PASS T33: qpk publish warns about a package without a kind, and a named kind ends the warning")
+
+
 def test_registry_reads(qpk: str, base_env: dict[str, str]):
     """T27: `qpk registry` shows what the registry says, and no control character of it reaches the terminal."""
     member = {"key": "k", "fingerprint": "SHA256:abc", "role": "owner", "alias": "ann", "addedAt": None}
@@ -1158,6 +1182,7 @@ def main():
         keys_dir = os.path.join(work, "t24")
         os.makedirs(keys_dir)
         test_key_commands(qpk, keys_dir, base_env)
+        test_publish_asks_for_a_kind(qpk, os.path.join(work, "t33"), base_env)
         test_registry_reads(qpk, base_env)
         registry_dir = os.path.join(work, "t28")
         os.makedirs(registry_dir)
