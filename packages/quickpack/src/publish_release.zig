@@ -3311,6 +3311,9 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // Not `tmp.dir.handle`: on Linux, std opens that folder with O_PATH, and fsync refuses such a handle.
+    var dir = try fsopen.openDir(a, tmp.dir.handle, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
     const plan: PackagePlan = .{
         .rel = "packages/demo",
         .name = "demo",
@@ -3343,7 +3346,7 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
             defer alloc.free(sums);
             try SumsCheck.verify(.{ .assets = specs }, alloc, sums);
         }
-    }.body, .{ plan, @as([]const AssetSpec, &assets), tmp.dir.handle });
+    }.body, .{ plan, @as([]const AssetSpec, &assets), dir.fd });
     try std.testing.expect(runs >= 2);
 
     // A text that an install would refuse, or read in another way, is never written (#2362).
@@ -3354,7 +3357,7 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
     for (&bad_plans) |*bad| {
         const json = try formatReleaseJsonAlloc(a, bad.*, assets[0].name, &assets);
         defer a.free(json);
-        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", json, ReleaseJsonCheck{ .plan = bad, .source_name = assets[0].name, .assets = &assets }));
+        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, dir.fd, "bad.json", json, ReleaseJsonCheck{ .plan = bad, .source_name = assets[0].name, .assets = &assets }));
     }
     var bad_assets: [2][assets.len]AssetSpec = @splat(assets);
     bad_assets[0][1].os = @constCast("");
@@ -3362,7 +3365,7 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
     for (&bad_assets) |*bad| {
         const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, bad);
         defer a.free(json);
-        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", json, ReleaseJsonCheck{ .plan = &plan, .source_name = assets[0].name, .assets = bad }));
+        try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, dir.fd, "bad.json", json, ReleaseJsonCheck{ .plan = &plan, .source_name = assets[0].name, .assets = bad }));
     }
     {
         const json = try formatReleaseJsonAlloc(a, plan, assets[0].name, &assets);
@@ -3375,8 +3378,8 @@ test "error-path: ReleaseJsonCheck.verify, SumsCheck.verify, writeReleaseText" {
     twice[2].name = twice[1].name;
     const sums = try formatSha256SumsAlloc(a, &twice);
     defer a.free(sums);
-    try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, tmp.dir.handle, "bad.json", sums, SumsCheck{ .assets = &twice }));
-    try std.testing.expect(try fsopen.statAnyOptional(a, tmp.dir.handle, "bad.json", .{ .source = .project, .max_bytes = 0 }) == null);
+    try std.testing.expectError(error.InvalidAsset, writeReleaseText(a, dir.fd, "bad.json", sums, SumsCheck{ .assets = &twice }));
+    try std.testing.expect(try fsopen.statAnyOptional(a, dir.fd, "bad.json", .{ .source = .project, .max_bytes = 0 }) == null);
 }
 
 test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, releasedCommitsAlloc, publishPackageRelease" {
