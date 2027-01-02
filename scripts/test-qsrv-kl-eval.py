@@ -39,15 +39,6 @@ TOKENS = 12
 TOP_K = 4
 PROMPT = "abcacbbca" * 3
 
-DEVICE = """device_id: apple-m4
-name: Apple M4
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple9
-endpoints: [metal, cpu]
-"""
-
 TOKENIZER = {
     "version": "1.0",
     "added_tokens": [],
@@ -157,8 +148,9 @@ int qs_engine_plugin_init_v2(QsEngine* out, uint32_t cap, uint32_t* written) {
 
 
 def start(qsrv, work, *flags, engine="engine.so", model="model", ref_model="model"):
-    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
-    env.update(QUICKDEVICE_FILE=os.path.join(work, "device.yaml"), QUICKSILVER_ENDPOINT="metal", KL_TEST_STATE=os.path.join(work, "state"))
+    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QUICKDEVICE_FILE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
+    # Every computer has the endpoint cpu, and the two engines use no GPU (#2479).
+    env.update(QUICKSILVER_ENDPOINT="cpu", KL_TEST_STATE=os.path.join(work, "state"))
     return subprocess.Popen(
         [qsrv, "kl-eval", "--engine", os.path.join(work, engine), "--model", os.path.join(work, model),
          "--ref-model", os.path.join(work, ref_model), "--prompt-file", os.path.join(work, "prompt.txt"),
@@ -348,7 +340,6 @@ def main():
         for name in ("empty", "model"):
             os.mkdir(os.path.join(work, name))
         for name, text in {
-            "device.yaml": DEVICE,
             "model/tokenizer.json": json.dumps(TOKENIZER),
             "prompt.txt": PROMPT,
             "engine.c": ENGINE,

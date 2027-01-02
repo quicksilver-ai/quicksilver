@@ -260,6 +260,7 @@ class CiPathRouterTests(unittest.TestCase):
                 "static-checks-linux": "RES_STATIC",
                 "portable-tests-linux": "RES_PORTABLE",
                 "tsan-linux": "RES_TSAN",
+                "quickserve-linux": "RES_QSRV",
                 "fsopen-core-linux": "RES_FSOPEN",
                 "quickpack-linux": "RES_QPK",
                 "quickpack-projects-linux": "RES_QPK_PROJECTS",
@@ -299,6 +300,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_STATIC": "success",
             "RES_PORTABLE": "success",
             "RES_TSAN": "success",
+            "RES_QSRV": "success",
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
@@ -315,6 +317,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RUN_LINUX_PROJECTS": "false",
             "RUN_LINUX_RELEASE": "false",
             "RES_TSAN": "skipped",
+            "RES_QSRV": "skipped",
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
@@ -395,6 +398,7 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_STATIC": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_PORTABLE": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_TSAN": bad}), 0)
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QSRV": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
 
     def test_07b_how_much_of_the_linux_set_a_pull_request_runs(self) -> None:
@@ -538,6 +542,7 @@ class CiPathRouterTests(unittest.TestCase):
             "static-checks-linux",
             "portable-tests-linux",
             "tsan-linux",
+            "quickserve-linux",
             "fsopen-core-linux",
             "quickpack-linux",
             "quickpack-projects-linux",
@@ -1152,6 +1157,9 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/quicksilver-core/include/quicksilver_backend.h",
             "packages/quickgroup-catalog/src/root.zig",
             "packages/quickgroup-catalog/test/catalog_tests.zig",
+            # Scripts of the step quickserve-test.
+            "scripts/test-qsrv-stdio.sh",
+            "scripts/test-qpk-init-template.py",
         ):
             with self.subTest(tsan_pkg=tsan_pkg):
                 p_tp = self._decide([tsan_pkg])
