@@ -35,6 +35,7 @@ Every engine must implement and fail closed on:
   - Support chunked prefill cleanly; write logits when `last == true` (and write per-position logits when `prompt_logits_dump` / `qsrv kl-eval` requests full-prompt logits).
   - Never leave stale partial-chunk or speculative draft state behind when `prefill` or `decode_step` returns an error.
 - `memory_stats`: report accurate active/peak GPU and host memory bytes.
+- `submit` lifetime (`QsRequest` / `QsMedia`): every slice passed into `submit` (including prompt tokens and decoded image bytes in `QsMedia.data`) is valid only during the `submit` call; copy anything the engine retains after `submit` returns.
 
 ---
 

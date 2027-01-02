@@ -386,6 +386,13 @@ pub const RenderedChat = union(enum) {
         };
     }
 
+    pub fn imageUrls(self: *const RenderedChat) []const []u8 {
+        return switch (self.*) {
+            .spans => |*s| s.image_urls,
+            .text => &.{},
+        };
+    }
+
     pub fn deinit(self: *RenderedChat, allocator: Allocator) void {
         switch (self.*) {
             .spans => |*s| s.deinit(allocator),

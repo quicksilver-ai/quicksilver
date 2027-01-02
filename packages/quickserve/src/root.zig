@@ -8,6 +8,7 @@
 pub const engine_host = @import("engine_host.zig");
 pub const stream_bridge = @import("stream_bridge.zig");
 pub const diag = @import("diag.zig");
+pub const media = @import("media.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const reasoning = @import("reasoning.zig");
 pub const openai = @import("openai.zig");
@@ -50,6 +51,7 @@ test {
     _ = cli;
     _ = engine_host;
     _ = kl_eval;
+    _ = media;
     _ = recipes;
     _ = tokenizer;
 }

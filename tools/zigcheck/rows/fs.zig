@@ -2484,6 +2484,13 @@ pub const rows = [_]Row{
                 .remover = "none: child process lifecycle",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/media.zig", .decl = "decodePngWithOptionsAlloc" },
+                .name = "std.compress.flate.Decompress.init",
+                .count = 1,
+                .reason = "in-memory inflate of a PNG IDAT, no file access",
+                .remover = "none: PNG IDAT inflate",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },
                 .name = "std.Io.net.IpAddress",
                 .count = 1,
