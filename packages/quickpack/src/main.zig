@@ -1152,6 +1152,7 @@ fn runInstallWithGen(
         if (replay == .warm and !opts.rebuild) {
             replay = try resolution.replayOnThisMachine(allocator, io, fm.section, ctx.cli_env.toolEnv(), ctx.cli_env.homeEnv(), effective_run_builds and !offline);
         }
+        if (replay == .warm and !opts.rebuild and try fetcher.mayHaveWrongNeighbour(allocator, ".", fm.section)) replay = .stage;
         if (frozen and !offline) {
             try fetcher.verifyFrozenSectionReleasePins(
                 allocator,

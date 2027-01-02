@@ -1002,12 +1002,17 @@ def two_versions_in_two_builds(p: Project) -> None:
     p.write()
     p.ok("lock")
     p.ok("install", "--no-build")
+    p.ok("install", "--no-build", "--frozen")
     p.ok("install", "--no-build", "left")
     p.install_built("left", "right")
     assert p.file("left", "marker").read_text() == "old\n"
     assert p.file("right", "marker").read_text() == "new\n"
     p.ok("install", "--frozen")
     p.ok("verify")
+    # The build of the project reads the files of `left` too, and there ../base is only one version.
+    neighbour(p.dir, ".quickpack/libs/left")
+    for command in (("lock",), ("install", "--frozen")):
+        refuses_two_versions(p, *command, users=("left", "right"))
 
 
 def lock_with_two_versions(p: Project) -> None:
@@ -1019,6 +1024,79 @@ def lock_with_two_versions(p: Project) -> None:
     p.ok("update")
     p.ok("install", "--frozen")
     assert p.file("base", "data").read_text() == "new\n"
+
+
+def installed_two_versions(p: Project) -> None:
+    """An older qpk has installed both versions, so an install finds everything in place."""
+    repo = two_versions(p)
+    p.ok("install")
+    libs, kept = p.dir / ".quickpack/libs", p.root / "kept"
+    shutil.copytree(libs, kept)
+    one = p.deps["libs"].pop("one")
+    add_two(p, repo)
+    p.ok("lock")
+    p.ok("install")
+    second = next(line.strip(" :") for line in OLDER_TWO_VERSIONS_LOCK.splitlines() if line.startswith("      base__qpk_"))
+    (libs / "base").rename(libs / second)
+    for name in ("one", "base"):
+        shutil.copytree(kept / name, libs / name)
+    p.deps["libs"] = {"one": one, "two": p.deps["libs"]["two"]}
+    p.write()
+    (p.dir / "quickpack.lock").write_text(OLDER_TWO_VERSIONS_LOCK)
+    p.ok("verify")
+    for command in (("install", "--frozen"), ("install", "--offline"), ("install",)):
+        refuses_two_versions(p, *command)
+    p.ok("update")
+    p.ok("install", "--frozen")
+    assert p.file("base", "data").read_text() == "new\n"
+
+
+def only_version_gets_the_plain_name(p: Project) -> None:
+    """The last user of the locked base goes away or moves on. The new base then lies where its user looks for it."""
+    def slots(root: Path) -> list[str]:
+        return sorted(f.name for f in (root / ".quickpack/libs").iterdir())
+
+    q = Project(p.root / "replaced", p.qpk)
+    repo = two_versions(q)
+    q.ok("install")
+    del q.deps["libs"]["one"]
+    add_two(q, repo)
+    q.ok("lock")
+    q.ok("install")
+    q.ok("install", "--frozen")
+    assert slots(q.dir) == ["base", "two"], f"after another package: {slots(q.dir)}"
+    assert q.file("base", "data").read_text() == "new\n"
+
+    # A lock of an older qpk, which left the plain name to the version that is gone.
+    lock = q.dir / "quickpack.lock"
+    good = lock.read_text()
+    second = next(line.strip(" :") for line in OLDER_TWO_VERSIONS_LOCK.splitlines() if line.startswith("      base__qpk_"))
+    lock.write_text(good.replace("      base:\n", f"      {second}:\n").replace(".quickpack/libs/base\n", f".quickpack/libs/{second}\n"))
+    q.ok("lock")
+    assert lock.read_text() == good, f"qpk lock did not repair it:\n{lock.read_text()}"
+
+    for scope in ((), ("-g",)):
+        q = Project(p.root / f"moved{len(scope)}", p.qpk)
+        repo = two_versions(q)
+        root = q.dir
+        if scope:
+            root = q.root / "home/global"
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+            git(repo.dir, "tag", "-d", "base-v0.1.5")
+            q.ok("lock", *scope)
+            git(repo.dir, "tag", "base-v0.1.5")
+        q.ok("install", *scope)
+        repo.package("packages/one", repo.need("packages/base", version="^0.1.5"), version="0.1.1")
+        repo.release("packages/one", version="0.1.1")
+        q.ok("update", *scope, "one")
+        # An update of the user's own packages installs them too.
+        if not scope:
+            q.ok("install")
+        q.ok("install", *scope, "--frozen")
+        q.ok("verify", *scope)
+        assert slots(root) == ["base", "one"], f"after a new version {scope}: {slots(root)}"
+        assert (root / ".quickpack/libs/base/data").read_text() == "new\n"
 
 
 # Written by the qpk of commit 106c9341e for `lock_with_two_versions`.
@@ -1918,6 +1996,8 @@ CASES = (
     two_versions_and_another_repository,
     two_versions_in_two_builds,
     lock_with_two_versions,
+    installed_two_versions,
+    only_version_gets_the_plain_name,
     failed_build_leaves_nothing,
     program_from_source,
     compiled_program_from_source,

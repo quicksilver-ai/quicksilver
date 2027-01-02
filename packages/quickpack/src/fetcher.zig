@@ -7451,6 +7451,8 @@ const GraphResolver = struct {
     /// Slots (by hex slot key) that need a signed release, with its tag, because one of their
     /// dependencies does. It only grows, so the walks that it starts again come to an end.
     signed_slots: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Plain names whose version in the old lock nobody needs any more. It only grows, as `signed_slots` does.
+    free_names: std.StringHashMapUnmanaged(void) = .empty,
     pending_builds: PendingBuilds = .{},
 
     // Per-walk mutable state (cleared on each restart walk):
@@ -7519,6 +7521,9 @@ const GraphResolver = struct {
         self.options.request = null;
         self.clearWalkState();
         self.pending_builds.deinit(a);
+        var names = self.free_names.keyIterator();
+        while (names.next()) |name| a.free(name.*);
+        self.free_names.deinit(a);
         {
             var sit = self.signed_slots.iterator();
             while (sit.next()) |kv| {
@@ -7957,7 +7962,7 @@ const GraphResolver = struct {
         if (is_root) {
             return .{ .use = dep.name };
         }
-        if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !(self.options.allow_update and self.update_filter.len == 0)) {
+        if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !self.free_names.contains(dep.name) and !(self.options.allow_update and self.update_filter.len == 0)) {
             if (self.snapshot.findEntry(dep.name)) |snap_holder| {
                 if (snap_holder.slotKey()) |holder_key| {
                     // A name too long for a suffix takes the plain name: if the old version is still needed, its
@@ -8116,6 +8121,30 @@ const GraphResolver = struct {
         }
         self.signed_slots.putAssumeCapacity(key, tag_d);
         self.start_over = true;
+    }
+
+    /// During a walk, the version in the old lock keeps the plain name, because someone may still need it. If
+    /// nobody did, the version that is left must have that name: build files look for it there. True: walk again.
+    fn freeUnusedNames(self: *GraphResolver) FetchError!bool {
+        const a = self.allocator;
+        var again = false;
+        for (self.walk_lock.entries.items) |*e| {
+            const name = manifest.packageBaseName(e.name);
+            if (!isSecondVersion(e) or self.free_names.contains(name)) continue;
+            // A partial run does not rename what it keeps.
+            if (self.resolved_nodes.getPtr(e.name)) |node| if (node.kept) continue;
+            if (self.walk_lock.findEntry(name)) |plain| if (plain.edges.items.len > 0) continue;
+            try self.free_names.ensureUnusedCapacity(a, 1);
+            self.free_names.putAssumeCapacity(try a.dupe(u8, name), {});
+            again = true;
+            if (self.stagesInCache()) continue;
+            // This walk has put the files into the stage already, under the name that they lose.
+            const path = try store.packagePath(a, self.options.store_root, e.kind, e.name);
+            defer a.free(path);
+            try deleteRelTreeFsopen(a, path);
+            if (self.options.stage_receipt) |rec| rec.remove(e.kind, e.name);
+        }
+        return again;
     }
 
     /// The manifest that counts, by its lock entry, for the package `slot_name` in `store_root` that
@@ -9231,74 +9260,39 @@ const GraphResolver = struct {
         return true;
     }
 
-    /// Refuses two versions of a package if the build files of one of its users name its place, such as
-    /// `../base`. Only one version can lie there, so a user of the other one would get wrong files without a
-    /// word. The order of the walk decides which one that is, so it does not matter here. A user from another
-    /// repository that qpk builds is no such user: its build folder has the right version. False: only a run
-    /// over the whole project knows whether a user has a build.
+    /// Refuses what `findWrongNeighbour` finds. False: only a run over the whole project knows whether the user
+    /// has a build.
     fn requireOneVersionBesideUsers(self: *GraphResolver, a: Allocator) FetchError!bool {
         const entries = self.walk_lock.entries.items;
-        for (entries) |*second| {
-            const name = manifest.packageBaseName(second.name);
-            if (name.len == second.name.len) continue;
-            const place = try store.lockInstallPath(a, second.kind, name);
-            for (entries) |*version| {
-                if (version.kind != second.kind or !std.mem.eql(u8, manifest.packageBaseName(version.name), name)) continue;
-                for (version.edges.items) |*edge| {
-                    const user = self.walk_lock.findEntry(edge.from) orelse continue;
-                    // Its files are not built again.
-                    if (user.archive_kind == .prebuilt) continue;
-                    const node = self.resolved_nodes.getPtr(user.name) orelse continue;
-                    const is_built = user.built or self.pending_builds.map.contains(node.slot_key);
-                    const same_repository = user.source == version.source and std.mem.eql(u8, user.resolved, version.resolved);
-                    if (is_built and !same_repository) continue;
-                    if (!try self.buildFilesName(a, user, place)) continue;
-                    if (!is_built and node.kept and self.walk_filter.len > 0) return false;
-                    self.printTwoVersions(name, user.name, place, second.kind);
-                    return FetchError.DependencyVersionConflict;
-                }
-            }
+        const has_build = try a.alloc(bool, entries.len);
+        for (entries, has_build) |*e, *built| {
+            const node = self.resolved_nodes.getPtr(e.name);
+            built.* = e.built or (node != null and self.pending_builds.map.contains(node.?.slot_key));
         }
-        return true;
-    }
-
-    fn printTwoVersions(self: *const GraphResolver, name: []const u8, user: []const u8, place: []const u8, kind: manifest.DepKind) void {
-        std.debug.print("qpk: this project would get two versions of '{s}', but '{s}' takes it from '{s}', where only one can be:\n", .{ name, user, place });
-        for (self.walk_lock.entries.items) |*version| {
-            if (version.kind != kind or !std.mem.eql(u8, manifest.packageBaseName(version.name), name)) continue;
+        const found = (try findWrongNeighbour(a, entries, has_build, ".", self.options.store_root)) orelse return true;
+        const user = self.resolved_nodes.getPtr(entries[found.user].name);
+        if (!has_build[found.user] and self.walk_filter.len > 0 and user != null and user.?.kept) return false;
+        const first = &entries[found.version];
+        const name = manifest.packageBaseName(first.name);
+        for (entries) |*other| {
+            if (other != first and isSamePackage(other, first) and other.edges.items.len > 0) break;
+        } else {
+            // An older qpk left the plain name to a version that nobody needed any more.
+            std.debug.print("qpk: '{s}' takes '{s}' from '{s}', but {s} has it in the folder '{s}'; run {f}\n", .{
+                entries[found.user].name, name, found.place, manifest.LOCK_FILE, first.name, process_scope.here(&.{.{ .id = .lock }}),
+            });
+            return FetchError.ResolutionDrift;
+        }
+        std.debug.print("qpk: this project would get two versions of '{s}', but '{s}' takes it from '{s}', where only one can be:\n", .{ name, entries[found.user].name, found.place });
+        for (entries) |*version| {
+            if (!isSamePackage(version, first)) continue;
             for (version.edges.items) |*edge| {
                 const got = edge.tag orelse version.commit orelse version.resolved;
                 std.debug.print("  - '{s}' requires '{s}' and gets {s}\n", .{ manifest.displayFrom(edge.from), edge.want, got });
             }
         }
         std.debug.print("  If a newer version fits all of them, {f} takes it.\n", .{process_scope.here(&.{.{ .id = .update }})});
-    }
-
-    /// True if a path in the build files of `user`, as they lie in a project, leads to `place`.
-    fn buildFilesName(self: *const GraphResolver, a: Allocator, user: *const manifest.LockEntry, place: []const u8) FetchError!bool {
-        var tree: []const u8 = try store.packagePath(a, self.options.store_root, user.kind, user.name);
-        var at: []const u8 = try store.lockInstallPath(a, user.kind, user.name);
-        if (isClosure(user)) if (user.subdir) |subdir| {
-            tree = try childPath(a, tree, subdir);
-            at = try childPath(a, at, subdir);
-        };
-        var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
-        defer dir.close();
-        for ([_][]const u8{ "build.zig.zon", "build.zig" }) |file| {
-            const text = (fsopen.readOptional(a, dir.fd, file, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 }) catch |err| return hashMapFsErr(err)) orelse continue;
-            const src = try a.dupeSentinel(u8, text, 0);
-            var tokens = std.zig.Tokenizer.init(src);
-            while (true) {
-                const token = tokens.next();
-                if (token.tag == .eof) break;
-                if (token.tag != .string_literal) continue;
-                const literal = std.mem.trim(u8, src[token.loc.start..token.loc.end], "\"");
-                if (literal.len == 0 or std.fs.path.isAbsolutePosix(literal)) continue;
-                const path = try std.fs.path.resolvePosix(a, &.{ at, literal });
-                if (isSameOrInside(path, place)) return true;
-            }
-        }
-        return false;
+        return FetchError.DependencyVersionConflict;
     }
 
     /// Runs the builds of the finished walk, each after the builds of everything that it needs. All keys are
@@ -9663,6 +9657,11 @@ const GraphResolver = struct {
             freeCommitMap(a, &self.tier_a);
             self.tier_a = next_tier_a;
             self.seen_vectors.appendAssumeCapacity(next_vec);
+        }
+
+        while (self.conflicts.items.len == 0 and (self.start_over or try self.freeUnusedNames())) {
+            try self.runSingleWalk();
+            if (self.needs_escalation) return .{ .escalate = true };
         }
 
         // On stop: keep the last walk if conflict-free; otherwise conflict is final.
@@ -10617,6 +10616,122 @@ fn storeHasExtraPackages(
         }
     }
     return false;
+}
+
+/// A package whose build files name the place of a package that the project has in two versions.
+const WrongNeighbour = struct { user: usize, version: usize, place: []const u8 };
+
+fn isSamePackage(a: *const manifest.LockEntry, b: *const manifest.LockEntry) bool {
+    return a.kind == b.kind and std.mem.eql(u8, manifest.packageBaseName(a.name), manifest.packageBaseName(b.name));
+}
+
+/// Whether the lock has the package in another folder than that of its name. During a partial run, an entry that
+/// nobody needs any more is still there, without edges, and does not count.
+fn isSecondVersion(e: *const manifest.LockEntry) bool {
+    return e.edges.items.len > 0 and manifest.packageBaseName(e.name).len != e.name.len;
+}
+
+/// Finds a package with two versions if the build files of one of its users name its place, such as `../base`.
+/// Only one version can lie there, so a user of the other one would get wrong files without a word. The order of
+/// the walk decides which one that is, so it does not matter here.
+/// A user from another repository that qpk builds is no such user, because its build folder has the right version.
+/// Nor is one whose release has a ready-built archive. Each is one again if a build in the project reads its
+/// files: that of the project, or of a package that is read. A ready-built archive can hold the source too.
+/// `has_build` says for each entry whether qpk builds it. `a` must be an arena.
+fn findWrongNeighbour(
+    a: Allocator,
+    entries: []const manifest.LockEntry,
+    has_build: []const bool,
+    project_root: []const u8,
+    store_root: []const u8,
+) FetchError!?WrongNeighbour {
+    for (entries) |*e| {
+        if (isSecondVersion(e)) break;
+    } else return null;
+
+    const Package = struct { place: []const u8, paths: []const []const u8 = &.{}, is_read: bool = false };
+    const packages = try a.alloc(Package, entries.len);
+    const project_paths = try buildFilePaths(a, project_root, ".");
+    for (packages, entries, has_build) |*p, *e, built| {
+        const place = try store.lockInstallPath(a, e.kind, e.name);
+        p.* = .{ .place = place };
+        if (e.edges.items.len == 0) continue;
+        var tree: []const u8 = try store.packagePath(a, store_root, e.kind, e.name);
+        var at = p.place;
+        if (GraphResolver.isClosure(e)) if (e.subdir) |subdir| {
+            tree = try childPath(a, tree, subdir);
+            at = try childPath(a, at, subdir);
+        };
+        p.paths = try buildFilePaths(a, tree, at);
+        p.is_read = (!built and e.archive_kind != .prebuilt) or namesPlace(project_paths, p.place);
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (packages) |*reader| {
+            if (!reader.is_read) continue;
+            for (packages) |*p| {
+                if (p.is_read or !namesPlace(reader.paths, p.place)) continue;
+                p.is_read = true;
+                changed = true;
+            }
+        }
+    }
+
+    for (entries) |*second| {
+        if (!isSecondVersion(second)) continue;
+        const place = try store.lockInstallPath(a, second.kind, manifest.packageBaseName(second.name));
+        for (entries, 0..) |*version, i| {
+            if (!isSamePackage(version, second)) continue;
+            for (version.edges.items) |*edge| for (packages, entries, 0..) |*p, *user, u| {
+                if (!std.mem.eql(u8, user.name, edge.from) or !namesPlace(p.paths, place)) continue;
+                const same_repository = user.source == version.source and std.mem.eql(u8, user.resolved, version.resolved);
+                if (p.is_read or (same_repository and user.archive_kind != .prebuilt)) return .{ .user = u, .version = i, .place = place };
+            };
+        }
+    }
+    return null;
+}
+
+fn namesPlace(paths: []const []const u8, place: []const u8) bool {
+    for (paths) |path| if (isSameOrInside(path, place)) return true;
+    return false;
+}
+
+/// The paths in the build files of the folder `tree`, as they lead on from `at`, its place in a project. None if
+/// there is no such folder: a package that is not installed.
+fn buildFilePaths(a: Allocator, tree: []const u8, at: []const u8) FetchError![]const []const u8 {
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    var dir = (fsopen.openDirOptional(a, fsopen.CWD, tree, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err)) orelse return &.{};
+    defer dir.close();
+    for ([_][]const u8{ "build.zig.zon", "build.zig" }) |file| {
+        const text = (fsopen.readOptional(a, dir.fd, file, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 }) catch |err| return hashMapFsErr(err)) orelse continue;
+        const src = try a.dupeSentinel(u8, text, 0);
+        var tokens = std.zig.Tokenizer.init(src);
+        while (true) {
+            const token = tokens.next();
+            if (token.tag == .eof) break;
+            if (token.tag != .string_literal) continue;
+            const literal = std.mem.trim(u8, src[token.loc.start..token.loc.end], "\"");
+            if (literal.len == 0 or std.fs.path.isAbsolutePosix(literal)) continue;
+            try paths.append(a, try std.fs.path.resolvePosix(a, &.{ at, literal }));
+        }
+    }
+    return paths.items;
+}
+
+/// For an install that finds everything in place: whether an older qpk may have left two versions beside a user
+/// that takes the wrong one. The lock does not say whether a package has a build that did not run, so the install
+/// must then go through the whole project, which knows it and refuses.
+pub fn mayHaveWrongNeighbour(allocator: Allocator, project_root: []const u8, sec: *const manifest.LockSection) FetchError!bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = sec.entries.items;
+    const has_build = try a.alloc(bool, entries.len);
+    for (entries, has_build) |*e, *built| built.* = e.built;
+    const store_root = try store.storeRootPath(a, project_root);
+    return try findWrongNeighbour(a, entries, has_build, project_root, store_root) != null;
 }
 
 /// For an install that finds everything in place: refuses packages in the store `root` that `sec` does
@@ -16292,7 +16407,59 @@ test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buildFilesName" {
+test "error-path: GraphResolver.freeUnusedNames" {
+    const qsgate = @import("qsgate");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(store_root);
+    for ([_][]const u8{ "left", "both" }) |name| {
+        var buf: [64]u8 = undefined;
+        try tmp.dir.createDirPath(std.testing.io, try std.fmt.bufPrint(&buf, "libs/{s}" ++ manifest.SLOT_MARKER ++ "00", .{name}));
+    }
+    var m = try manifest.Manifest.parseFromYaml(std.testing.allocator, "package:\n  name: app\n  version: 0.1.0\n");
+    defer m.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, root_manifest: *const manifest.Manifest, sroot: []const u8) !void {
+            var resolver: GraphResolver = .{
+                .allocator = alloc,
+                .io = std.testing.io,
+                .root_manifest = root_manifest,
+                .active_endpoint = "cpu",
+                // With builds, a walk puts its files straight into the stage.
+                .options = .{ .store_root = sroot, .run_builds = true, .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" } },
+                .snapshot = manifest.Lockfile.init(alloc),
+                .walk_filter = &.{},
+                .update_filter = &.{},
+                .walk_lock = manifest.Lockfile.init(alloc),
+            };
+            defer resolver.deinit();
+            var entries: [6]manifest.LockEntry = undefined;
+            const second = manifest.SLOT_MARKER ++ "00";
+            const names = [_][]const u8{ "left" ++ second, "both", "both" ++ second, "one", "gone" ++ second, "left" };
+            var edges: [4][1]manifest.LockEdge = undefined;
+            for (&entries, names, 0..) |*e, name, i| {
+                e.* = .{ .name = @constCast(name), .kind = .lib, .source = .github, .resolved = @constCast(""), .sha256 = @constCast("") };
+                // Nobody needs the last two any more.
+                if (i >= edges.len) continue;
+                edges[i] = .{.{ .from = @constCast("root:app"), .want = @constCast("^0.1.0") }};
+                e.edges = .fromOwnedSlice(&edges[i]);
+            }
+            resolver.walk_lock.entries = .fromOwnedSlice(&entries);
+            defer resolver.walk_lock.entries = .empty;
+            try std.testing.expect(try GraphResolver.freeUnusedNames(&resolver));
+            try std.testing.expectEqual(@as(usize, 1), resolver.free_names.count());
+            try std.testing.expect(resolver.free_names.contains("left"));
+            // The same name does not start a third walk.
+            try std.testing.expect(!try GraphResolver.freeUnusedNames(&resolver));
+        }
+    }.body, .{ &m, store_root });
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "libs/left" ++ manifest.SLOT_MARKER ++ "00", .{}));
+    try tmp.dir.access(std.testing.io, "libs/both" ++ manifest.SLOT_MARKER ++ "00", .{});
+}
+
+test "error-path: GraphResolver.requireOneVersionBesideUsers, findWrongNeighbour, buildFilePaths, mayHaveWrongNeighbour" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -16313,6 +16480,13 @@ test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buil
         /// The run keeps the user and names only one package.
         kept: bool = false,
         want: ?bool = null,
+        /// The build files of the project, and of `reader`, a package without a build.
+        project: []const u8 = "",
+        reader: []const u8 = "",
+        /// The only version has the other folder, as an older qpk could leave it.
+        alone: bool = false,
+        /// Nobody needs the other version any more.
+        unused: bool = false,
     };
     const cases = [_]Case{
         .{},
@@ -16327,20 +16501,39 @@ test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buil
         .{ .ready_built = true, .want = true },
         .{ .kept = true, .want = false },
         .{ .kept = true, .built = true },
+        .{ .repo = "far", .built = true, .project = "\".quickpack/libs/one\"" },
+        .{ .repo = "far", .built = true, .project = "\".quickpack/libs/on\"", .want = true },
+        .{ .repo = "far", .built = true, .reader = "\"../one\"" },
+        .{ .alone = true },
+        .{ .unused = true, .want = true },
+        .{ .alone = true, .repo = "far", .built = true, .want = true },
+        .{ .repo = "far", .ready_built = true, .project = "\".quickpack/libs/one\"" },
+        .{ .ready_built = true, .reader = "\"../one\"" },
     };
     for (&cases, 0..) |*case, i| {
-        const sub = try std.fmt.allocPrint(a, "{d}/libs/one", .{i});
+        const sub = try std.fmt.allocPrint(a, "{d}/.quickpack/libs/one", .{i});
         defer a.free(sub);
         try tmp.dir.createDirPath(io, sub);
         const file = try std.fmt.allocPrint(a, "{s}/{s}", .{ sub, case.file });
         defer a.free(file);
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = case.text });
+        const reader = try std.fmt.allocPrint(a, "{d}/.quickpack/libs/reader", .{i});
+        defer a.free(reader);
+        try tmp.dir.createDirPath(io, reader);
+        const project_file = try std.fmt.allocPrint(a, "{d}/build.zig", .{i});
+        defer a.free(project_file);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_file, .data = case.project });
+        const reader_file = try std.fmt.allocPrint(a, "{s}/build.zig", .{reader});
+        defer a.free(reader_file);
+        try tmp.dir.writeFile(io, .{ .sub_path = reader_file, .data = case.reader });
     }
     // `one` has the plain version, so the rule does not depend on which user got the other folder.
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, root_manifest: *const manifest.Manifest, top: []const u8, all: []const Case) !void {
             for (all, 0..) |*c, i| {
-                const sroot = try std.fmt.allocPrint(alloc, "{s}/{d}", .{ top, i });
+                const project_root = try std.fmt.allocPrint(alloc, "{s}/{d}", .{ top, i });
+                defer alloc.free(project_root);
+                const sroot = try store.storeRootPath(alloc, project_root);
                 defer alloc.free(sroot);
                 var resolver: GraphResolver = .{
                     .allocator = alloc,
@@ -16356,8 +16549,11 @@ test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buil
                 defer resolver.deinit();
                 var of_one = [_]manifest.LockEdge{.{ .from = @constCast("one"), .want = @constCast("^0.1.0") }};
                 var of_two = [_]manifest.LockEdge{.{ .from = @constCast("two"), .want = @constCast("^0.2.0") }};
+                var of_root = [_]manifest.LockEdge{.{ .from = @constCast("root:app"), .want = @constCast("^0.1.0") }};
                 const base: manifest.LockEntry = .{ .name = @constCast("base"), .kind = .lib, .source = .github, .resolved = @constCast("mono"), .sha256 = @constCast("") };
-                var entries = [_]manifest.LockEntry{ base, base, base };
+                var entries = [_]manifest.LockEntry{ base, base, base, base };
+                entries[3].name = @constCast("reader");
+                entries[3].edges = .fromOwnedSlice(&of_root);
                 entries[0].edges = .fromOwnedSlice(&of_one);
                 entries[1].name = @constCast("base" ++ manifest.SLOT_MARKER ++ "00");
                 entries[1].edges = .fromOwnedSlice(&of_two);
@@ -16369,7 +16565,13 @@ test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buil
                     .sha256 = @constCast(""),
                     .built = c.built,
                     .archive_kind = if (c.ready_built) .prebuilt else null,
+                    .edges = .fromOwnedSlice(&of_root),
                 };
+                if (c.unused) entries[1].edges = .empty;
+                if (c.alone) {
+                    entries[0].edges = .empty;
+                    entries[1].edges = .fromOwnedSlice(&of_one);
+                }
                 resolver.walk_lock.entries = .fromOwnedSlice(&entries);
                 defer resolver.walk_lock.entries = .empty;
                 {
@@ -16383,14 +16585,24 @@ test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buil
                 }
                 var arena: std.heap.ArenaAllocator = .init(alloc);
                 defer arena.deinit();
+                const has_build = [_]bool{ false, false, c.built, false };
+                const found = try findWrongNeighbour(arena.allocator(), &entries, &has_build, project_root, sroot);
+                try std.testing.expectEqual(c.want != true, found != null);
+                if (found) |f| try std.testing.expectEqualStrings("one", entries[f.user].name);
+                var sec: manifest.LockSection = undefined;
+                sec.entries = .fromOwnedSlice(&entries);
+                try std.testing.expectEqual(found != null, try mayHaveWrongNeighbour(alloc, project_root, &sec));
+                // The resolver looks for the build files of the project in the working folder.
+                if (c.project.len > 0) continue;
                 const got = GraphResolver.requireOneVersionBesideUsers(&resolver, arena.allocator());
                 if (c.want) |want| {
                     try std.testing.expectEqual(want, try got);
                     continue;
                 }
-                if (got) |_| return error.TestUnexpectedResult else |err| if (err != FetchError.DependencyVersionConflict) return err;
-                const place = try store.lockInstallPath(arena.allocator(), .lib, "base");
-                try std.testing.expect(try GraphResolver.buildFilesName(&resolver, arena.allocator(), &entries[2], place));
+                if (got) |_| return error.TestUnexpectedResult else |err| if (err != if (c.alone) FetchError.ResolutionDrift else FetchError.DependencyVersionConflict) return err;
+                const tree = try store.packagePath(arena.allocator(), sroot, .lib, "one");
+                const paths = try buildFilePaths(arena.allocator(), tree, ".quickpack/libs/one");
+                try std.testing.expect(namesPlace(paths, ".quickpack/libs/base"));
             }
         }
     }.body, .{ &m, root, &cases });
