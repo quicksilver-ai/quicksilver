@@ -58,8 +58,6 @@ pub const Snapshot = struct {
 /// lookup-callback unit tests.
 pub const Memo = struct {
     inner: qsenv.Memo(.libquicksilver) = .{},
-    runtime_err_buf: [256]u8 = undefined,
-    runtime_err_len: usize = 0,
 
     pub fn loadFromLookup(
         self: *Memo,
@@ -99,36 +97,24 @@ pub const Memo = struct {
         };
     }
 
-    pub fn setRuntimeError(self: *Memo, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.runtime_err_buf, fmt, args) catch |err| switch (err) {
-            error.NoSpaceLeft => self.runtime_err_buf[0..],
-        };
-        self.runtime_err_len = s.len;
-    }
-
-    pub fn clearRuntimeError(self: *Memo) void {
-        self.runtime_err_len = 0;
-    }
-
     pub fn lastError(self: *const Memo) []const u8 {
-        const memo_err = self.inner.lastError();
-        if (memo_err.len > 0) return memo_err;
-        return self.runtime_err_buf[0..self.runtime_err_len];
+        return self.inner.lastError();
     }
 
     pub fn setForTest(self: *Memo, cfg: qsenv.Config) types.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.setForTest is test-only");
-        self.runtime_err_len = 0;
         self.inner.setForTest(cfg);
         _ = try self.loadedRmsFormula();
     }
 
     pub fn resetForTest(self: *Memo) void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.resetForTest is test-only");
-        self.runtime_err_len = 0;
         self.inner.resetForTest();
     }
 };
+
+threadlocal var tl_runtime_err_buf: [256]u8 = @splat(0);
+threadlocal var tl_runtime_err_len: usize = 0;
 
 var g_memo: Memo = .{};
 
@@ -239,26 +225,31 @@ pub fn overlaySources() types.Error!quickdevice.OverlaySources {
     return .{ .home = memo.inner.cfg.get(.home), .env_file = memo.inner.cfg.get(.quickdevice_file) };
 }
 
-/// Records a runtime environment validation error (for example an empty or out-of-range GPU
-/// visibility variable) so `lastEnvError()` and `qs.lastError()` name the offending variable.
+/// Records a per-thread runtime environment validation error (for example an empty or
+/// out-of-range GPU visibility variable during device open) so `lastEnvError()` and
+/// `qs.lastError()` name the offending variable without mutating process-wide `g_memo`.
 pub fn setRuntimeEnvError(comptime fmt: []const u8, args: anytype) void {
-    g_memo.setRuntimeError(fmt, args);
+    const s = std.fmt.bufPrint(&tl_runtime_err_buf, fmt, args) catch tl_runtime_err_buf[0..];
+    tl_runtime_err_len = s.len;
 }
 
 pub fn clearRuntimeEnvError() void {
-    g_memo.clearRuntimeError();
+    tl_runtime_err_len = 0;
 }
 
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,
-/// or `""` when the process environment is valid.
+/// or the current thread's runtime environment diagnostic, or `""` when valid.
 pub fn lastEnvError() []const u8 {
     _ = loadProcessEnv() catch {};
-    return g_memo.lastError();
+    const memo_err = g_memo.lastError();
+    if (memo_err.len > 0) return memo_err;
+    return tl_runtime_err_buf[0..tl_runtime_err_len];
 }
 
 /// Test-only seam: installs an explicit `qsenv.Config` into the process memo without touching OS env.
 pub fn setForTest(cfg: qsenv.Config) types.Error!void {
     if (comptime !@import("builtin").is_test) @compileError("config.setForTest is test-only");
+    tl_runtime_err_len = 0;
     try g_memo.setForTest(cfg);
 }
 
@@ -283,6 +274,7 @@ pub fn setVisibleDevicesForTest(
     cuda_visible_devices: ?[]const u8,
 ) types.Error!void {
     if (comptime !@import("builtin").is_test) @compileError("config.setVisibleDevicesForTest is test-only");
+    tl_runtime_err_len = 0;
     var cfg = qsenv.Config.defaults;
     cfg.rdna_backend = rdna_backend;
     cfg.rocr_visible_devices = rocr_visible_devices;
@@ -294,5 +286,6 @@ pub fn setVisibleDevicesForTest(
 /// Test-only seam: resets the process memo back to `.uninit`.
 pub fn resetForTest() void {
     if (comptime !@import("builtin").is_test) @compileError("config.resetForTest is test-only");
+    tl_runtime_err_len = 0;
     g_memo.resetForTest();
 }

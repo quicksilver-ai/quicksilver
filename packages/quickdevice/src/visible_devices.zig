@@ -85,6 +85,16 @@ fn isPciBusIdOrder(raw: ?[]const u8) bool {
 /// Refuses UUID names with an explicit unsupported-UUID message (not "invalid"), refuses
 /// malformed tokens, and refuses any index `>= available_count` (never returns an empty slice).
 /// Preserves first-occurrence order and skips duplicate indices.
+/// Single-owner message formatter for set-but-empty vendor GPU visibility variables so
+/// `quickdevice`/`qsrv` and `packages/quicksilver-core/device.zig` report identical wording.
+pub fn formatEmptyVisibleDeviceMsg(buf: []u8, var_name: []const u8, runtime_label: []const u8) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "{s} is set but empty, so {s} sees no GPU; unset it or give a GPU index",
+        .{ var_name, runtime_label },
+    ) catch buf;
+}
+
 fn parseOrdinalListAlloc(
     allocator: Allocator,
     var_name: []const u8,
@@ -98,11 +108,9 @@ fn parseOrdinalListAlloc(
     const max_idx = available_count - 1;
     const trimmed_all = std.mem.trim(u8, raw, " \t");
     if (trimmed_all.len == 0) {
-        setDiag(
-            diag,
-            "{s} is set but empty, so {s} sees no GPU; unset it or give a GPU index (valid {s} indices: 0..{d})",
-            .{ var_name, runtime_label, vendor_label, max_idx },
-        );
+        var base_buf: [256]u8 = undefined;
+        const base = formatEmptyVisibleDeviceMsg(&base_buf, var_name, runtime_label);
+        setDiag(diag, "{s} (valid {s} indices: 0..{d})", .{ base, vendor_label, max_idx });
         return error.InvalidVisibleDevice;
     }
 
