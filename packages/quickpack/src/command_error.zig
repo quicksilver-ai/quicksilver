@@ -703,6 +703,11 @@ const rows = [_]Row{
         .tip = "switch to that branch, then pull or push",
     },
     .{
+        .names = &.{"RemoteQueryFailed"},
+        .what = "git could not read the remote",
+        .tip = "check the network, the name of the remote and your access to it, then run the command again",
+    },
+    .{
         .names = &.{"GhNotAvailable"},
         .what = "`gh` or `git` is not installed, or does not start",
         .tip = "install both, and sign in with `gh auth login`",
