@@ -15,6 +15,8 @@ Needs Zig (also to build a qpk that knows the test key), git, and the network fo
 the code that quicktok takes from another repository.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import importlib.util
