@@ -516,6 +516,9 @@ pub const StartupInfo = struct {
     max_concurrent: u32,
     max_concurrent_auto_requested: bool = false,
     max_connections: u32 = 0,
+    request_memory_per_mb: ?u64 = null,
+    request_memory_total_mb: ?u64 = null,
+    request_memory_body_mb: ?u64 = null,
     caps: qe.Caps,
     load_s: f64,
     footprint_bytes: ?u64,
@@ -582,6 +585,16 @@ pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
     try w.print("qsrv: start load_s={d:.2} footprint_bytes=", .{info.load_s});
     try writeOptU64(w, info.footprint_bytes);
     try w.writeByte('\n');
+
+    if (info.request_memory_per_mb) |per_mb| {
+        if (info.request_memory_total_mb) |tot_mb| {
+            const body_mb = info.request_memory_body_mb orelse (tot_mb / 2);
+            try w.print(
+                "qsrv: start request_memory={d}MiB/req total={d}MiB body={d}MiB\n",
+                .{ per_mb, tot_mb, body_mb },
+            );
+        }
+    }
 
     if (info.tool_calls) |tc_label| {
         try w.writeAll("qsrv: start tool_calls=");

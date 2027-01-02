@@ -377,72 +377,43 @@ pub const RequestBridge = struct {
     };
 
     /// Consumer-only: wait until the terminal `.prefilled` event has been delivered (so all
-    /// prompt logprobs are populated), or the request finished/client disconnected first.
-    pub fn waitPrefilled(self: *RequestBridge) PrefillWaitResult {
+    /// prompt logprobs are populated), or the request finished/client disconnected first. Returns null
+    /// when nothing of that has happened by `deadline_ns` (`awake` clock).
+    pub fn waitPrefilledUntil(self: *RequestBridge, deadline_ns: i128) ?PrefillWaitResult {
         while (true) {
             self.mu.lockUncancelable(self.io);
-            if (self.prefilled_done) {
-                self.mu.unlock(self.io);
-                return .ready;
-            }
-            if (self.finished_atomic.load(.acquire)) {
-                const term: TerminalState = .{
-                    .reason = self.finish_reason,
-                    .verdict = self.finish_verdict,
-                    .prompt_tokens = self.prompt_tokens,
-                    .cached_tokens = self.cached_tokens,
-                    .overflowed = self.overflowed.load(.acquire),
-                    .stats = self.finish_stats,
-                    .finish_details = self.finish_details,
-                };
-                self.mu.unlock(self.io);
-                return .{ .finished = term };
-            }
+            const prefilled = self.prefilled_done;
+            const finished = self.finished_atomic.load(.acquire);
+            self.mu.unlock(self.io);
+            if (prefilled) return .ready;
+            if (finished) return .{ .finished = self.waitFinished() };
+
             if (self.client) |client| {
-                self.mu.unlock(self.io);
                 if (client.isClientGone()) return .client_disconnected;
-                self.mu.lockUncancelable(self.io);
-                if (self.prefilled_done) {
-                    self.mu.unlock(self.io);
-                    return .ready;
-                }
-                if (self.finished_atomic.load(.acquire)) {
-                    const term: TerminalState = .{
-                        .reason = self.finish_reason,
-                        .verdict = self.finish_verdict,
-                        .prompt_tokens = self.prompt_tokens,
-                        .cached_tokens = self.cached_tokens,
-                        .overflowed = self.overflowed.load(.acquire),
-                        .stats = self.finish_stats,
-                        .finish_details = self.finish_details,
-                    };
-                    self.mu.unlock(self.io);
-                    return .{ .finished = term };
-                }
-                self.cond.waitTimeout(self.io, &self.mu, .{
-                    .duration = .{
-                        .raw = std.Io.Duration.fromMilliseconds(CLIENT_DISCONNECT_POLL_MS),
-                        .clock = .awake,
-                    },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => {
-                        self.mu.unlock(self.io);
-                        return .client_disconnected;
-                    },
-                };
-                self.mu.unlock(self.io);
-            } else {
-                while (!self.prefilled_done and !self.finished_atomic.load(.acquire)) {
-                    self.cond.waitUncancelable(self.io, &self.mu);
-                }
-                self.mu.unlock(self.io);
             }
+
+            const left_ns = deadline_ns - std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (left_ns <= 0) return null;
+            const left_ms: i64 = @intCast(@divFloor(left_ns, std.time.ns_per_ms) + 1);
+            const wait_ms: i64 = if (self.client != null) @min(CLIENT_DISCONNECT_POLL_MS, left_ms) else left_ms;
+
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (self.prefilled_done or self.finished_atomic.load(.acquire)) continue;
+            self.cond.waitTimeout(self.io, &self.mu, .{
+                .duration = .{
+                    .raw = std.Io.Duration.fromMilliseconds(wait_ms),
+                    .clock = .awake,
+                },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return .client_disconnected,
+            };
         }
     }
 
     /// Consumer-only: slice of captured prompt-token logprobs (`prompt[1..N]`), valid after
-    /// `waitPrefilled()` or `waitFinished()` until the bridge is destroyed.
+    /// `waitPrefilledUntil()` or `waitFinished()` until the bridge is destroyed.
     pub fn promptLogprobs(self: *RequestBridge) []const LogprobSnapshot {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);

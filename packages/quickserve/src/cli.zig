@@ -5,6 +5,7 @@ const qpl = @import("quickpack_lookup");
 const bench_run = @import("bench_run.zig");
 const browser_guard = @import("browser_guard.zig");
 const http_server = @import("http_server.zig");
+const request_memory = @import("request_memory.zig");
 const check_abi = @import("check_abi.zig");
 const kl_eval = @import("kl_eval.zig");
 const recipes = @import("recipes.zig");
@@ -38,6 +39,8 @@ pub const OPTIONS = [_]Option{
     .{ .flag = "--variant", .value = "<name>", .recipe = true, .text = "Select a @<variant> serving recipe" },
     .{ .flag = "--max-connections", .value = "<u32>", .bench = false, .text = std.fmt.comptimePrint("Max concurrent HTTP connections (default: at least {d}, or max_concurrent + {d}, clamped to RLIMIT_NOFILE)", .{ http_server.DEFAULT_MAX_CONNECTIONS, http_server.DEFAULT_CONNECTION_HEADROOM }) },
     .{ .flag = "--max-body-bytes", .value = "<usize>", .text = std.fmt.comptimePrint("Max HTTP request body bytes (default: {d})", .{http_server.DEFAULT_MAX_BODY_BYTES}) },
+    .{ .flag = "--request-memory-mb", .value = "<u64>", .bench = false, .text = std.fmt.comptimePrint("Max host memory in MiB for one incoming request (default: {d})", .{request_memory.DEFAULT_PER_REQUEST_LIMIT_MB}) },
+    .{ .flag = "--request-memory-total-mb", .value = "<u64>", .bench = false, .text = std.fmt.comptimePrint("Max total host memory in MiB for waiting requests (default: {d})", .{request_memory.DEFAULT_TOTAL_LIMIT_MB}) },
     .{ .flag = "--chat-template", .value = "<path>", .text = "Optional Jinja chat template file override" },
     .{ .flag = "--chat-template-variant", .value = "<n>", .text = "Optional named chat template variant (e.g. tool_use)" },
     .{ .flag = "--use-generation-config", .recipe = true, .text = "Load default sampling params from <model>/generation_config.json" },
@@ -188,6 +191,8 @@ pub const CliArgs = struct {
     max_connections: u32 = http_server.DEFAULT_MAX_CONNECTIONS,
     max_connections_set: bool = false,
     max_body_bytes: usize = http_server.DEFAULT_MAX_BODY_BYTES,
+    request_memory_mb: ?u64 = null,
+    request_memory_total_mb: ?u64 = null,
     chat_template_path: ?[]const u8 = null,
     chat_template_variant: ?[]const u8 = null,
     use_generation_config: bool = false,
@@ -579,6 +584,8 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
     var seen_variant = false;
     var seen_max_conn = false;
     var seen_max_body = false;
+    var seen_req_mem_mb = false;
+    var seen_req_mem_total_mb = false;
     var seen_template = false;
     var seen_template_variant = false;
     var seen_gen_config = false;
@@ -736,6 +743,18 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             const n = std.fmt.parseInt(usize, next_val, 10) catch return error.InvalidValue;
             if (n == 0) return error.InvalidValue;
             out.serve.max_body_bytes = n;
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--request-memory-mb")) {
+            if (seen_req_mem_mb) return error.DuplicateFlag;
+            seen_req_mem_mb = true;
+            const n = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.InvalidValue;
+            out.serve.request_memory_mb = n;
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--request-memory-total-mb")) {
+            if (seen_req_mem_total_mb) return error.DuplicateFlag;
+            seen_req_mem_total_mb = true;
+            const n = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.InvalidValue;
+            out.serve.request_memory_total_mb = n;
         } else if (std.mem.eql(u8, arg, "--chat-template")) {
             if (seen_template) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -773,5 +792,10 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
 
     if (seen_template and seen_template_variant) return error.ConflictingFlags;
     if (seen_api_key and seen_api_key_file) return error.ApiKeyAndApiKeyFile;
+    if (out.serve.request_memory_mb) |per| {
+        if (out.serve.request_memory_total_mb) |tot| {
+            if (tot < per) return error.InvalidValue;
+        }
+    }
     return out;
 }

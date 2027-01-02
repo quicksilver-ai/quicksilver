@@ -163,6 +163,7 @@ pub const AssetSpec = struct {
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
+    min_cpu: ?release_fetch.X86Level = null,
     backend: ?[]u8 = null,
     library_default: bool = false,
     gpu_families: [][]u8 = &.{},
@@ -442,6 +443,9 @@ pub fn formatReleaseJsonAlloc(
         if (asset.min_os) |mo_s| {
             w.writeAll(",\n      \"min_os\": ") catch return error.OutOfMemory;
             writeJsonString(w, mo_s) catch return error.OutOfMemory;
+        }
+        if (asset.min_cpu) |level| {
+            w.print(",\n      \"min_cpu\": \"{t}\"", .{level}) catch return error.OutOfMemory;
         }
         if (asset.backend) |b_s| {
             w.writeAll(",\n      \"backend\": ") catch return error.OutOfMemory;
@@ -1959,6 +1963,7 @@ const PrebuiltMeta = struct {
     os: []u8,
     arch: []u8,
     min_os: ?[]u8 = null,
+    min_cpu: ?release_fetch.X86Level = null,
     backend: ?[]u8 = null,
     library_default: bool = false,
     gpu_families: [][]u8 = &.{},
@@ -2026,6 +2031,7 @@ pub fn parsePrebuiltMetaJsonAlloc(
     errdefer if (min_os_opt) |s| a.free(s);
     var backend_opt: ?[]u8 = null;
     errdefer if (backend_opt) |s| a.free(s);
+    var min_cpu: ?release_fetch.X86Level = null;
     var library_default = false;
     var gpu_fams: [][]u8 = &.{};
     errdefer release_fetch.freeOwnedStrings(a, gpu_fams);
@@ -2067,6 +2073,11 @@ pub fn parsePrebuiltMetaJsonAlloc(
         } else if (std.mem.eql(u8, k, "min_os")) {
             if (v != .string or binary_inspect.parseVersion(v.string) == null) return error.InvalidAsset;
             min_os_opt = try a.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "min_cpu")) {
+            min_cpu = release_fetch.parseMinCpu(v) orelse {
+                std.debug.print("qpk publish: 'min_cpu' of '{s}' must be x86_64_v2, x86_64_v3 or x86_64_v4\n", .{expected_name});
+                return error.InvalidAsset;
+            };
         } else if (std.mem.eql(u8, k, "backend")) {
             if (v != .string or !isAllowedPrebuiltBackend(v.string)) return error.InvalidAsset;
             backend_opt = try a.dupe(u8, v.string);
@@ -2212,11 +2223,16 @@ pub fn parsePrebuiltMetaJsonAlloc(
         std.debug.print("qpk publish: prebuilt receipt for '{s}' cannot set 'min_os' on os='{s}' (macOS only)\n", .{ expected_name, os_s });
         return error.InvalidAsset;
     }
+    if (min_cpu != null and !std.mem.eql(u8, arch_s, "x86_64")) {
+        std.debug.print("qpk publish: prebuilt receipt for '{s}' cannot set 'min_cpu' on arch='{s}' (x86_64 only)\n", .{ expected_name, arch_s });
+        return error.InvalidAsset;
+    }
 
     return .{
         .os = os_s,
         .arch = arch_s,
         .min_os = min_os_opt,
+        .min_cpu = min_cpu,
         .backend = backend_opt,
         .library_default = library_default,
         .gpu_families = gpu_fams,
@@ -2616,6 +2632,7 @@ fn stageAndValidateExtraAssets(
                 .os = pm.os,
                 .arch = pm.arch,
                 .min_os = pm.min_os,
+                .min_cpu = pm.min_cpu,
                 .backend = pm.backend,
                 .library_default = pm.library_default,
                 .gpu_families = pm.gpu_families,
@@ -3891,9 +3908,9 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
     ;
     try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_key, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
 
-    // `"library": "default"` names a library without a backend, and release.json keeps it.
+    // `"library": "default"` names a library without a backend. release.json keeps it, and `min_cpu`.
     const lib_meta =
-        \\{"os": "linux", "arch": "x86_64", "library": "default", "binaries": [{"path": "zig-out/lib/libdemo.so", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        \\{"os": "linux", "arch": "x86_64", "min_cpu": "x86_64_v3", "library": "default", "binaries": [{"path": "zig-out/lib/libdemo.so", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     ;
     {
         var pm = try parsePrebuiltMetaJsonAlloc(a, lib_meta, "demo-0.1.0-linux-x86_64.tar.gz", &dummy_sha);
@@ -3911,7 +3928,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
         };
         const lib_assets = [_]AssetSpec{
             .{ .name = @constCast("demo-0.1.0-source.tar.gz"), .path = @constCast("s"), .sha256 = dummy_sha, .kind = .source },
-            .{ .name = @constCast("demo-0.1.0-linux-x86_64.tar.gz"), .path = @constCast("p"), .sha256 = dummy_sha, .kind = .prebuilt, .os = pm.os, .arch = pm.arch, .library_default = true, .binaries = pm.binaries },
+            .{ .name = @constCast("demo-0.1.0-linux-x86_64.tar.gz"), .path = @constCast("p"), .sha256 = dummy_sha, .kind = .prebuilt, .os = pm.os, .arch = pm.arch, .min_cpu = pm.min_cpu, .library_default = true, .binaries = pm.binaries },
         };
         const rj = try formatReleaseJsonAlloc(a, plan, "demo-0.1.0-source.tar.gz", &lib_assets);
         defer a.free(rj);
@@ -3920,6 +3937,7 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
         try std.testing.expectEqual(@as(usize, 2), meta.assets.items.len);
         for (meta.assets.items) |*asset| {
             try std.testing.expectEqual(asset.is_prebuilt, asset.library_default);
+            try std.testing.expectEqual(@as(?release_fetch.X86Level, if (asset.is_prebuilt) .x86_64_v3 else null), asset.min_cpu);
             try std.testing.expect(!asset.has_unknown_constraint);
         }
     }
@@ -3927,6 +3945,15 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
         const bad = try std.fmt.allocPrint(a, "{{\"os\": \"linux\", \"arch\": \"x86_64\", \"library\": {s}, \"binaries\": [{{\"path\": \"zig-out/lib/libdemo.so\", \"sha256\": \"{s}\"}}]}}", .{ value, dummy_sha });
         defer a.free(bad);
         try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad, "demo-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
+    }
+
+    for (
+        [_][]const u8{ "x86_64", "x86_64", "x86_64", "arm64" },
+        [_][]const u8{ "\"x86_64\"", "\"haswell\"", "3", "\"x86_64_v3\"" },
+    ) |arch, value| {
+        const bad = try std.fmt.allocPrint(a, "{{\"os\": \"linux\", \"arch\": \"{s}\", \"min_cpu\": {s}, \"binaries\": [{{\"path\": \"zig-out/bin/demo\", \"sha256\": \"{s}\"}}]}}", .{ arch, value, dummy_sha });
+        defer a.free(bad);
+        try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad, "demo.tar.gz", &dummy_sha));
     }
 
     // Filename vs metadata validation: exact match on os/arch/backend/gpu_families.

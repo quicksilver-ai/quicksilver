@@ -11,11 +11,15 @@
 
 const std = @import("std");
 const qe = @import("quickengine");
+const quickgrammar = @import("quickgrammar");
+const quicktok = @import("quicktok");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const tokenizer = @import("tokenizer.zig");
 const reasoning = @import("reasoning.zig");
 const diag = @import("diag.zig");
+const media_mod = @import("media.zig");
+const request_memory = @import("request_memory.zig");
 const openai = @import("openai.zig");
 
 const Allocator = std.mem.Allocator;
@@ -35,12 +39,118 @@ pub const ChatRequest = struct {
     logprobs: bool = false,
     top_logprobs: u8 = 0,
     sampling: openai.SamplingParams = .{},
+    /// What the answer must be; null for plain text. Its text lives as long as the prepare-phase memory.
+    json: ?JsonOutput = null,
+    slices: quicktok.ChatRawSlices = .{},
+};
+
+/// The engine reads `text` with the same `quickgrammar.Schema.parse` that checked it here.
+pub const JsonOutput = struct {
+    kind: qe.GrammarKind,
+    text: []const u8 = "",
 };
 
 pub const ParseChatResult = union(enum) {
     ok: ChatRequest,
     err: openai.ErrorResponse,
 };
+
+const ParseFormatResult = union(enum) {
+    ok: ?JsonOutput,
+    err: openai.ErrorResponse,
+};
+
+fn badResponseFormat(message: []const u8) openai.ErrorResponse {
+    return .{
+        .status = .bad_request,
+        .message = message,
+        .err_type = "invalid_request_error",
+        .param = "response_format",
+    };
+}
+
+fn parseResponseFormat(arena: Allocator, value: std.json.Value) Allocator.Error!ParseFormatResult {
+    if (value == .null) return .{ .ok = null };
+    if (value != .object) return .{ .err = badResponseFormat("'response_format' must be an object") };
+    const kind = value.object.get("type") orelse return .{ .err = badResponseFormat("'response_format' missing 'type'") };
+    if (kind != .string) return .{ .err = badResponseFormat("'response_format.type' must be a string") };
+    if (std.mem.eql(u8, kind.string, "text")) return .{ .ok = null };
+    if (std.mem.eql(u8, kind.string, "json_object")) return .{ .ok = .{ .kind = .json_object } };
+    if (!std.mem.eql(u8, kind.string, "json_schema"))
+        return .{ .err = badResponseFormat("'response_format.type' must be 'text', 'json_object' or 'json_schema'") };
+
+    const format = value.object.get("json_schema") orelse return .{ .err = badResponseFormat("'response_format' missing 'json_schema'") };
+    if (format != .object) return .{ .err = badResponseFormat("'response_format.json_schema' must be an object") };
+    const schema = format.object.get("schema") orelse return .{ .err = badResponseFormat("'response_format.json_schema' missing 'schema'") };
+    const text = try std.json.Stringify.valueAlloc(arena, schema, .{});
+
+    var detail: quickgrammar.Detail = .{};
+    var parsed = quickgrammar.Schema.parse(arena, text, &detail) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SchemaRefused => return .{ .err = badResponseFormat(
+            try std.fmt.allocPrint(arena, "'response_format.json_schema.schema': {s}", .{detail.text()}),
+        ) },
+    };
+    parsed.deinit();
+    return .{ .ok = .{ .kind = .json_schema, .text = text } };
+}
+
+test "error-path: parseResponseFormat" {
+    const qsgate = @import("qsgate");
+    const formats = try @import("qsyaml").json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"type":"json_schema","json_schema":{"schema":{"type":"array","items":{"type":["string","null"]}}}},
+        \\ {"type":"json_schema","json_schema":{"schema":{"type":"integer","minimum":1}}}]
+    , .{});
+    defer formats.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, values: []const std.json.Value) !void {
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            try std.testing.expect(try parseResponseFormat(arena.allocator(), values[0]) == .ok);
+            try std.testing.expect(try parseResponseFormat(arena.allocator(), values[1]) == .err);
+        }
+    }.body, .{formats.value.array.items});
+    try std.testing.expect(runs >= 2);
+}
+
+const CHAT_KNOWN_KEYS = [_][]const u8{
+    "model",
+    "messages",
+    "n",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "chat_template_kwargs",
+    "response_format",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+    "seed",
+    "stop",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "continue_final_message",
+    "documents",
+    "add_generation_prompt",
+    "enable_thinking",
+    "reasoning_effort",
+};
+
+fn chatKeyIdx(comptime name: []const u8) usize {
+    inline for (CHAT_KNOWN_KEYS, 0..) |k, i| {
+        if (std.mem.eql(u8, k, name)) return i;
+    }
+    @compileError("unknown chat key: " ++ name);
+}
 
 /// Parse and validate serving/sampling parameters for `POST /v1/chat/completions`.
 /// Message/tools/kwargs normalization is owned exclusively by `quicktok` (D10) during render;
@@ -53,24 +163,68 @@ pub fn parseChatRequest(
     vocab_size: u32,
     defaults: qe.Sampling,
 ) Allocator.Error!ParseChatResult {
-    const root = switch (openai.parseJsonObject(arena, body)) {
-        .ok => |obj| obj,
-        .err => |e| return .{ .err = e },
-    };
+    return parseChatRequestWithWork(arena, arena, body, served_model, vocab_size, defaults);
+}
+
+/// Single-pass top-level scanner variant of `parseChatRequest`: skips unknown top-level keys
+/// without allocating value trees, avoids parsing `messages` here (parsed once by `quicktok`),
+/// and validates `tools` / `tool_choice` / `chat_template_kwargs` inside a temporary arena
+/// backed by `work_alloc` that is released before returning.
+pub fn parseChatRequestWithWork(
+    work_alloc: Allocator,
+    out_arena: Allocator,
+    body: []const u8,
+    served_model: []const u8,
+    vocab_size: u32,
+    defaults: qe.Sampling,
+) Allocator.Error!ParseChatResult {
+    var vals: [CHAT_KNOWN_KEYS.len]?[]const u8 = undefined;
+    if (try openai.extractKnownRawFields(work_alloc, body, &CHAT_KNOWN_KEYS, &vals)) |e| {
+        return .{ .err = e };
+    }
+
+    // Parse only the small serving/sampling top-level fields into `out_arena`.
+    // `messages`, `continue_final_message`, `documents`, `add_generation_prompt`,
+    // `enable_thinking`, and `reasoning_effort` are handed as raw slices to `quicktok`;
+    // `tools`, `tool_choice`, and `chat_template_kwargs` are validated in a temporary arena below.
+    var root: std.json.ObjectMap = .empty;
+    inline for (CHAT_KNOWN_KEYS, 0..) |k, idx| {
+        const skip_here = comptime (std.mem.eql(u8, k, "messages") or
+            std.mem.eql(u8, k, "tools") or
+            std.mem.eql(u8, k, "tool_choice") or
+            std.mem.eql(u8, k, "chat_template_kwargs") or
+            std.mem.eql(u8, k, "continue_final_message") or
+            std.mem.eql(u8, k, "documents") or
+            std.mem.eql(u8, k, "add_generation_prompt") or
+            std.mem.eql(u8, k, "enable_thinking") or
+            std.mem.eql(u8, k, "reasoning_effort"));
+        if (skip_here) continue;
+        if (vals[idx]) |raw| {
+            const v = openai.parseRawFieldValue(out_arena, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidJson => return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "malformed JSON request body",
+                    .err_type = "invalid_request_error",
+                } },
+            };
+            try root.put(out_arena, k, v);
+        }
+    }
 
     const model = switch (openai.parseModel(root, served_model)) {
         .ok => |m| m,
         .err => |e| return .{ .err = e },
     };
 
-    if (root.get("messages") == null) {
+    const messages_raw = vals[comptime chatKeyIdx("messages")] orelse {
         return .{ .err = .{
             .status = .bad_request,
             .message = "missing required parameter 'messages'",
             .err_type = "invalid_request_error",
             .param = "messages",
         } };
-    }
+    };
 
     if (openai.parseNOne(root)) |e| return .{ .err = e };
 
@@ -79,55 +233,121 @@ pub fn parseChatRequest(
         .err => |e| return .{ .err = e },
     };
 
+    const tools_raw = vals[comptime chatKeyIdx("tools")];
+    const tool_choice_raw = vals[comptime chatKeyIdx("tool_choice")];
+    const kwargs_raw = vals[comptime chatKeyIdx("chat_template_kwargs")];
+
     var out: ChatRequest = .{
         .model = model,
         .stream = stream_opts.stream,
         .include_usage = stream_opts.include_usage,
+        .slices = .{
+            .messages = messages_raw,
+            .tools = tools_raw,
+            .tool_choice = tool_choice_raw,
+            .chat_template_kwargs = kwargs_raw,
+            .continue_final_message = vals[comptime chatKeyIdx("continue_final_message")],
+            .documents = vals[comptime chatKeyIdx("documents")],
+            .add_generation_prompt = vals[comptime chatKeyIdx("add_generation_prompt")],
+            .enable_thinking = vals[comptime chatKeyIdx("enable_thinking")],
+            .reasoning_effort = vals[comptime chatKeyIdx("reasoning_effort")],
+        },
     };
 
-    const tools_opt = root.get("tools");
-    if (tools_opt) |tv| {
-        tokenizer.validateTools(tv) catch {
-            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
-            return .{ .err = .{
-                .status = .bad_request,
-                .message = detail orelse "invalid 'tools'",
-                .err_type = "invalid_request_error",
-                .param = "tools",
-            } };
-        };
-        out.has_tools = tv == .array and tv.array.items.len > 0;
-    }
+    // Validate `tools`, `tool_choice`, and `chat_template_kwargs` inside a temporary arena backed
+    // by `work_alloc` so their parsed JSON trees are freed immediately before template rendering.
+    if (tools_raw != null or tool_choice_raw != null or kwargs_raw != null) {
+        var tmp_arena_impl = std.heap.ArenaAllocator.init(work_alloc);
+        defer tmp_arena_impl.deinit();
+        const tmp_arena = tmp_arena_impl.allocator();
 
-    if (root.get("tool_choice")) |tc| {
-        const choice = tokenizer.validateToolChoice(tc) catch |err| {
-            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
-            return .{ .err = switch (err) {
-                error.UnsupportedFeature => .{
+        var tools_opt: ?std.json.Value = null;
+        if (tools_raw) |raw| {
+            const tv = openai.parseRawFieldValue(tmp_arena, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidJson => return .{ .err = .{
                     .status = .bad_request,
-                    .message = detail orelse "requested 'tool_choice' is not supported",
+                    .message = "malformed JSON request body",
                     .err_type = "invalid_request_error",
-                    .param = "tool_choice",
-                    .code = "unsupported_capability",
-                },
-                else => .{
-                    .status = .bad_request,
-                    .message = detail orelse "invalid 'tool_choice'",
-                    .err_type = "invalid_request_error",
-                    .param = "tool_choice",
-                },
-            } };
-        };
-        if (choice == .none) {
-            out.has_tools = false;
-        } else {
-            out.forced_tool = tokenizer.resolveForcedTool(choice, tools_opt) catch {
-                const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
+                } },
+            };
+            tokenizer.validateTools(tv) catch {
+                const detail = try tokenizer.lastQuicktokErrorAlloc(out_arena);
                 return .{ .err = .{
                     .status = .bad_request,
-                    .message = detail orelse "invalid 'tool_choice'",
+                    .message = detail orelse "invalid 'tools'",
                     .err_type = "invalid_request_error",
-                    .param = "tool_choice",
+                    .param = "tools",
+                } };
+            };
+            out.has_tools = tv == .array and tv.array.items.len > 0;
+            tools_opt = tv;
+        }
+
+        if (tool_choice_raw) |raw| {
+            const tc = openai.parseRawFieldValue(tmp_arena, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidJson => return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "malformed JSON request body",
+                    .err_type = "invalid_request_error",
+                } },
+            };
+            const choice = tokenizer.validateToolChoice(tc) catch |err| {
+                const detail = try tokenizer.lastQuicktokErrorAlloc(out_arena);
+                return .{ .err = switch (err) {
+                    error.UnsupportedFeature => .{
+                        .status = .bad_request,
+                        .message = detail orelse "requested 'tool_choice' is not supported",
+                        .err_type = "invalid_request_error",
+                        .param = "tool_choice",
+                        .code = "unsupported_capability",
+                    },
+                    else => .{
+                        .status = .bad_request,
+                        .message = detail orelse "invalid 'tool_choice'",
+                        .err_type = "invalid_request_error",
+                        .param = "tool_choice",
+                    },
+                } };
+            };
+            if (choice == .none) {
+                out.has_tools = false;
+            } else {
+                const resolved_ft = tokenizer.resolveForcedTool(choice, tools_opt) catch {
+                    const detail = try tokenizer.lastQuicktokErrorAlloc(out_arena);
+                    return .{ .err = .{
+                        .status = .bad_request,
+                        .message = detail orelse "invalid 'tool_choice'",
+                        .err_type = "invalid_request_error",
+                        .param = "tool_choice",
+                    } };
+                };
+                if (resolved_ft) |ft| {
+                    out.forced_tool = switch (ft) {
+                        .any => .any,
+                        .name => |n| .{ .name = try out_arena.dupe(u8, n) },
+                    };
+                }
+            }
+        }
+
+        if (kwargs_raw) |raw| {
+            const kv = openai.parseRawFieldValue(tmp_arena, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidJson => return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "malformed JSON request body",
+                    .err_type = "invalid_request_error",
+                } },
+            };
+            tokenizer.validateTemplateKwargs(kv) catch {
+                const detail = try tokenizer.lastQuicktokErrorAlloc(out_arena);
+                return .{ .err = .{
+                    .status = .bad_request,
+                    .message = detail orelse "invalid 'chat_template_kwargs'",
+                    .err_type = "invalid_request_error",
+                    .param = "chat_template_kwargs",
                 } };
             };
         }
@@ -147,53 +367,15 @@ pub fn parseChatRequest(
     }
 
     if (out.has_tools) {
-        if (tools_opt) |tv| {
-            if (tv == .array) {
-                out.tools_json = try std.json.Stringify.valueAlloc(arena, tv, .{});
-            }
-        }
+        out.tools_json = tools_raw;
     }
 
-    if (root.get("chat_template_kwargs")) |kv| {
-        tokenizer.validateTemplateKwargs(kv) catch {
-            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
-            return .{ .err = .{
-                .status = .bad_request,
-                .message = detail orelse "invalid 'chat_template_kwargs'",
-                .err_type = "invalid_request_error",
-                .param = "chat_template_kwargs",
-            } };
-        };
-    }
-
-    // response_format (fail closed in v1 unless {"type":"text"})
     if (root.get("response_format")) |rf| {
-        switch (rf) {
-            .null => {},
-            .object => |obj| {
-                const tv = obj.get("type") orelse return .{ .err = .{
-                    .status = .bad_request,
-                    .message = "'response_format' missing 'type'",
-                    .err_type = "invalid_request_error",
-                    .param = "response_format",
-                } };
-                if (tv != .string or !std.mem.eql(u8, tv.string, "text")) {
-                    return .{ .err = .{
-                        .status = .bad_request,
-                        .message = "structured 'response_format' is not supported in v1",
-                        .err_type = "invalid_request_error",
-                        .param = "response_format",
-                        .code = "unsupported_capability",
-                    } };
-                }
-            },
-            else => return .{ .err = .{
-                .status = .bad_request,
-                .message = "'response_format' must be an object",
-                .err_type = "invalid_request_error",
-                .param = "response_format",
-            } },
+        switch (try parseResponseFormat(out_arena, rf)) {
+            .ok => |json| out.json = json,
+            .err => |e| return .{ .err = e },
         }
+        if (out.json != null and out.has_tools) return .{ .err = badResponseFormat("JSON output together with 'tools' is not supported") };
     }
 
     // max_tokens / max_completion_tokens (`max_completion_tokens` takes precedence)
@@ -209,7 +391,7 @@ pub fn parseChatRequest(
         .err => |e| return .{ .err = e },
     }
 
-    out.sampling = switch (try openai.parseSamplingParams(arena, root, vocab_size, defaults)) {
+    out.sampling = switch (try openai.parseSamplingParams(out_arena, root, vocab_size, defaults)) {
         .ok => |sp| sp,
         .err => |e| return .{ .err = e },
     };
@@ -668,10 +850,26 @@ const ToolChatSseEmitter = struct {
     }
 };
 
+pub const PreparedMedia = struct {
+    images: []media_mod.DecodedImage = &.{},
+    media: []qe.Media = &.{},
+
+    pub fn deinit(self: *PreparedMedia, gpa: Allocator) void {
+        for (self.images) |*img| img.deinit(gpa);
+        if (self.images.len > 0) gpa.free(self.images);
+        if (self.media.len > 0) gpa.free(self.media);
+        self.* = undefined;
+    }
+};
+
 pub const PreparedChat = struct {
     chat_req: ChatRequest,
     created: i64,
     prompt_tokens: []const u32,
+    /// Decoded image buffers owned by `gpa` (and holding global media-budget reservations).
+    /// Caller MUST call `prepared_media.deinit(gpa)` immediately after `Engine.submit()` returns
+    /// (the engine deep-copies `Request.media` during `submit`).
+    prepared_media: PreparedMedia = .{},
     /// How many of them the next turn repeats, for `CacheHint.history_len`. 0 if unknown, or if the
     /// engine has no prefix cache.
     history_len: u32,
@@ -680,6 +878,16 @@ pub const PreparedChat = struct {
     template_ms: f64 = 0.0,
     tok_ms: f64 = 0.0,
 };
+
+fn tokLookupForMedia(ctx: *const anyopaque, text: []const u8) ?u32 {
+    const tok: *const tokenizer.Tokenizer = @ptrCast(@alignCast(ctx));
+    return tok.tokenToId(text);
+}
+
+fn hostMediaRowsForMedia(ctx: *const anyopaque, m: *const qe.Media) u32 {
+    const host: *const engine_host.EngineHost = @ptrCast(@alignCast(ctx));
+    return host.mediaRows(m);
+}
 
 pub const PrepareChatResult = union(enum) {
     ok: PreparedChat,
@@ -692,18 +900,36 @@ pub const PrepareChatResult = union(enum) {
 pub fn prepareChat(
     io: std.Io,
     arena: Allocator,
+    gpa: Allocator,
     host: *const engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     chat_template: *const tokenizer.ChatTemplate,
     body: []const u8,
     defaults: qe.Sampling,
 ) PrepareChatResult {
-    return prepareChatWithClock(io, arena, host, tok, chat_template, body, defaults, diag.Clock.monotonic());
+    return prepareChatWithClock(io, arena, gpa, host, tok, chat_template, body, defaults, diag.Clock.monotonic());
 }
 
 pub fn prepareChatWithClock(
     io: std.Io,
     arena: Allocator,
+    gpa: Allocator,
+    host: *const engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
+    chat_template: *const tokenizer.ChatTemplate,
+    body: []const u8,
+    defaults: qe.Sampling,
+    clock: diag.Clock,
+) PrepareChatResult {
+    return prepareChatWithBudget(io, arena, arena, gpa, null, host, tok, chat_template, body, defaults, clock);
+}
+
+pub fn prepareChatWithBudget(
+    io: std.Io,
+    prep_arena: Allocator,
+    err_arena: Allocator,
+    work_alloc: Allocator,
+    req_alloc: ?*const request_memory.RequestAllocator,
     host: *const engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     chat_template: *const tokenizer.ChatTemplate,
@@ -712,12 +938,8 @@ pub fn prepareChatWithClock(
     clock: diag.Clock,
 ) PrepareChatResult {
     const t0 = clock.nowNs(io);
-    const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
-        return .{ .err = .{
-            .status = .internal_server_error,
-            .message = "out of memory parsing chat request",
-            .err_type = "server_error",
-        } };
+    const parsed_res = parseChatRequestWithWork(work_alloc, prep_arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
+        return .{ .err = openai.oomErrorResponse(req_alloc, "out of memory parsing chat request") };
     };
     const t_after_parse = clock.nowNs(io);
     const chat_req = switch (parsed_res) {
@@ -728,16 +950,14 @@ pub fn prepareChatWithClock(
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     // Single-owner D10 normalization + Origin-preserving Jinja2 template render (#1617).
-    const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools, .{
+    // Accept multimodal image parts only when the loaded engine declares `Caps.images`.
+    const rendered_chat = chat_template.renderSlicesAlloc(work_alloc, prep_arena, chat_req.slices, body, created, chat_req.has_tools, .{
         .find_generation_prompt = host.info.caps.prefix_cache,
+        .allow_images = host.info.caps.images,
     }) catch |err| {
-        const detail = (chat_template.lastErrorAlloc(arena) catch null);
+        const detail = (chat_template.lastErrorAlloc(err_arena) catch null);
         return .{ .err = switch (err) {
-            error.OutOfMemory => .{
-                .status = .internal_server_error,
-                .message = "out of memory rendering chat messages",
-                .err_type = "server_error",
-            },
+            error.OutOfMemory => openai.oomErrorResponse(req_alloc, "out of memory rendering chat messages"),
             error.UnsupportedContentPart => .{
                 .status = .bad_request,
                 .message = detail orelse "only text content parts are supported in v1",
@@ -770,13 +990,9 @@ pub fn prepareChatWithClock(
 
     // Encode rendered chat prompt with explicit D5/D6 policy + Origin enforcement (#1617):
     // control tokens are recognized ONLY in `.template`-origin spans; untrusted input encodes as plain text.
-    const prompt_tokens = tok.encodeChatAlloc(arena, &rendered_chat) catch |err| {
+    var prompt_tokens = tok.encodeChatAlloc(prep_arena, &rendered_chat) catch |err| {
         return .{ .err = switch (err) {
-            error.OutOfMemory => .{
-                .status = .internal_server_error,
-                .message = "out of memory encoding chat prompt",
-                .err_type = "server_error",
-            },
+            error.OutOfMemory => openai.oomErrorResponse(req_alloc, "out of memory encoding chat prompt"),
             error.TokenizerOverflow => .{
                 .status = .bad_request,
                 .message = "rendered messages exceed maximum token length",
@@ -791,14 +1007,170 @@ pub fn prepareChatWithClock(
             },
         } };
     };
-    const history_len = tok.historyLen(arena, &rendered_chat, prompt_tokens) catch {
-        return .{ .err = .{
-            .status = .internal_server_error,
-            .message = "out of memory encoding chat prompt",
-            .err_type = "server_error",
-        } };
+    var history_len = tok.historyLen(prep_arena, &rendered_chat, prompt_tokens) catch {
+        return .{ .err = openai.oomErrorResponse(req_alloc, "out of memory encoding chat prompt") };
     };
     const t_after_tok = clock.nowNs(io);
+
+    var prepared_media: PreparedMedia = .{};
+    var keep_media = false;
+    defer if (!keep_media) prepared_media.deinit(work_alloc);
+
+    const image_urls = rendered_chat.imageUrls();
+    if (image_urls.len > 0) {
+        if (!host.info.caps.images or !host.hasMediaRows()) {
+            return .{ .err = .{
+                .status = .bad_request,
+                .message = "loaded engine does not support image inputs (missing Caps.images or media_rows hook)",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "unsupported_capability",
+            } };
+        }
+        if (image_urls.len > media_mod.MAX_IMAGES_PER_REQUEST) {
+            return .{ .err = .{
+                .status = .bad_request,
+                .message = "too many images in request (maximum 8 images per request)",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "image_too_large",
+            } };
+        }
+
+        const placeholder_id = media_mod.findImagePlaceholderToken(
+            prompt_tokens,
+            image_urls.len,
+            tok,
+            tokLookupForMedia,
+        ) catch |err| {
+            return .{ .err = switch (err) {
+                error.MissingImagePlaceholder => .{
+                    .status = .bad_request,
+                    .message = "chat template did not emit an image placeholder token supported by this tokenizer",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                    .code = "unsupported_capability",
+                },
+                else => .{
+                    .status = .bad_request,
+                    .message = "chat template image placeholder count does not match the number of images in 'messages'",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                },
+            } };
+        };
+
+        const decoded_imgs = work_alloc.alloc(media_mod.DecodedImage, image_urls.len) catch {
+            return .{ .err = openai.oomErrorResponse(req_alloc, "out of memory preparing request media") };
+        };
+        const decoded_media = work_alloc.alloc(qe.Media, image_urls.len) catch {
+            work_alloc.free(decoded_imgs);
+            return .{ .err = openai.oomErrorResponse(req_alloc, "out of memory preparing request media") };
+        };
+        var decoded_count: usize = 0;
+        var transferred_to_prepared = false;
+        defer if (!transferred_to_prepared) {
+            for (decoded_imgs[0..decoded_count]) |*img| img.deinit(work_alloc);
+            work_alloc.free(decoded_imgs);
+            work_alloc.free(decoded_media);
+        };
+
+        var remaining_pixels: u64 = media_mod.MAX_REQUEST_PIXELS;
+        for (image_urls, 0..) |uri, idx| {
+            var mdiag: media_mod.Diagnostic = .{};
+            const img = media_mod.decodeDataUriImageWithOptionsAlloc(work_alloc, uri, .{
+                .max_remaining_pixels = remaining_pixels,
+            }, &mdiag) catch |err| {
+                const msg = if (mdiag.len > 0)
+                    (err_arena.dupe(u8, mdiag.message()) catch "invalid image payload")
+                else
+                    "invalid image payload";
+                return .{ .err = switch (err) {
+                    error.OutOfMemory => openai.oomErrorResponse(req_alloc, "out of memory decoding image"),
+                    error.UnsupportedImageUri => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "unsupported_image_uri",
+                    },
+                    error.UnsupportedImageFormat => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "unsupported_image_format",
+                    },
+                    error.ImageTooLarge => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "image_too_large",
+                    },
+                    error.InvalidImageData => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "invalid_image",
+                    },
+                } };
+            };
+            remaining_pixels -= @as(u64, img.width) * @as(u64, img.height);
+            decoded_imgs[idx] = img;
+            decoded_count = idx + 1;
+            decoded_media[idx] = .{
+                .kind = .image,
+                .at = 0,
+                .width = img.width,
+                .height = img.height,
+                .data = qe.span(u8, img.rgb),
+                .hash = img.hash64,
+            };
+        }
+
+        prompt_tokens = media_mod.expandImagePlaceholdersAlloc(
+            prep_arena,
+            prompt_tokens,
+            placeholder_id,
+            decoded_media,
+            host,
+            hostMediaRowsForMedia,
+        ) catch |err| {
+            return .{ .err = switch (err) {
+                error.OutOfMemory => openai.oomErrorResponse(req_alloc, "out of memory expanding image placeholders"),
+                error.PromptTooLong => .{
+                    .status = .bad_request,
+                    .message = "expanded image prompt exceeds maximum token length",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                    .code = "context_length_exceeded",
+                },
+                error.InvalidMediaRows => .{
+                    .status = .bad_request,
+                    .message = "loaded engine refused image dimensions (media_rows returned 0)",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                    .code = "invalid_image",
+                },
+                error.MissingImagePlaceholder, error.PlaceholderCountMismatch => .{
+                    .status = .bad_request,
+                    .message = "chat template image placeholder count does not match the number of images in 'messages'",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                },
+            } };
+        };
+        prepared_media = .{
+            .images = decoded_imgs,
+            .media = decoded_media,
+        };
+        transferred_to_prepared = true;
+        // Multimodal requests never read or fill the prefix cache in v1 (prevents 64-bit
+        // hash collision or same-sized-image prefix bleed across users).
+        history_len = 0;
+    }
 
     if (prompt_tokens.len == 0) {
         return .{ .err = .{
@@ -824,10 +1196,12 @@ pub fn prepareChatWithClock(
         .err => |e| return .{ .err = e },
     };
 
+    keep_media = true;
     return .{ .ok = .{
         .chat_req = chat_req,
         .created = created,
         .prompt_tokens = prompt_tokens,
+        .prepared_media = prepared_media,
         .history_len = history_len,
         .max_tokens = max_tokens,
         .parse_ms = diag.elapsedMsNs(t0, t_after_parse),
@@ -851,31 +1225,57 @@ pub fn handleChatCompletions(
     tracker: ?openai.InflightTracker,
     diag_ctx: openai.DiagContext,
 ) void {
-    const prepared = switch (prepareChat(io, arena, host, tok, chat_template, body, defaults)) {
+    handleChatCompletionsWithBudget(req, io, arena, gpa, null, null, host, tok, chat_template, body, defaults, tracker, diag_ctx);
+}
+
+/// Handle `POST /v1/chat/completions` with two-phase memory accounting: all prepare-phase memory
+/// (`body_owned`, `prep_arena`, and decoded `prepared_media`, all backed by `req_alloc`) is freed
+/// immediately after `ActiveGeneration.startConstrained` returns, before waiting or
+/// streaming.
+pub fn handleChatCompletionsWithBudget(
+    req: *std.http.Server.Request,
+    io: std.Io,
+    resp_arena: Allocator,
+    gpa: Allocator,
+    req_alloc: ?*request_memory.RequestAllocator,
+    body_owned: ?*std.ArrayList(u8),
+    host: *engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
+    chat_template: *const tokenizer.ChatTemplate,
+    body: []const u8,
+    defaults: qe.Sampling,
+    tracker: ?openai.InflightTracker,
+    diag_ctx: openai.DiagContext,
+) void {
+    const work_alloc = if (req_alloc) |ra| ra.allocator() else gpa;
+    var prep_arena_impl = std.heap.ArenaAllocator.init(work_alloc);
+    var prep_released = false;
+    defer if (!prep_released) prep_arena_impl.deinit();
+    const prep_arena = prep_arena_impl.allocator();
+
+    var prepared = switch (prepareChatWithBudget(io, prep_arena, resp_arena, work_alloc, req_alloc, host, tok, chat_template, body, defaults, diag.Clock.monotonic())) {
         .ok => |p| p,
         .err => |e| {
-            openai.respondError(req, arena, e);
+            openai.respondError(req, resp_arena, e);
             return;
         },
     };
-    const chat_req = prepared.chat_req;
+    var media_released = false;
+    defer if (!media_released) prepared.prepared_media.deinit(work_alloc);
+    const prep_req = prepared.chat_req;
     const created = prepared.created;
     const prompt_tokens = prepared.prompt_tokens;
     const max_tokens = prepared.max_tokens;
 
-    const think_split = reasoning.configForPrompt(arena, tok, prompt_tokens) catch {
-        openai.respondError(req, arena, .{
-            .status = .internal_server_error,
-            .message = "out of memory inspecting chat prompt tokens",
-            .err_type = "server_error",
-        });
+    const think_split = reasoning.configForPrompt(prep_arena, tok, prompt_tokens) catch {
+        openai.respondError(req, resp_arena, openai.oomErrorResponse(req_alloc, "out of memory inspecting chat prompt tokens"));
         return;
     };
 
     // Single dialect owner for this request: shared by forced tool_choice, passthrough
     // special-token selection, SSE holdback, and post-generation tool-call parsing.
     // Unknown templates resolve to `.none` so tool-call parsing stays off (plain text).
-    const active_dialect: tokenizer.ToolDialect = if (chat_req.has_tools)
+    const active_dialect: tokenizer.ToolDialect = if (prep_req.has_tools)
         chat_template.toolDialect(true)
     else
         .none;
@@ -885,12 +1285,19 @@ pub fn handleChatCompletions(
     // engine without `tool_gate`. Fail closed with 400 `unsupported_capability` whenever the active
     // chat template has no known tool-call opener, the opener cannot be encoded, or the loaded
     // engine does not advertise `Caps.tool_gate`.
+    // `no_token` when thinking is disabled or `</think>` is already closed in the prompt: the forced opener or the
+    // JSON then starts at token 0.
+    const think_end: u32 = if (think_split) |ts|
+        (if (ts.prompt_opened_think) ts.pair.close_id else qe.no_token)
+    else
+        qe.no_token;
+    const grammar: ?qe.Grammar = if (prep_req.json) |json| .{ .kind = json.kind, .text = .of(json.text), .after = think_end } else null;
     var tool_gate_val: qe.ToolGate = undefined;
     var tool_gate_ptr: ?*const qe.ToolGate = null;
-    if (chat_req.forced_tool) |ft| {
-        const tpl_src = if (active_dialect != .none) chat_template.sourceBytes(chat_req.has_tools) else null;
+    if (prep_req.forced_tool) |ft| {
+        const tpl_src = if (active_dialect != .none) chat_template.sourceBytes(prep_req.has_tools) else null;
         const src_bytes = tpl_src orelse {
-            openai.respondError(req, arena, .{
+            openai.respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "active chat template has no known tool-call opener to enforce 'tool_choice'; tool_choice=\"auto\" works",
                 .err_type = "invalid_request_error",
@@ -899,15 +1306,11 @@ pub fn handleChatCompletions(
             });
             return;
         };
-        const opener_spans = (tokenizer.forcedToolOpenerSpansAlloc(arena, src_bytes, ft) catch {
-            openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = "out of memory building forced tool opener",
-                .err_type = "server_error",
-            });
+        const opener_spans = (tokenizer.forcedToolOpenerSpansAlloc(prep_arena, src_bytes, ft) catch {
+            openai.respondError(req, resp_arena, openai.oomErrorResponse(req_alloc, "out of memory building forced tool opener"));
             return;
         }) orelse {
-            openai.respondError(req, arena, .{
+            openai.respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "active chat template has no known tool-call opener to enforce 'tool_choice'; tool_choice=\"auto\" works",
                 .err_type = "invalid_request_error",
@@ -917,7 +1320,7 @@ pub fn handleChatCompletions(
             return;
         };
         if (!host.info.caps.tool_gate) {
-            openai.respondError(req, arena, .{
+            openai.respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "loaded engine does not support decode-time 'tool_gate' required to enforce 'tool_choice'",
                 .err_type = "invalid_request_error",
@@ -927,15 +1330,11 @@ pub fn handleChatCompletions(
             return;
         }
         const rendered_opener: tokenizer.RenderedChat = .{ .spans = opener_spans };
-        const opener_ids = tok.encodeChatAlloc(arena, &rendered_opener) catch |err| {
+        const opener_ids = tok.encodeChatAlloc(prep_arena, &rendered_opener) catch |err| {
             if (err == error.OutOfMemory) {
-                openai.respondError(req, arena, .{
-                    .status = .internal_server_error,
-                    .message = "out of memory tokenizing forced tool opener",
-                    .err_type = "server_error",
-                });
+                openai.respondError(req, resp_arena, openai.oomErrorResponse(req_alloc, "out of memory tokenizing forced tool opener"));
             } else {
-                openai.respondError(req, arena, .{
+                openai.respondError(req, resp_arena, .{
                     .status = .bad_request,
                     .message = "active chat template has no known tool-call opener that could be tokenized to enforce 'tool_choice'; tool_choice=\"auto\" works",
                     .err_type = "invalid_request_error",
@@ -946,7 +1345,7 @@ pub fn handleChatCompletions(
             return;
         };
         if (opener_ids.len == 0) {
-            openai.respondError(req, arena, .{
+            openai.respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "active chat template has no known tool-call opener that tokenized to non-empty IDs to enforce 'tool_choice'; tool_choice=\"auto\" works",
                 .err_type = "invalid_request_error",
@@ -956,15 +1355,15 @@ pub fn handleChatCompletions(
             return;
         }
         if (opener_ids.len > max_tokens) {
-            const message = std.fmt.allocPrint(arena, "'max_tokens' is {d}, but the tool call that 'tool_choice' requires takes {d} tokens to open; raise max_tokens", .{ max_tokens, opener_ids.len }) catch {
-                openai.respondError(req, arena, .{
+            const message = std.fmt.allocPrint(resp_arena, "'max_tokens' is {d}, but the tool call that 'tool_choice' requires takes {d} tokens to open; raise max_tokens", .{ max_tokens, opener_ids.len }) catch {
+                openai.respondError(req, resp_arena, .{
                     .status = .internal_server_error,
                     .message = "out of memory describing the max_tokens refusal",
                     .err_type = "server_error",
                 });
                 return;
             };
-            openai.respondError(req, arena, .{
+            openai.respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = message,
                 .err_type = "invalid_request_error",
@@ -972,12 +1371,6 @@ pub fn handleChatCompletions(
             });
             return;
         }
-        // Host passes `no_token` whenever thinking is disabled or `</think>` is already closed
-        // in the prompt (`!ts.prompt_opened_think`), so the engine forces the opener at token 0.
-        const think_end: u32 = if (think_split) |ts|
-            (if (ts.prompt_opened_think) ts.pair.close_id else qe.no_token)
-        else
-            qe.no_token;
         tool_gate_val = .{
             .opener = qe.span(u32, opener_ids),
             .names = .{},
@@ -985,6 +1378,43 @@ pub fn handleChatCompletions(
         };
         tool_gate_ptr = &tool_gate_val;
     }
+
+    // Copy only the small post-submit fields into `resp_arena` so `prepared_media`, `prep_arena`,
+    // and `body_owned` can be destroyed immediately after `submit`.
+    var chat_req: ChatRequest = .{
+        .model = resp_arena.dupe(u8, prep_req.model) catch {
+            openai.respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+            return;
+        },
+        .has_tools = prep_req.has_tools,
+        .tools_json = if (active_dialect != .none and prep_req.tools_json != null)
+            (resp_arena.dupe(u8, prep_req.tools_json.?) catch {
+                openai.respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+                return;
+            })
+        else
+            null,
+        .forced_tool = if (prep_req.forced_tool) |ft| switch (ft) {
+            .any => .any,
+            .name => |n| .{ .name = resp_arena.dupe(u8, n) catch {
+                openai.respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+                return;
+            } },
+        } else null,
+        .allow_parallel_tools = prep_req.allow_parallel_tools,
+        .stream = prep_req.stream,
+        .include_usage = prep_req.include_usage,
+        .max_tokens = prep_req.max_tokens,
+        .max_tokens_field = prep_req.max_tokens_field,
+        .logprobs = prep_req.logprobs,
+        .top_logprobs = prep_req.top_logprobs,
+        .sampling = .{
+            .stops = openai.dupeStopsAlloc(resp_arena, prep_req.sampling.stops) catch {
+                openai.respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+                return;
+            },
+        },
+    };
 
     const req_logprobs: u8 = if (chat_req.logprobs) @max(chat_req.top_logprobs, 1) else 0;
     var req_diag = diag_ctx;
@@ -999,27 +1429,45 @@ pub fn handleChatCompletions(
         .template_ms = prepared.template_ms,
         .tok_ms = prepared.tok_ms,
     };
-    var gen = switch (openai.ActiveGeneration.startWithToolGate(
+    const req_cache: qe.CacheHint = if (prepared.prepared_media.media.len > 0)
+        .{ .history_len = 0, .keep = false, .cold = true }
+    else
+        .{ .history_len = prepared.history_len };
+    const start_res = openai.ActiveGeneration.startConstrained(
         io,
         gpa,
-        arena,
+        resp_arena,
         host,
         tracker,
         prompt_tokens,
         max_tokens,
-        chat_req.sampling,
+        prep_req.sampling,
         req_logprobs,
-        .{ .history_len = prepared.history_len },
+        req_cache,
         tool_gate_ptr,
+        if (grammar) |*g| g else null,
+        prepared.prepared_media.media,
         req_diag,
-    )) {
+    );
+    // Engine deep-copies prompt tokens, tool gate, grammar, and media during `submit`; release all
+    // prepare-phase memory (media buffers, parse/render/tokenize arena, and raw body) now.
+    prepared.prepared_media.deinit(work_alloc);
+    media_released = true;
+    prep_arena_impl.deinit();
+    prep_released = true;
+    if (body_owned) |b| {
+        b.deinit(work_alloc);
+        b.* = .empty;
+    }
+    var gen = switch (start_res) {
         .ok => |g| g,
         .err => |e| {
-            openai.respondError(req, arena, e);
+            openai.respondError(req, resp_arena, e);
             return;
         },
     };
     defer gen.deinit();
+    const arena = resp_arena;
 
     var id_buf: [40]u8 = undefined;
     const chat_id = std.fmt.bufPrint(&id_buf, "chatcmpl-{d}", .{gen.req_id}) catch "chatcmpl-0";
@@ -1300,4 +1748,29 @@ pub fn handleChatCompletions(
         return;
     };
     openai.respondJson(req, .ok, payload) catch {};
+}
+
+test "error-path: parseChatRequestWithWork" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var out_arena = std.heap.ArenaAllocator.init(a);
+            defer out_arena.deinit();
+            const res = try parseChatRequestWithWork(
+                a,
+                out_arena.allocator(),
+                \\{"model":"m","unknown_blob":[1,2,3],"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"tool_choice":{"type":"function","function":{"name":"f"}},"chat_template_kwargs":{"x":1},"stop":["END"]}
+            ,
+                "m",
+                1000,
+                .{},
+            );
+            try std.testing.expect(res == .ok);
+            try std.testing.expectEqualStrings("m", res.ok.model);
+            try std.testing.expect(res.ok.has_tools);
+            try std.testing.expect(res.ok.forced_tool != null);
+            try std.testing.expectEqualStrings("f", res.ok.forced_tool.?.name);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
 }
