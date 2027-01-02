@@ -331,6 +331,22 @@ class PublisherKeys(unittest.TestCase):
                 r = self.qpk(folder, "publish", "--check", refused=[says] if refused else [])
                 self.assertEqual(says in r.stderr, refused, r.stderr[-2000:])
 
+        # The message says that `qpk add` writes the key if the user trusts the publisher. Then the check passes.
+        self.publish("bob/child", self.k1)
+        self.qpk(folder, "trust", "add", "bob", self.k1.line)
+        (folder/".gitignore").write_text(".quickpack/\n")
+        (folder/"quickpack.yaml").write_text("package:\n  name: app\n  version: 0.1.0\n  kind: lib\n  license: MIT\nlibs:\n"+self.entry("bob/child"))
+        for args in (["add", "-A"], ["commit", "-qm", "without a key"]):
+            subprocess.run(["git", *IDENT, *args], cwd=folder, check=True)
+        self.assertIn("`qpk add` writes both", self.qpk(folder, "publish", "--check", refused=[says]).stderr)
+        self.qpk(folder, "add", "bob/child@^1.0.0")
+        # Every release needs these two files.
+        self.qpk(folder, "notices", "--write")
+        self.qpk(folder, "citations", "--write")
+        for args in (["add", "-A"], ["commit", "-qm", "with the key"]):
+            subprocess.run(["git", *IDENT, *args], cwd=folder, check=True)
+        self.assertIn("ok v0.1.0", self.qpk(folder, "publish", "--check").stdout)
+
     def test_add_names_the_keys_that_the_user_trusts(self):
         self.publish("bob/child", self.k1)
         folder = self.project("  x: {source: path, path: ../x}\n", schema=1)

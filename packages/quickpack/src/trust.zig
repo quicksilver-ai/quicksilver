@@ -585,7 +585,7 @@ pub fn checkReleaseSigner(
         }
     };
     if (signer) |*fp| if (holdsKey(revoked, fp)) {
-        std.debug.print("qpk: refusing the release of '{s}': it is signed with the key {s}, which you revoked ({s})\n", .{ repo_slug, fp, REVOKED_KEYS_FILE_NAME });
+        std.debug.print("qpk: refusing the release of '{s}': it is signed with the key {s}, which you revoked ({s}). Use a version that is signed with another key\n", .{ repo_slug, fp, REVOKED_KEYS_FILE_NAME });
         return error.RevokedKey;
     };
     if (lines.len == 0) return signer;

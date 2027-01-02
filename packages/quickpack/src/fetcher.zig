@@ -7119,6 +7119,9 @@ const ResolvedNode = struct {
     /// post-fetch M26 range checks — never for git/github slot identity or sharing.
     non_git_declared_version: ?[]u8 = null,
     facts: SlotFacts = .{},
+    /// How many lines of `publisher_key:` this walk had when it fetched the files. Only a later line can make it
+    /// start again, so the walks come to an end.
+    checked_lines: usize = 0,
     requirements: std.ArrayListUnmanaged(DepRequirement) = .empty,
 
     fn deinit(self: *ResolvedNode, a: Allocator) void {
@@ -8555,6 +8558,7 @@ const GraphResolver = struct {
                         options.facts = &existing.facts;
                         var signed = try installDepWithOptions(a, self.io, dep, self.active_endpoint, options);
                         defer signed.deinit(a);
+                        existing.checked_lines = need.lines.len;
                         if (!optStrEql(signed.prepared_sha256, kept_entry.prepared_sha256)) {
                             std.debug.print(
                                 "qpk: '{s}' in '{s}' needs the signed release, which holds other files than the installed package at commit {s}\n",
@@ -8573,7 +8577,12 @@ const GraphResolver = struct {
                     .yes => {},
                     .not_signed => {
                         // The lines stay for the next walk. A slot without one needs the key that qpk knows.
-                        if (need.lines.len > 0) self.start_over = true else try self.requireSignedSlot(slot_key_hex, bound.tag orelse return FetchError.UnboundEdge);
+                        if (need.lines.len == 0) return self.requireSignedSlot(slot_key_hex, bound.tag orelse return FetchError.UnboundEdge);
+                        if (need.lines.len <= existing.checked_lines) {
+                            trust.printRefusedSigner(publisherSlug(dep) orelse dep.name, null, need.lines);
+                            return FetchError.InvalidReleaseSignature;
+                        }
+                        self.start_over = true;
                         return;
                     },
                     .other_key => {
@@ -8956,6 +8965,7 @@ const GraphResolver = struct {
                 .consumer_build = self.buildCommandFor(dep, null) != null,
                 .non_git_declared_version = non_git_ver,
                 .facts = facts,
+                .checked_lines = need.lines.len,
             };
         };
         non_git_ver = null;

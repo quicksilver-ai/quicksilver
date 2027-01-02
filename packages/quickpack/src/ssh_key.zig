@@ -44,7 +44,7 @@ pub fn isSupportedSshKeyType(kt: []const u8) bool {
         std.mem.eql(u8, kt, "sk-ecdsa-sha2-nistp256@openssh.com");
 }
 
-pub fn isBase64Blob(s:[]const u8) bool {
+pub fn isBase64Blob(s: []const u8) bool {
     if (s.len < 16 or s.len > 16384) return false;
     for (s) |c| {
         const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '+' or c == '/' or c == '=';
