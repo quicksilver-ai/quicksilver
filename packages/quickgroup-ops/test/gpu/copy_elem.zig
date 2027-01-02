@@ -5153,6 +5153,8 @@ test "gpu: #504 ops.gelu & ops.geluApprox 0-ULP parity (all 12 declared kernels,
     // Remaining 8 declared kernels (f16 & f32, both v=128 and vn=65536, exact & approx),
     // verified 0-ULP against independent SHA-256 goldens captured from upstream PyPI `mlx==0.33.0`
     // (`mlx.nn.gelu` and `mlx.nn.gelu_approx`, both `@partial(mx.compile, shapeless=True)`).
+    // Capture script & pinned wheel hashes: `scripts/abi/capture-gelu-goldens.py`
+    // (`python3 scripts/abi/capture-gelu-goldens.py --verify` in an upstream `mlx==0.33.0` venv).
     // Eager `.mlx_stock` is also cross-checked 0-ULP where eager and compiled agree bit-for-bit
     // (`f16` `gelu_approx` and `f32` `gelu`; see mlx_compat.zig).
     {
