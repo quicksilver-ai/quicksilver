@@ -31,6 +31,7 @@ const Completer = completion.Completer;
 const monotonicNs = completion.monotonicNs;
 
 comptime {
+    _ = hsa;
     _ = kfd_pm4;
     _ = completion;
 }
