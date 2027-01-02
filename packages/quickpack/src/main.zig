@@ -237,20 +237,92 @@ fn reportBadSpec(command: []const u8, spec: []const u8, err: anyerror) void {
     }
 }
 
+/// The words of `qpk add` that make its entry, and so the build that it asks for. `qpk approve <spec>` takes
+/// them too, so that it approves that build (#2090).
+const EntryWords = struct {
+    name: ?[]const u8 = null,
+    kind: ?manifest.DepKind = null,
+    subdir: ?[]const u8 = null,
+    version: ?[]const u8 = null,
+    sha256: ?[]const u8 = null,
+    build: ?[]const u8 = null,
+
+    fn of(command: []const u8, parsed: *const cli_args.Parsed) error{InvalidKind}!EntryWords {
+        return .{
+            .name = parsed.get("--name"),
+            .kind = if (parsed.get("--kind")) |k| try kindOf(command, k) else null,
+            .subdir = parsed.get("--subdir"),
+            .version = parsed.get("--version"),
+            .sha256 = parsed.get("--sha256"),
+            .build = parsed.get("--build"),
+        };
+    }
+
+    /// The words that change an entry, beside its name.
+    fn changeEntry(self: EntryWords) bool {
+        return self.kind != null or self.subdir != null or self.version != null or self.sha256 != null or self.build != null;
+    }
+
+    /// The entry of `spec` with these words. `shown` is the spec as the user wrote it.
+    fn depOf(self: EntryWords, ctx: *const Ctx, command: []const u8, spec: package_arg.Spec, shown: []const u8) !manifest.DepSpec {
+        const allocator = ctx.gpa;
+        if (self.subdir) |sd| {
+            if (!manifest.isSafeSubdir(sd)) {
+                std.debug.print("qpk {s}: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{ command, sd });
+                return error.InvalidSubdir;
+            }
+        }
+        var dep = package_arg.parseSpec(allocator, spec, self.name, self.kind, self.subdir) catch |err| {
+            reportBadSpec(command, shown, err);
+            return err;
+        };
+        errdefer dep.deinit(allocator);
+        if (self.version) |ver| {
+            if (spec.short) |entry| {
+                if (entry.release_range == null) {
+                    std.debug.print("qpk {s}: '{s}' has no versions of its own: this qpk takes it at the commit that fits; leave out --version\n", .{ command, entry.short_name });
+                    return error.ConflictingRevision;
+                }
+                // The range comes from the table of this qpk, not from the user.
+                if (dep.version) |range| allocator.free(range);
+                dep.version = null;
+            }
+            manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
+                if (err == error.ConflictingRevision) {
+                    std.debug.print("qpk {s}: cannot specify both explicit revision/version and --version '{s}'\n", .{ command, ver });
+                } else if (err == error.InvalidVersion) {
+                    std.debug.print("qpk {s}: invalid --version SemVer range '{s}'\n", .{ command, ver });
+                }
+                return err;
+            };
+        }
+        if (self.sha256) |h| {
+            const dup = try allocator.dupe(u8, h);
+            if (dep.sha256) |old| allocator.free(old);
+            dep.sha256 = dup;
+        }
+        if (self.build) |bc| {
+            const parsed_b = try manifest.BuildSpec.fromShellAlloc(allocator, bc);
+            if (dep.build_cmd) |*old| old.deinit(allocator);
+            dep.build_cmd = parsed_b;
+        }
+        return dep;
+    }
+};
+
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const spec_str = parsed.positional(0).?;
-    const explicit_name = parsed.get("--name");
-    const explicit_kind: ?manifest.DepKind = if (parsed.get("--kind")) |k|
-        try kindOf("add", k)
-    else
-        null;
-    const explicit_subdir = parsed.get("--subdir");
-    const explicit_version = parsed.get("--version");
-    const explicit_sha = parsed.get("--sha256");
-    const explicit_build = parsed.get("--build");
+    const words = try EntryWords.of("add", parsed);
+    const explicit_name = words.name;
+    const explicit_kind = words.kind;
+    const explicit_subdir = words.subdir;
+    const explicit_version = words.version;
+    const explicit_build = words.build;
     const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const from_source = parsed.has("--from-source");
     const no_install = parsed.has("--no-install");
 
     var publishers = try CliPublishers.init(ctx, parsed);
@@ -269,12 +341,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         .unknown => {
             var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.invocation()));
             defer lf.deinit();
-            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null, if (explicit_version == null and explicit_subdir == null) &publishers.known else null);
+            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null, if (explicit_version == null and explicit_subdir == null and !from_source) &publishers.known else null);
         },
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
             defer allocator.free(pin);
-            const changes_entry = explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null;
+            const changes_entry = words.changeEntry();
             std.debug.print(
                 "qpk add: {s} '{s}', already declared as {s}; to replace it, run {f} first, or {f} with the full package spec\n",
                 .{ if (changes_entry) "will not change" else "keeping", name, pin, process_scope.here(&.{.{ .id = .remove, .args = &.{name} }}), process_scope.here(&.{.{ .id = .add }}) },
@@ -284,6 +356,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             return runInstallWithGen(ctx, &gen, &m, null, .{
                 .mode = .install,
                 .explicit_ep = explicit_ep,
+                .explicit_dev = explicit_dev,
+                .from_source = from_source,
                 .no_modify_path = parsed.has("--no-modify-path"),
                 .publishers = &publishers.known,
                 .allow_tty_trust_prompt = true,
@@ -305,47 +379,9 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
-    if (explicit_subdir) |sd| {
-        if (!manifest.isSafeSubdir(sd)) {
-            std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
-            return error.InvalidSubdir;
-        }
-    }
-    var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
-        reportBadSpec("add", spec_str, err);
-        return err;
-    };
+    var dep = try words.depOf(ctx, "add", spec, spec_str);
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
-    if (explicit_version) |ver| {
-        if (spec.short) |entry| {
-            if (entry.release_range == null) {
-                std.debug.print("qpk add: '{s}' has no versions of its own: this qpk takes it at the commit that fits; leave out --version\n", .{entry.short_name});
-                return error.ConflictingRevision;
-            }
-            // The range comes from the table of this qpk, not from the user.
-            if (dep.version) |range| allocator.free(range);
-            dep.version = null;
-        }
-        manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
-            if (err == error.ConflictingRevision) {
-                std.debug.print("qpk add: cannot specify both explicit revision/version and --version '{s}'\n", .{ver});
-            } else if (err == error.InvalidVersion) {
-                std.debug.print("qpk add: invalid --version SemVer range '{s}'\n", .{ver});
-            }
-            return err;
-        };
-    }
-    if (explicit_sha) |h| {
-        const dup = try allocator.dupe(u8, h);
-        if (dep.sha256) |old| allocator.free(old);
-        dep.sha256 = dup;
-    }
-    if (explicit_build) |bc| {
-        const parsed_b = try manifest.BuildSpec.fromShellAlloc(allocator, bc);
-        if (dep.build_cmd) |*old| old.deinit(allocator);
-        dep.build_cmd = parsed_b;
-    }
 
     // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
     {
@@ -360,6 +396,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         if (!in_table) applyDeclaredKind(ctx, &gen, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
+            .explicit_dev = explicit_dev,
+            .from_source = from_source,
             .publishers = &publishers.known,
         }) catch |err| {
             if (no_install) std.debug.print(
@@ -393,6 +431,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         try runInstallWithGen(ctx, &gen, &m, proposed, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
+            .explicit_dev = explicit_dev,
+            .from_source = from_source,
             .no_modify_path = parsed.has("--no-modify-path"),
             .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
@@ -761,6 +801,8 @@ const InstallOptions = struct {
     rebuild: bool = false,
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
+    /// For `qpk approve <spec>`: the words of the `qpk add` whose build it approves.
+    entry: EntryWords = .{},
     source_spec: ?[]const u8 = null,
     /// The new packages whose address the registry gave.
     registry_names: []const []const u8 = &.{},
@@ -858,21 +900,27 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
+    // The words of `qpk add` make a new entry, so they come only with the address of a package.
+    const words = try EntryWords.of("approve", parsed);
     const arg = parsed.positional(0) orelse {
         if (is_update) {
             std.debug.print("qpk approve: --update needs the name of a dependency\n", .{});
             return error.InvalidArgs;
         }
+        if (words.name != null or words.changeEntry()) return refuseEntryWords();
         return runInstall(ctx, .{
             .mode = .install,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
+            .from_source = parsed.has("--from-source"),
+            .local_only = parsed.has("--local"),
             .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
             .request = .{ .name = "", .include_transitive = true },
         });
     };
     if (is_update) {
+        if (words.name != null or words.changeEntry()) return refuseEntryWords();
         for (names) |name| if (!manifest.isSafeName(name)) {
             std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{name});
             return error.InvalidArgs;
@@ -881,6 +929,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             .mode = .update,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
+            .from_source = parsed.has("--from-source"),
+            .local_only = parsed.has("--local"),
             .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
             .request = .{ .name = arg, .include_transitive = names.len > 1 },
@@ -896,16 +946,26 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     defer gen.deinit();
     var m = try parseManifestFromGen(ctx.gpa, &gen);
     defer m.deinit();
-    const is_spec = package_arg.resolve(&m, arg) == .spec;
+    // With `--name`, as in `qpk add`, the address makes an entry of that name.
+    const is_spec = package_arg.resolve(if (words.name == null) &m else null, arg) == .spec;
+    if (!is_spec and (words.name != null or words.changeEntry())) return refuseEntryWords();
     return runInstallWithGen(ctx, &gen, &m, null, .{
         .mode = if (is_spec) .resolve_add else .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
+        .from_source = parsed.has("--from-source"),
+        .local_only = parsed.has("--local"),
         .publishers = &publishers.known,
         .allow_tty_trust_prompt = true,
         .request = if (is_spec) .{ .name = "", .include_transitive = true } else .{ .name = arg },
         .positionals = if (is_spec) &.{arg} else &.{},
+        .entry = words,
     });
+}
+
+fn refuseEntryWords() error{InvalidArgs} {
+    std.debug.print("qpk approve: --name, --kind, --subdir, --version, --sha256 and --build make the entry that add writes; give them with the address of one package\n", .{});
+    return error.InvalidArgs;
 }
 
 fn runInstall(ctx: *Ctx, opts: InstallOptions) !void {
@@ -1037,13 +1097,10 @@ fn runInstallWithGen(
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
-            var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
-                reportBadSpec("install", if (spec.short) |entry| entry.short_name else spec.text, err);
-                return err;
-            };
+            var dep = try opts.entry.depOf(ctx, if (request != null) "approve" else "install", spec, if (spec.short) |entry| entry.short_name else spec.text);
             errdefer dep.deinit(allocator);
             // The kind of a short name is in its table.
-            if (spec.short == null) {
+            if (spec.short == null and opts.entry.kind == null) {
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
                 try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
@@ -1074,7 +1131,7 @@ fn runInstallWithGen(
             if (request == null) if (try manifest_edit.replacedAlloc(replaced_arena.allocator(), m, &dep)) |was| {
                 try replaced.append(replaced_arena.allocator(), .{ try replaced_arena.allocator().dupe(u8, dep.name), was });
             };
-            try manifest_edit.putDep(allocator, m, &dep, false);
+            try manifest_edit.putDep(allocator, m, &dep, opts.entry.build != null);
         }
         if (request == null) {
             inline_proposed = try manifest_edit.proposeAlloc(allocator, gen, m);
@@ -5732,34 +5789,6 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
-/// What a printed command repeats of this command line (#2090). A relative `--device` file is printed as
-/// the absolute path that this run reads.
-fn invocationOf(a: std.mem.Allocator, parsed: *const cli_args.Parsed, scope: command_text.Scope) !command_text.Invocation {
-    var carried: std.ArrayList(command_text.Carried) = .empty;
-    const cwd = try home_env_mod.currentFolder(a);
-    for (parsed.flags.items) |entry| {
-        const carries = for (parsed.spec.flags) |flag| {
-            if (std.mem.eql(u8, flag.name, entry.name)) break flag.carry;
-        } else false;
-        if (!carries) continue;
-        const raw = entry.value orelse {
-            try carried.append(a, .{ .flag = entry.name });
-            continue;
-        };
-        const device = std.mem.eql(u8, entry.name, "--device") and declaration.looksLikeDevicePath(std.mem.trim(u8, raw, " \t\r\n"));
-        const value = if (device) try declaration.lexicalAbsPath(a, cwd, std.mem.trim(u8, raw, " \t\r\n")) else try a.dupe(u8, raw);
-        try carried.append(a, .{ .flag = entry.name, .value = value });
-    }
-    return .{
-        .scope = scope,
-        .carried = carried.items,
-        .reads_only = switch (parsed.spec.id) {
-            .licenses, .notices, .citations, .scan, .verify, .publish => true,
-            else => false,
-        },
-    };
-}
-
 /// Refuses an address with a login on the command line or in a variable of qpk, before any other code can
 /// show it. The words after `--` are for a script, and a word with a space is a command, not an address.
 fn refuseLogins(raw_args: []const []const u8, cli_env: CliEnv) error{AddressHoldsLogin}!void {
@@ -5848,7 +5877,7 @@ fn run(init: std.process.Init, invocation_memory: std.mem.Allocator, command: *?
         }
         const gdir_owned = try enterGlobalProjectIfRequested(&ctx, &parsed, &rewritten_specs);
         defer if (gdir_owned) |g| gpa.free(g);
-        try process_scope.setProcessScope(try invocationOf(invocation_memory, &parsed, .of(gdir_owned != null, null)));
+        try process_scope.setProcessScope(try process_scope.invocationOf(invocation_memory, &parsed, .of(gdir_owned != null, null)));
         return runCommand(&ctx, &parsed);
     }
 

@@ -272,17 +272,28 @@ fn find(id: cli_args.CommandId) Found {
 /// that the shell would read as more than a letter, outside quotes, is an error.
 fn shellWords(a: std.mem.Allocator, line: []const u8) ![]const []const u8 {
     var words: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (words.items) |done| a.free(done);
+        words.deinit(a);
+    }
     var word: std.ArrayList(u8) = .empty;
+    defer word.deinit(a);
     var in_word = false;
     var i: usize = 0;
-    while (i < line.len) {
-        const c = line[i];
-        if (c == ' ') {
-            if (in_word) try words.append(a, try word.toOwnedSlice(a));
+    while (i <= line.len) {
+        if (i == line.len or line[i] == ' ') {
+            if (in_word) {
+                const done = try word.toOwnedSlice(a);
+                words.append(a, done) catch |err| {
+                    a.free(done);
+                    return err;
+                };
+            }
             in_word = false;
             i += 1;
             continue;
         }
+        const c = line[i];
         in_word = true;
         switch (c) {
             '\'' => {
@@ -302,8 +313,24 @@ fn shellWords(a: std.mem.Allocator, line: []const u8) ![]const []const u8 {
             },
         }
     }
-    if (in_word) try words.append(a, try word.toOwnedSlice(a));
     return words.toOwnedSlice(a);
+}
+
+test "error-path: shellWords" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(gate: std.mem.Allocator) !void {
+            const words = try shellWords(gate, "qpk 'a b'\\' c");
+            defer {
+                for (words) |one| gate.free(one);
+                gate.free(words);
+            }
+            try std.testing.expectEqual(@as(usize, 3), words.len);
+            try std.testing.expectEqualStrings("a b'", words[1]);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 3);
+    try std.testing.expectError(error.UnquotedShellCharacter, shellWords(std.testing.allocator, "qpk a>b"));
 }
 
 /// The parser reads the text of the command back: the same command, positionals and flag, and `-g` if
