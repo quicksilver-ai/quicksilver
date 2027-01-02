@@ -649,6 +649,8 @@ pub const VTable = struct {
     bufferWrapHostNoCopy: *const fn (dev: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) Error!*anyopaque,
     bufferRetain: *const fn (buf: *anyopaque) ?*anyopaque,
     bufferRelease: *const fn (buf: *anyopaque) void,
+    /// Both copies return when they are done. `CommandBufferExecutionFailed` means that the copy may still run; the buffer
+    /// then stays reserved for ever and its context is lost. So call them through `Buffer`, which does that.
     copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void,
     copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void,
 

@@ -103,7 +103,7 @@ pub const Arena = struct {
     /// Returns `Error.CommandBufferExecutionFailed` if the owning `HoldContext` was permanently
     /// lost while `gpu_holds > 0`; recreate the `Context` to recover.
     pub fn restore(self: *Arena, m: ArenaMark) Error!void {
-        if (self.core) |c| try c.hold.waitForReuse();
+        try self.waitForReuse();
         std.debug.assert(m.offset <= self.offset);
         self.offset = m.offset;
     }
@@ -112,8 +112,15 @@ pub const Arena = struct {
     /// Returns `Error.CommandBufferExecutionFailed` if the owning `HoldContext` was permanently
     /// lost while `gpu_holds > 0`; recreate the `Context` to recover.
     pub fn reset(self: *Arena) Error!void {
-        if (self.core) |c| try c.hold.waitForReuse();
+        try self.waitForReuse();
         self.offset = 0;
+    }
+
+    /// Command buffers hold the arena. Work that takes only `buf`, like `Buffer.copyFromHost`, holds the buffer (#2488).
+    fn waitForReuse(self: *const Arena) Error!void {
+        const c = self.core orelse return;
+        try c.hold.waitForReuse();
+        if (c.buf.ownerHold()) |h| try h.waitForReuse();
     }
 
     pub fn allocBytes(self: *Arena, nbytes: usize) Error!struct { byte_offset: usize, host_ptr: ?[*]u8 } {

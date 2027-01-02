@@ -753,7 +753,7 @@ const Stream = struct {
         try s.d.failIfLost();
         const sig = try s.acquireCopySignalLocked();
         if (s.d.rt.hsa_amd_memory_async_copy(dst, dst_agent, src, src_agent, len, 0, null, sig) != .success) {
-            return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy failed", .{});
+            return hsa.fail(Error.CommandBufferCommitFailed, "hsa_amd_memory_async_copy failed", .{});
         }
         if (!waitSignalWithDeadline(s.d, sig, monotonicNs(), .blocked)) {
             s.d.markLost();

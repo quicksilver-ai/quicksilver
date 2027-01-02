@@ -8920,13 +8920,14 @@ pub fn mlx_array_new_data(
             };
             defer ac.release();
             const ctx = ac.ctx;
-            const dst_len: usize = switch (box.storage) {
-                .pooled_buf => |entry| entry.pb.buf.len,
-                .standalone_buf => |entry| entry.buf.len,
-                .arena_ref, .borrowed => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
-                else => 0,
+            const dst: ?ext.Buffer = switch (box.storage) {
+                .pooled_buf => |entry| entry.pb.buf,
+                .standalone_buf => |entry| entry.buf,
+                .arena_ref, .borrowed => if (tls_session) |sess| if (sess.arena) |ar| ar.buf else null else null,
+                else => null,
             };
-            ctx.dev.vt.copyH2D(ctx.queue.raw, box._tensor_raw.mtlBuf().?, null, dst_len, box._tensor_raw.byteOffset(), src_bytes[0..nb]) catch |err_val| {
+            const copied: ext.Error!void = if (dst) |buf| buf.copyFromHost(ctx.queue, box._tensor_raw.byteOffset(), src_bytes[0..nb]) else ext.Error.InvalidShape;
+            copied catch |err_val| {
                 box.release();
                 _ = failOpErr("mlx_array_new_data", err_val, &.{});
                 return .{ .ctx = null };

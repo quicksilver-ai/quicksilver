@@ -522,14 +522,22 @@ pub const Buffer = struct {
     /// Wait for the commands that use the buffer first: only CUDA runs the copy after commands committed before it.
     pub fn copyFromHost(self: Buffer, stream: device.Stream, dst_offset: usize, src: []const u8) Error!void {
         if (stream.vt != self.vt) return Error.UnsupportedOperation;
-        return self.vt.copyH2D(stream.raw, self.raw, self.ptr, self.len, dst_offset, src);
+        self.vt.copyH2D(stream.raw, self.raw, self.ptr, self.len, dst_offset, src) catch |err| return self.copyFailed(err);
     }
 
     /// Portable device-to-host copy (direct memcpy on unified memory; DMA copy on CUDA/HIP discrete VRAM).
     /// Wait for the commands that write the buffer first, as for `copyFromHost`.
     pub fn copyToHost(self: Buffer, stream: device.Stream, dst: []u8, src_offset: usize) Error!void {
         if (stream.vt != self.vt) return Error.UnsupportedOperation;
-        return self.vt.copyD2H(stream.raw, dst, self.raw, self.ptr, self.len, src_offset);
+        self.vt.copyD2H(stream.raw, dst, self.raw, self.ptr, self.len, src_offset) catch |err| return self.copyFailed(err);
+    }
+
+    /// The copy may still run if the backend could not wait for its end, so nobody may use the buffer again (#2488).
+    fn copyFailed(self: Buffer, err: Error) Error {
+        if (err == Error.CommandBufferExecutionFailed) {
+            if (self.ownerHold()) |h| h.abandon();
+        }
+        return err;
     }
 
     pub fn asTensor(self: Buffer, dims: []const i32, dtype: DType) Error!Tensor {
