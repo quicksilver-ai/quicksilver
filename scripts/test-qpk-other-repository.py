@@ -5,7 +5,7 @@
 `qpk publish --check` looks at a package inside our repository, where its neighbours are always there. Here
 each library comes from a local release that a test key signs, with the files of the last commit and no
 ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`. The
-builds have no network.
+builds have no network. If the package says how an install builds it, qpk must do that.
 A package whose ranges also allow older public versions of our libraries is built a second time, with the
 lowest ones: if it needs something newer, its range must say so.
 Usage: test-qpk-other-repository.py [--all | package ...]
@@ -138,8 +138,11 @@ class Package:
         self.repository: "tuple[str, str] | None" = None
         # How a project asks for it. qpk gives a package with `standalone: false` only as source.
         self.entry = f"    repo: {SLUG}\n    subdir: {folder}\n    version: \"^{self.version}\"\n"
+        # Whether an install builds it.
+        self.is_built = re.search(r"^entrypoints:\n(?:(?: .*)?\n)*?    build: ", text, re.M) is not None
         if fields.get("standalone") == "false":
             self.entry += "    source_only: true\n"
+            self.is_built = False
 
 
 def zon(name: str, dependencies: str) -> str:
@@ -188,7 +191,7 @@ def packages_at_the_top(h, work: Path, qsyaml: Package) -> list[Package]:
     for how, line in (("as source", "source_only: true"), ("built by qpk", 'build: "zig build && rm -rf zig-out .zig-cache"')):
         p = Package(manifest, "")
         p.label, p.repository = f"a package at the top of its repository, {how}", ("acme/top", str(folder))
-        p.entry = f"    repo: acme/top\n    rev: {commit}\n    {line}\n"
+        p.entry, p.is_built = f"    repo: acme/top\n    rev: {commit}\n    {line}\n", "build:" in line
         found.append(p)
     return found
 
@@ -352,13 +355,18 @@ def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Pa
         slug, folder = p.repository
         env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1=f"url.file://{folder}.insteadOf", GIT_CONFIG_VALUE_1=f"https://github.com/{slug}.git")
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
-    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install", "--offline"), ("install", "--frozen"))]
+    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
+    if p.is_built:
+        # Only a plain install after `qpk lock` builds. From then on the lock says so, and the second build needs no network.
+        steps += [[qpk, "clean"], [qpk, "install", "--offline", *endpoint]]
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
-        builds = cmd[0] == "zig" or "--offline" in cmd
-        r = subprocess.run([*(offline if builds else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
-        if r.returncode == 0:
-            continue
+        alone = cmd[0] == "zig" or "--offline" in cmd
+        r = subprocess.run([*(offline if alone else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
         text = (r.stdout + r.stderr).strip()
+        if r.returncode == 0:
+            if p.is_built and cmd[1:2] == ["install"] and "--frozen" not in cmd and f"qpk: building '{p.name}'" not in text:
+                return False, f"FAIL: {p.label}: qpk {' '.join(cmd[1:])} did not build it"
+            continue
         known = BROKEN.get(p.name)
         if known and cmd[0] == "zig" and known in text:
             return True, f"KNOWN: {p.name} does not build in another repository yet: {known}"

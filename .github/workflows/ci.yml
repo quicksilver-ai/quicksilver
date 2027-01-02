@@ -677,11 +677,11 @@ jobs:
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
 
       - name: A project in another repository builds each package
-        timeout-minutes: 15
+        timeout-minutes: 45
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
-        run: scripts/ci/run-test scripts/test-qpk-other-repository.py
+        run: scripts/ci/run-test scripts/test-qpk-other-repository.py --all
 
       - name: Heavy macOS `.dylib` Quickpack suites (push or full-scope PR; full Linux suites run on every PR)
         timeout-minutes: 15
@@ -1076,7 +1076,7 @@ jobs:
           scripts/ci/run-test scripts/test-qpk-own-archives.sh
           # Ubuntu 24.04 refuses `unshare` without root, and the next test takes the network away from builds.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          scripts/ci/run-test scripts/test-qpk-other-repository.py
+          scripts/ci/run-test scripts/test-qpk-other-repository.py --all
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:quickpack-release-linux --event "${{ github.event_name }}"
