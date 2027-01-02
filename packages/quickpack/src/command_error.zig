@@ -209,6 +209,12 @@ const rows = [_]Row{
         .tip = "take it back from version control, or move it away and lock again",
     },
     .{
+        // The lock on the disk is good, and to lock again gives the same one.
+        .names = &.{"LockNotReadBack"},
+        .what = "qpk made a quickpack.lock that it cannot read itself, so it did not write it",
+        .tip = "report it as an error in qpk; if a package is named above, another version of it may work until then",
+    },
+    .{
         .names = &.{"UnsupportedDigestAlgorithm"},
         .what = "a digest has a form that this qpk does not know",
         .tip = "a newer qpk may have written it; update qpk",
@@ -481,6 +487,12 @@ const rows = [_]Row{
         .names = &.{"InvalidAllowedSigners"},
         .what = "the file with the publishers that you trust is not valid",
         .tip = "correct it, or remove it and add the publishers again",
+    },
+    .{
+        .names = &.{"AllowedSignersFull"},
+        .what = "the file with the publishers that you trust has no room for another key",
+        .next = &.{.{ .id = .trust_list }},
+        .tip = "then remove a publisher that you do not need",
     },
     .{
         .names = &.{ "InvalidPublisherName", "InvalidTrustOverride", "OfficialPublisherReserved", "TrustedKeyNotFound" },
@@ -796,6 +808,14 @@ test "command_error: the message names the command, the reason and the error" {
         "qpk: the command cannot be used in this way\n  If no line above says what to do: run `qpk help`\nerror: InvalidArgs\n",
         "{f}",
         .{Message{ .command = null, .name = "InvalidArgs", .row = findRow("InvalidArgs").? }},
+    );
+    // The advice does not touch the good lock on the disk, and does not ask to lock again (#2362).
+    try std.testing.expectFmt(
+        "qpk lock: qpk made a quickpack.lock that it cannot read itself, so it did not write it\n" ++
+            "  If no line above says what to do: report it as an error in qpk; if a package is named above, another version of it may work until then\n" ++
+            "error: LockNotReadBack\n",
+        "{f}",
+        .{Message{ .command = .lock, .name = "LockNotReadBack", .row = findRow("LockNotReadBack").? }},
     );
     try std.testing.expectEqual(@as(u8, 2), findRow("UnknownTargetTriple").?.exit_code);
 }

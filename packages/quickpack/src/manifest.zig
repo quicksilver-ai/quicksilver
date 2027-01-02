@@ -2441,22 +2441,24 @@ pub const Manifest = struct {
     pub fn fileTextAlloc(self: *const Manifest, allocator: Allocator) ![]u8 {
         const text = try self.serializeFor(allocator, .file, true);
         errdefer allocator.free(text);
-        var back = parseFromYaml(allocator, text) catch |err| {
+        const problem = try readBackProblemAlloc(allocator, text, .file) orelse return text;
+        defer allocator.free(problem);
+        std.debug.print("qpk: nothing changed: the new {s} would not {s}\n", .{ MANIFEST_FILE, problem });
+        return error.ManifestNotReadBack;
+    }
+
+    /// Null if the reader for `use` reads `text` back as the same manifest. Else what it would not do.
+    fn readBackProblemAlloc(a: Allocator, text: []const u8, use: TextUse) !?[]u8 {
+        const read = if (use == .generated) parseGenerated(a, text) else parseFromYaml(a, text);
+        var back = read catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s})\n", .{ MANIFEST_FILE, @errorName(err) });
-            return error.ManifestNotReadBack;
+            return try std.fmt.allocPrint(a, "be readable ({s})", .{@errorName(err)});
         };
         defer back.deinit();
-        const again = try back.serializeFor(allocator, .file, true);
-        defer allocator.free(again);
-        if (std.mem.eql(u8, text, again)) return text;
-        var want = std.mem.splitScalar(u8, text, '\n');
-        var got = std.mem.splitScalar(u8, again, '\n');
-        const line = while (want.next()) |line| {
-            if (!std.mem.eql(u8, line, got.next() orelse "")) break line;
-        } else "";
-        std.debug.print("qpk: nothing changed: the new {s} would not mean the same (at '{f}')\n", .{ MANIFEST_FILE, ScreenText{ .text = std.mem.trim(u8, line, " ") } });
-        return error.ManifestNotReadBack;
+        const again = try back.serializeFor(a, use, true);
+        defer a.free(again);
+        if (std.mem.eql(u8, text, again)) return null;
+        return try std.fmt.allocPrint(a, "mean the same (at '{f}')", .{ScreenText{ .text = firstOtherLine(text, again) }});
     }
 
     /// The project text that a lock's resolution digest covers. A package field that does not
@@ -2773,6 +2775,29 @@ pub const Manifest = struct {
         }
 
         return aw.toOwnedSlice();
+    }
+};
+
+/// The first line of `text` that `again` does not have in the same place, for a message.
+fn firstOtherLine(text: []const u8, again: []const u8) []const u8 {
+    var want = std.mem.splitScalar(u8, text, '\n');
+    var got = std.mem.splitScalar(u8, again, '\n');
+    while (want.next()) |line| {
+        if (!std.mem.eql(u8, line, got.next() orelse "")) return std.mem.trim(u8, line, " ");
+    }
+    return "";
+}
+
+/// The check of `fsopen.replaceVerifiedFile` for text from `Manifest.serialize`, which the reader of
+/// `ADAPTED_MANIFEST_FILE` must read back as the same manifest.
+pub const GeneratedCheck = struct {
+    package: []const u8,
+
+    pub fn verify(self: GeneratedCheck, a: Allocator, text: []const u8) !void {
+        const problem = try Manifest.readBackProblemAlloc(a, text, .generated) orelse return;
+        defer a.free(problem);
+        std.debug.print("qpk: the manifest that qpk makes for '{s}' would not {s}; correct its `adapter:` entry, or what it and the packages in its folder ask for\n", .{ self.package, problem });
+        return error.ManifestNotReadBack;
     }
 };
 
@@ -5843,6 +5868,26 @@ pub const Lockfile = struct {
         return aw.toOwnedSlice();
     }
 
+    /// The text that a command writes into `quickpack.lock`. A command gets it before it changes the
+    /// installed files. `LockNotReadBack`: qpk cannot write the lock, or not read it back as the same one.
+    /// That is never `InvalidLockfile`, whose advice is about the file on the disk, and that file is good.
+    pub fn fileTextAlloc(self: *const Lockfile, allocator: Allocator) ![]u8 {
+        const text = self.serialize(allocator) catch |err| return if (err == error.InvalidLockfile) error.LockNotReadBack else err;
+        errdefer allocator.free(text);
+        var where: LockDiagnostic = .{ .scope = null };
+        var back = decodeForReaderPolicy(allocator, text, false, &where) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("qpk: {s} is not changed: the new one would not be readable (package '{f}': {s})\n", .{ LOCK_FILE, ScreenText{ .text = where.package() orelse "unknown" }, @errorName(err) });
+            return error.LockNotReadBack;
+        };
+        defer back.deinit();
+        const again = try back.serialize(allocator);
+        defer allocator.free(again);
+        if (std.mem.eql(u8, text, again)) return text;
+        std.debug.print("qpk: {s} is not changed: the new one would not mean the same (at '{f}')\n", .{ LOCK_FILE, ScreenText{ .text = firstOtherLine(text, again) } });
+        return error.LockNotReadBack;
+    }
+
     pub fn generateNotices(
         self: *const Lockfile,
         allocator: Allocator,
@@ -6126,6 +6171,34 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
     }
 }
 
+test "error-path: Lockfile.fileTextAlloc" {
+    const text = "version: 5\nsections:\n  cpu/linux/x86_64:\n    backend: cpu\n    os: linux\n    arch: x86_64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+        "      demo:\n        kind: libs\n        install_path: .quickpack/libs/demo\n        base_identity_sha256: \"" ++ test_oom_base_id ++ "\"\n        prepared_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n" ++
+        "        source: github\n        resolved: \"git+https://github.com/acme/demo.git\"\n        commit: 0123456789abcdef0123456789abcdef01234567\n        tag: v1.0.0\n        edges:\n          - from: \"root:app\"\n            want: head\n";
+    const gpa = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(gpa, text);
+    defer lf.deinit();
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, one: *const Lockfile) !void {
+            a.free(try Lockfile.fileTextAlloc(one, a));
+        }
+    }.body, .{&lf});
+    try std.testing.expect(runs >= 2);
+
+    // Tags that the writer takes and the reader refuses (#2362).
+    const long: [257]u8 = @splat('v');
+    for ([_][]const u8{ &long, "v1 0" }) |tag| {
+        try setOptDup(gpa, &lf.sections.items[0].entries.items[0].tag, tag);
+        gpa.free(try lf.serialize(gpa));
+        try std.testing.expectError(error.LockNotReadBack, lf.fileTextAlloc(gpa));
+    }
+    // A section that the writer itself refuses.
+    lf.sections.items[0].resolution = @splat('x');
+    try std.testing.expectError(error.InvalidLockfile, lf.serialize(gpa));
+    try std.testing.expectError(error.LockNotReadBack, lf.fileTextAlloc(gpa));
+    try std.testing.expectEqualStrings("b", firstOtherLine("a\n  b\nc", "a\n  x\nc"));
+}
+
 test "Q1 distinguishes v4 locks from legacy v1, v2, and v3" {
     const a = std.testing.allocator;
     var v1 = try Lockfile.decodeForReader(a, "version: 1\npackages: {}\n");
@@ -6284,7 +6357,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     var where: LockDiagnostic = .{ .scope = null };
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.decodeForReaderPolicy(a, bad_algo_lock, false, &where));
     try std.testing.expectEqualStrings("sha256", where.at.keyName().?);
-    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk",where.at.detail);
+    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk", where.at.detail);
 }
 
 test "hashField frames u64 little-endian length then bytes" {
@@ -6744,7 +6817,7 @@ test "error-path: Manifest.parseFromYaml, Manifest.parseFromYamlAt, Manifest.par
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Manifest.fileTextAlloc, closeBlock" {
+test "error-path: Manifest.fileTextAlloc, Manifest.readBackProblemAlloc, GeneratedCheck.verify, closeBlock" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     // A manifest that no file can hold, for each of the two checks.
@@ -6784,6 +6857,11 @@ test "error-path: Manifest.fileTextAlloc, closeBlock" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, one: *const Manifest) !void {
             a.free(try Manifest.fileTextAlloc(one, a));
+            const generated = try one.serialize(a);
+            defer a.free(generated);
+            try GeneratedCheck.verify(.{ .package = "app" }, a, generated);
+            a.free((try Manifest.readBackProblemAlloc(a, "package: {name: app}\n", .generated)).?);
+            a.free((try Manifest.readBackProblemAlloc(a, "package: {}\nlibs: []\n", .generated)).?);
             var aw: std.Io.Writer.Allocating = .init(a);
             defer aw.deinit();
             try aw.writer.writeAll("key:\n");

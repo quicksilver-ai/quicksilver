@@ -1357,6 +1357,13 @@ pub const rows = [_]Row{
                 .remover = "none: CLI display-only version helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Manifest.readBackProblemAlloc" },
+                .name = "catch",
+                .count = 1,
+                .reason = "a text that qpk cannot read is a problem, named by its error; both callers refuse it; OutOfMemory propagates",
+                .remover = "none: the comparison reports, its callers refuse",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/manifest_edit.zig", .decl = "firstDifference" },
                 .name = "catch",
                 .count = 1,
