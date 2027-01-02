@@ -125,7 +125,7 @@ def main():
             place = publish("official", OFFICIAL)
             for name in LIBRARIES:
                 a = user(f"a-{name}", name, place, **new)
-                if a.install("qpk install", name):
+                if a.check("qpk lock") and a.install("qpk install", name):
                     a.check("qpk verify")
                     a.use(name)
                 b = user(f"b-{name}", name, place, zig=args.zig, **new)
