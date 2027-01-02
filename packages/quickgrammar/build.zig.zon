@@ -8,7 +8,7 @@
         "build.zig.zon",
         "src",
         "quickpack.yaml",
-        "THIRD_PARTY_NOTICES.md",
+        "NOTICE",
     },
     .dependencies = .{
         .qsyaml = .{ .path = "../qsyaml" },

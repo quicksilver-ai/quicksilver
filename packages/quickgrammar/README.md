@@ -47,4 +47,4 @@ A schema may have 64 KB of text, 64 levels and 4096 parts.
 
 Run `zig build test` in this folder.
 
-quickgrammar needs [qsyaml](../qsyaml/README.md), for its strict JSON reader. [quickserve](../quickserve/README.md) uses it. Most of its code comes from Sushi, under the MIT license: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+quickgrammar needs [qsyaml](../qsyaml/README.md), for its strict JSON reader. [quickserve](../quickserve/README.md) uses it. Most of its code comes from Sushi, under the MIT license: see [NOTICE](NOTICE).
